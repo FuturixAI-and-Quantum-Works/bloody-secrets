@@ -13,6 +13,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
         } else if args[0] == "baseline" {
             let f = row.split("\t")
             baseline(unhex(f[0])?, unhex(f[1])?, if f[2] == "extras" { .Extras } else { .Plain }, mut out)
+        } else if args[0] == "options" {
+            options(unhex(row)?, mut out)
         } else if args[0] == "sets" {
             let f = row.split("\t")
             sets(unhex(f[0])?, unhex(f[1])?, names(unhex(f[2])?), names(unhex(f[3])?), mut out)
@@ -199,4 +201,47 @@ fn sets(a: str, b: str, filelist: Vec<str>, existing: Vec<str>, mut out: std.byt
     trimmed.trim(.Some(right), filelist, { _ => false })
     push_collection(trimmed, mut out)
     out.push_str("${trimmed.exactly_equals(left)}")
+}
+
+fn text_of(v: detect_secrets.pyjson.Value) -> str { if v is .Text(s) { s.clone() } else { "" } }
+
+/// Runs a JSON list of `[operation, name, value]` and prints the settings as a baseline has them.
+fn options(steps: str, mut out: std.bytes.Bytes) {
+    let s = detect_secrets.state.empty_settings(.Extras)
+    let parsed = try detect_secrets.pyjson.parse(steps)
+    let .Ok(list) = parsed else { return }
+    let .List(items) = list else { return }
+    for item in items {
+        let .List(step) = item else { return }
+        let op = text_of(step[0])
+        let name = text_of(step[1])
+        if op == "plugin" {
+            detect_secrets.state.set_entry(mut s.plugins, name, [])
+        } else if op == "disable-plugin" {
+            let _ = detect_secrets.state.remove_entry(mut s.plugins, name)
+        } else if op == "limit" {
+            if !detect_secrets.state.set_plugin_option(mut s, name, "limit", step[2].clone()) {
+                out.push_str("KeyError")
+                return
+            }
+        } else if op == "patterns" {
+            detect_secrets.state.set_patterns(mut s, name, names(detect_secrets.pyjson.dumps(step[2], 0, false)))
+        } else if op == "word-list" {
+            detect_secrets.state.set_word_list(mut s, name, .Int("3"), text_of(step[2]))
+        } else if op == "gibberish" {
+            let hash = text_of(step[3])
+            let model: Option<detect_secrets.state.GibberishModel> = if hash.len() == 0 { .None } else {
+                .Some(detect_secrets.state.GibberishModel { path: name.clone(), hash })
+            }
+            detect_secrets.state.set_gibberish(mut s, step[2].clone(), model)
+        } else if op == "verify" {
+            detect_secrets.state.set_verification(mut s, step[2].truthy())
+        } else if op == "disable-filter" {
+            let _ = detect_secrets.state.remove_entry(mut s.filters, name)
+        } else if op == "filter" {
+            detect_secrets.state.set_entry(mut s.filters, name, [])
+        }
+    }
+    push_json(detect_secrets.state.settings_json(s), false, mut out)
+    push_json(entries(s.filters), true, mut out)
 }

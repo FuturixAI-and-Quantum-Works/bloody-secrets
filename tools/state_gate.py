@@ -4,6 +4,7 @@
 Run with both reference interpreters, which have different filters:
     .venv-plain/bin/python tools/state_gate.py [-k PART] [--scale N]
     .venv-extras/bin/python tools/state_gate.py -k baseline
+    .venv-extras/bin/python tools/state_gate.py -k options
 Inputs are made with a fixed seed. Every output byte is compared.
 """
 import argparse
@@ -16,11 +17,14 @@ import struct
 import subprocess
 import sys
 from collections import Counter
+from hashlib import sha1
 
 from detect_secrets import settings
 from detect_secrets.core import baseline
 from detect_secrets.core.log import log
+from detect_secrets.core.plugins.util import get_mapping_from_secret_type_to_class
 from detect_secrets.core.secrets_collection import SecretsCollection
+from detect_secrets.core.usage import ParserBuilder
 from detect_secrets.filters import gibberish
 from detect_secrets.filters import wordlist
 from refenv import BUILD
@@ -466,7 +470,75 @@ def check_sets(scale: int) -> bool:
     return compare('collections', rows, want, run('sets', rows))
 
 
-PARTS = {'json': check_json, 'float': check_float, 'baseline': check_baseline, 'sets': check_sets}
+# Command line options
+
+def random_options(rng):
+    """A command line, and the steps `core/usage` takes for it."""
+    def some(chance):
+        return rng.random() < chance
+
+    argv, steps = [], [['plugin', cls.__name__] for cls in get_mapping_from_secret_type_to_class().values()]
+    names = [step[1] for step in steps]
+    for name in rng.sample(names, rng.randrange(4)):
+        argv += ['--disable-plugin', name]
+        steps.append(['disable-plugin', name])
+    for flag, name in (('--base64-limit', 'Base64HighEntropyString'), ('--hex-limit', 'HexHighEntropyString')):
+        if some(0.3):
+            value = rng.choice([0.0, 3.0, 4.5, 8.0, round(rng.uniform(0, 8), 3)])
+            argv += [flag, str(value)]
+            if value:       # The original ignores a limit of 0.
+                steps.append(['limit', name, value])
+    for flag, kind in (('--exclude-lines', 'line'), ('--exclude-files', 'file'), ('--exclude-secrets', 'secret')):
+        if some(0.3):
+            patterns = rng.sample(['x', '^test.*', '\u00e9"', ''], rng.randrange(1, 4))
+            argv += [part for pattern in patterns for part in (flag, pattern)]
+            steps.append(['patterns', f'detect_secrets.filters.regex.should_exclude_{kind}', patterns])
+    if PROFILE == 'extras':
+        if some(0.3):
+            path = 'test_data/word_list.txt'
+            argv += ['--word-list', path]
+            steps.append(['word-list', path, sha1((REF / path).read_bytes()).hexdigest()])
+        step = ['gibberish', '', 3.7, '']
+        if some(0.3):
+            argv += ['--gibberish-model', MODEL]
+            step[1], step[3] = MODEL, sha1((REF / MODEL).read_bytes()).hexdigest()
+        if some(0.3):
+            limit = rng.choice([0.0, 2.0, 4.25])
+            argv += ['--gibberish-limit', str(limit)]
+            step[2] = limit or 3.7
+        steps.append(step)
+    mode = rng.randrange(3)
+    argv += [['-n'], ['--only-verified'], []][mode]
+    verification = 'detect_secrets.filters.common.is_ignored_due_to_verification_policies'
+    steps.append(['disable-filter', verification] if mode == 0 else ['verify', '', mode == 1])
+    for path in rng.sample([*settings.Settings().filters, 'no.such'], rng.randrange(3)):
+        argv += ['--disable-filter', path]
+        steps.append(['disable-filter', path])
+    if some(0.2):
+        path = 'detect_secrets.filters.heuristic.is_lock_file'
+        argv += ['-f', path]
+        steps.append(['filter', path])
+    return argv, steps
+
+
+def check_options(scale: int) -> bool:
+    rng = random.Random(6)
+    lines, rows, want = [], [], []
+    os.chdir(REF)
+    for _ in range(3_000 * scale):
+        argv, steps = random_options(rng)
+        reset_settings()
+        try:
+            ParserBuilder().add_console_use_arguments().parse_args(['scan', *argv])
+            want.append(f'{hexed(settings.get_settings().json())} {python_settings()[1]} ')
+        except KeyError:
+            want.append('KeyError')
+        lines.append(argv)
+        rows.append(json.dumps(steps).encode().hex())
+    return compare(f'options ({PROFILE})', lines, want, run('options', rows))
+
+
+PARTS = {'options': check_options, 'json': check_json, 'float': check_float, 'baseline': check_baseline, 'sets': check_sets}
 
 
 def main() -> int:

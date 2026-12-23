@@ -1,0 +1,63 @@
+namespace detect_secrets.state
+
+const OLD: str = r#"{"version": "0.11.0", "exclude_regex": "x", "plugins_used": [{"name": "HexHighEntropyString", "hex_limit": 3}],
+ "results": {"a\\b": [{"type": "T", "hashed_secret": "h", "line_number": 4}, {"type": "T", "hashed_secret": "h", "line_number": 9}]}}"#
+
+test "an old baseline is upgraded and the first of two equal secrets stays" {
+    let b = load(OLD, "b.json", .Plain)?
+    assert b.version == "0.11.0" && b.secrets.len() == 1
+    let files = b.secrets.sorted()
+    assert files[0].name == "a/b" && files[0].secrets[0].line_number == 4
+    assert b.settings.plugins[0].options[0].key == "limit"
+    assert find_entry(b.settings.filters, FILTER_EXCLUDE_FILE).is_some()
+    assert find_entry(b.settings.filters, FILTER_BASELINE).is_some()
+}
+
+fn why(text: str) -> str {
+    let loaded = try load(text, "", .Plain)
+    match loaded {
+        .Ok(_) => "ok",
+        .Err(e) => "$e",
+    }
+}
+
+test "a refused baseline says how the original fails" {
+    assert why("{") == "Error.Unreadable"
+    assert why("{}") == "Error.Invalid"
+    assert why(r#"{"version": "1.5"}"#).contains("ValueError")
+    assert why(r#"{"version": "1.5.0", "results": {"a": [1]}}"#).contains("TypeError")
+    assert why(r#"{"version": "1.5.0", "results": {"a": [{"type": "T", "hashed_secret": "h", "is_secret": 1}]}}"#).contains("Unsupported")
+}
+
+fn secret(file: str, hash: str, line: u64) -> detect_secrets.model.Secret {
+    detect_secrets.model.Secret { kind: "T", filename: file.clone(), hash: hash.clone(), line_number: line }
+}
+
+test "subtraction keeps files that end up empty" {
+    let a = Collection.new()
+    a.add(secret("f", "1", 1))
+    let left = a.minus(a)
+    assert left.is_empty() && left.files().len() == 1 && left.sorted().len() == 0
+}
+
+test "trimming moves lines and drops files only when they were scanned" {
+    let known = Collection.new()
+    known.add(secret("f", "1", 1))
+    known.add(secret("g", "2", 1))
+    let now = Collection.new()
+    now.add(secret("f", "1", 7))
+    let kept = known.clone()
+    kept.trim(.Some(now), [], { _ => false })
+    assert kept.len() == 2 && kept.sorted()[0].secrets[0].line_number == 7
+    known.trim(.Some(now), ["f", "g"], { _ => false })
+    assert known.len() == 1
+}
+
+test "many secrets in one file stay unique" {
+    let c = Collection.new()
+    for round in 0..2 {
+        for i in 0..1000 { c.add(secret("f", sha1_hex("$i"), i + round)) }
+    }
+    assert c.len() == 1000
+    assert sha1_hex("") == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+}
