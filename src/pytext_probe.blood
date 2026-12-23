@@ -1,0 +1,32 @@
+/// Development tool for `tools/pytext_gate.py`: prints what `pytext` makes of each input.
+namespace detect_secrets.pytext_probe
+
+/// Args: FILE, one input per line as hex. Prints `<lstrip> <rstrip> <strip-lo> <strip-hi> lo:hi:next...`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let text = std.sys.Fs.read_text(args[0])?
+    let out = std.bytes.Bytes.new()
+    for row in text.lines() {
+        let s = std.enc.hex_decode_vec(row)?
+        let d: [u8] = s
+        out.push_u64(detect_secrets.pytext.lstrip(d).len())
+        out.push_byte(' ')
+        out.push_u64(detect_secrets.pytext.rstrip(d).len())
+        out.push_byte(' ')
+        for c in detect_secrets.pytext.strip(d) { out.push_hex(c.to_u64(), 2, .Lower) }
+        let at: u64 = 0
+        while at < d.len() {
+            let line = detect_secrets.pytext.next_line(d, at)
+            out.push_str(" ${line.lo}:${line.hi}:${line.next}")
+            at = line.next
+        }
+        out.push_byte('\n')
+    }
+    let spaces: u64 = 0
+    for c in 0..0x110000 {
+        if detect_secrets.pytext.is_space(c.to_u32()) { out.push_str("$c ") }
+    }
+    out.push_byte('\n')
+    std.sys.Stdio.write_out(out)?
+    0
+}
