@@ -82,7 +82,9 @@ priv fn lacks_repository(options: Options) -> bool needs { std.sys.Fs, std.sys.P
     }
     if !asks { return false }
     let git = std.sys.command("git")
-    if !options.custom_root.is_empty() { git.args = ["-C", options.custom_root.clone()] }
+    if !options.custom_root.is_empty() {
+        git.args = ["-C", detect_secrets.pypath.realpath(std.sys.Fs.resolve(".")?, options.custom_root)?]
+    }
     git.args.push("rev-parse")
     git.args.push("--show-toplevel")
     // Listing the files has already shown what git has to say.
