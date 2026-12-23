@@ -1,4 +1,5 @@
 /// JSON as Python's `json` module reads and writes it: key order kept, `1` and `1.0` distinct.
+/// Text is stored as `detect_secrets.pystr` describes, so lone surrogates survive.
 namespace detect_secrets.pyjson
 
 /// One key and its value.
@@ -19,15 +20,420 @@ pub enum Value {
     Dict { pairs: Vec<Pair> },
 }
 
-/// Text `json.loads` would refuse.
-@derive(Show)
-pub struct Bad { pub at: u64 }
+/// Which Python exception a refusal is.
+@derive(Copy, Eq, Show)
+pub enum BadKind {
+    /// `JSONDecodeError`.
+    Syntax,
+    /// A plain `ValueError`: an integer of more than 4,300 digits.
+    TooManyDigits,
+    /// `RecursionError`.
+    TooDeep,
+}
+
+/// Text `json.loads` would refuse. `at` is the byte offset of the position Python reports.
+@derive(Copy, Eq, Show)
+pub struct Bad {
+    pub at: u64,
+    pub kind: BadKind = .Syntax,
+}
+
+/// The original can nest this many lists and dicts before `json.loads` raises `RecursionError`.
+pub const MAX_DEPTH: u64 = 9997
+const MAX_DIGITS: u64 = 4300
 
 /// `json.loads`.
-pub fn parse(text: str) -> Value fails { Bad } { fail Bad { at: 0 } }
+pub fn parse(text: str) -> Value fails { Bad } {
+    let s: [u8] = text
+    if s.starts_with("\u{feff}") { fail Bad { at: 0 } }
+    let at = skip_space(s, 0)
+    let scratch = detect_secrets.pystr.Text.new()
+    let value = parse_value(text, s, mut at, 0, mut scratch)?
+    at = skip_space(s, at)
+    if at < s.len() { fail Bad { at } }
+    value
+}
+
+@inline
+fn skip_space(s: [u8], from: u64) -> u64 {
+    let at = from
+    while at < s.len() && (s[at] == ' ' || s[at] == '\n' || s[at] == '\r' || s[at] == '\t') { at += 1 }
+    at
+}
+
+fn parse_value(text: str, s: [u8], mut at: u64, depth: u64, mut scratch: detect_secrets.pystr.Text) -> Value fails { Bad } {
+    if at >= s.len() { fail Bad { at } }
+    let c = s[at]
+    if c == '"' {
+        at += 1
+        return .Text(parse_text(text, s, mut at, mut scratch)?)
+    }
+    if c == '{' { return parse_dict(text, s, mut at, depth, mut scratch)? }
+    if c == '[' { return parse_list(text, s, mut at, depth, mut scratch)? }
+    if c == '-' || (c >= '0' && c <= '9') { return parse_number(text, s, mut at)? }
+    if c == 'n' && word(s, mut at, "null") { return .Null }
+    if c == 't' && word(s, mut at, "true") { return .Bool(true) }
+    if c == 'f' && word(s, mut at, "false") { return .Bool(false) }
+    if c == 'N' && word(s, mut at, "NaN") { return .Float(std.f64.from_bits(0x7ff8000000000000)) }
+    if c == 'I' && word(s, mut at, "Infinity") { return .Float(std.f64.from_bits(0x7ff0000000000000)) }
+    fail Bad { at }
+}
+
+fn word(s: [u8], mut at: u64, want: str) -> bool {
+    if !s[at..s.len()].starts_with(want) { return false }
+    at += want.len()
+    true
+}
+
+fn parse_dict(text: str, s: [u8], mut at: u64, depth: u64, mut scratch: detect_secrets.pystr.Text) -> Value fails { Bad } {
+    if depth >= MAX_DEPTH { fail Bad { at, kind: .TooDeep } }
+    let pairs: Vec<Pair> = []
+    let seen = Slots.new()
+    at = skip_space(s, at + 1)
+    if at < s.len() && s[at] == '}' {
+        at += 1
+        return .Dict(pairs)
+    }
+    while true {
+        if at >= s.len() || s[at] != '"' { fail Bad { at } }
+        at += 1
+        let key = parse_text(text, s, mut at, mut scratch)?
+        at = skip_space(s, at)
+        if at >= s.len() || s[at] != ':' { fail Bad { at } }
+        at = skip_space(s, at + 1)
+        let value = parse_value(text, s, mut at, depth + 1, mut scratch)?
+        // A repeated key keeps its first place and takes the last value.
+        let hash = hash_of(key)
+        if seen.find(hash, { i => pairs[i].key == key }) is .Some(i) {
+            pairs[i].value = value
+        } else {
+            seen.push(hash)
+            pairs.push(Pair { key, value })
+        }
+        at = skip_space(s, at)
+        if at < s.len() && s[at] == '}' { break }
+        if at >= s.len() || s[at] != ',' { fail Bad { at } }
+        at = skip_space(s, at + 1)
+    }
+    at += 1
+    .Dict(pairs)
+}
+
+fn parse_list(text: str, s: [u8], mut at: u64, depth: u64, mut scratch: detect_secrets.pystr.Text) -> Value fails { Bad } {
+    if depth >= MAX_DEPTH { fail Bad { at, kind: .TooDeep } }
+    let items: Vec<Value> = []
+    at = skip_space(s, at + 1)
+    if at < s.len() && s[at] == ']' {
+        at += 1
+        return .List(items)
+    }
+    while true {
+        items.push(parse_value(text, s, mut at, depth + 1, mut scratch)?)
+        at = skip_space(s, at)
+        if at < s.len() && s[at] == ']' { break }
+        if at >= s.len() || s[at] != ',' { fail Bad { at } }
+        at = skip_space(s, at + 1)
+    }
+    at += 1
+    .List(items)
+}
+
+fn digits_end(s: [u8], from: u64) -> u64 {
+    let at = from
+    while at < s.len() && s[at] >= '0' && s[at] <= '9' { at += 1 }
+    at
+}
+
+fn parse_number(text: str, s: [u8], mut at: u64) -> Value fails { Bad } {
+    let start = at
+    let first = if s[at] == '-' { at + 1 } else { at }
+    let end = if first < s.len() && s[first] == '0' { first + 1 } else { digits_end(s, first) }
+    if end == first {
+        if word(s, mut at, "-Infinity") { return .Float(std.f64.from_bits(0xfff0000000000000)) }
+        fail Bad { at }
+    }
+    let whole = end
+    if end < s.len() && s[end] == '.' {
+        let stop = digits_end(s, end + 1)
+        if stop > end + 1 { end = stop }
+    }
+    if end < s.len() && (s[end] == 'e' || s[end] == 'E') {
+        let from = end + 1
+        if from < s.len() && (s[from] == '+' || s[from] == '-') { from += 1 }
+        let stop = digits_end(s, from)
+        if stop > from { end = stop }
+    }
+    at = end
+    if end == whole {
+        if whole - first > MAX_DIGITS { fail Bad { at: start, kind: .TooManyDigits } }
+        // `-0` is the integer 0.
+        return .Int(if s[first] == '0' { "0" } else { text[start..end].clone() })
+    }
+    .Float(try { std.num.parse_f64_bytes(s[start..end])? } catch { std.Malformed { .. } => fail Bad { at: start } })
+}
+
+/// Reads up to the closing quote; `at` is just after the opening one.
+fn parse_text(text: str, s: [u8], mut at: u64, mut scratch: detect_secrets.pystr.Text) -> str fails { Bad } {
+    let begin = at - 1
+    let end = plain_end(s, at)
+    if end < s.len() && s[end] == '"' && !detect_secrets.pystr.has_mark(s[at..end]) {
+        let out = text[at..end].clone()
+        at = end + 1
+        return out
+    }
+    scratch.clear()
+    while true {
+        end = plain_end(s, at)
+        if end >= s.len() { fail Bad { at: begin } }
+        let c = s[end]
+        if c != '"' && c != '\\' { fail Bad { at: end } }
+        scratch.push_plain(s[at..end])
+        at = end + 1
+        if c == '"' { break }
+        if at >= s.len() { fail Bad { at: begin } }
+        let e = s[at]
+        if e == 'u' {
+            scratch.push(parse_unicode(s, mut at)?)
+        } else {
+            let plain: u8 = match e {
+                '"' | '\\' | '/' => e,
+                'b' => 8,
+                'f' => 12,
+                'n' => 10,
+                'r' => 13,
+                't' => 9,
+                _ => 0,
+            }
+            if plain == 0 { fail Bad { at: end } }
+            scratch.push(plain.to_u32())
+            at += 1
+        }
+    }
+    scratch.to_str()
+}
+
+/// Reads `uXXXX` at `at`, joined with a second escape if the two form a surrogate pair.
+fn parse_unicode(s: [u8], mut at: u64) -> u32 fails { Bad } {
+    let end = at + 5
+    if end >= s.len() { fail Bad { at } }
+    let .Some(high) = hex4(s, at + 1) else { fail Bad { at } }
+    at = end
+    if high < 0xd800 || high > 0xdbff || end + 6 >= s.len() || s[end] != '\\' || s[end + 1] != 'u' { return high }
+    let .Some(low) = hex4(s, end + 2) else { fail Bad { at: end + 1 } }
+    if low < 0xdc00 || low > 0xdfff { return high }
+    at = end + 6
+    0x10000 + (((high - 0xd800) << 10) | (low - 0xdc00))
+}
+
+fn hex4(s: [u8], at: u64) -> Option<u32> {
+    let out: u32 = 0
+    for i in at..at + 4 {
+        let .Some(n) = std.enc.hex_nibble(s[i]) else { return .None }
+        out = (out << 4) | n.to_u32()
+    }
+    .Some(out)
+}
+
+/// The first quote, backslash or control character from `from`, or the end.
+fn plain_end(s: [u8], from: u64) -> u64 {
+    let at = from
+    while at + 32 <= s.len() {
+        let v = std.simd.u8x32.load_slice(s, at)
+        let stop = (v == std.simd.u8x32.splat('"')) | (v == std.simd.u8x32.splat('\\')) | (v < std.simd.u8x32.splat(32))
+        let hits = stop.bitmask()
+        if hits != 0 { return at + hits.trailing_zeros().to_u64() }
+        at += 32
+    }
+    while at < s.len() && s[at] != '"' && s[at] != '\\' && s[at] >= 32 { at += 1 }
+    at
+}
 
 /// `json.dumps(value, indent=indent, sort_keys=sort_keys)`, without a final newline.
-pub fn dumps(value: Value, indent: u64, sort_keys: bool) -> str { "" }
+pub fn dumps(value: Value, indent: u64, sort_keys: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    dumps_into(value, indent, sort_keys, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Appends `dumps(value, indent, sort_keys)` to `out`. The output is ASCII. Python raises
+/// `RecursionError` somewhat below a depth of 1,000, depending on the caller; check `value.depth()`
+/// where a value comes from a file.
+pub fn dumps_into(value: Value, indent: u64, sort_keys: bool, mut out: std.bytes.Bytes) {
+    dump(value, indent, sort_keys, 0, mut out)
+}
+
+fn dump(value: Value, indent: u64, sort_keys: bool, pad: u64, mut out: std.bytes.Bytes) {
+    match value {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Int(digits) => out.push_str(digits),
+        .Float(x) => dump_float(x, mut out),
+        .Text(s) => dump_text(s, mut out),
+        .List(items) => {
+            if items.len() == 0 {
+                out.push_str("[]")
+                return
+            }
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                new_line(pad + indent, mut out)
+                dump(items[i], indent, sort_keys, pad + indent, mut out)
+            }
+            new_line(pad, mut out)
+            out.push_byte(']')
+        }
+        .Dict(pairs) => {
+            if pairs.len() == 0 {
+                out.push_str("{}")
+                return
+            }
+            let order: Vec<u64> = []
+            if sort_keys {
+                for i in 0..pairs.len() { order.push(i) }
+                order.sort_by { a, b => detect_secrets.pystr.cmp(pairs[a].key, pairs[b].key) }
+            }
+            out.push_byte('{')
+            for i in 0..pairs.len() {
+                if i > 0 { out.push_byte(',') }
+                new_line(pad + indent, mut out)
+                let at = if sort_keys { order[i] } else { i }
+                dump_text(pairs[at].key, mut out)
+                out.push_str(": ")
+                dump(pairs[at].value, indent, sort_keys, pad + indent, mut out)
+            }
+            new_line(pad, mut out)
+            out.push_byte('}')
+        }
+    }
+}
+
+fn new_line(pad: u64, mut out: std.bytes.Bytes) {
+    out.push_byte('\n')
+    out.resize(out.len() + pad, ' ')
+}
+
+fn dump_float(x: f64, mut out: std.bytes.Bytes) {
+    let size = x.to_bits() & 0x7fffffffffffffff
+    if size > 0x7ff0000000000000 {
+        out.push_str("NaN")
+    } else if size == 0x7ff0000000000000 {
+        out.push_str(if x < 0.0 { "-Infinity" } else { "Infinity" })
+    } else {
+        out.push_str(float_repr(x))
+    }
+}
+
+/// Appends `s` as `json.dumps` writes a string: quoted, ASCII only.
+pub fn dump_text(s: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let c = s[at]
+        if c >= ' ' && c <= '~' && c != '"' && c != '\\' {
+            at += 1
+            continue
+        }
+        out.push_bytes(s[from..at])
+        let u = detect_secrets.pystr.unit(s, at)
+        at += u.len
+        from = at
+        match u.c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            8 => out.push_str("\\b"),
+            9 => out.push_str("\\t"),
+            10 => out.push_str("\\n"),
+            12 => out.push_str("\\f"),
+            13 => out.push_str("\\r"),
+            _ => {
+                if u.c < 0x10000 {
+                    dump_escape(u.c, mut out)
+                } else {
+                    dump_escape(0xd800 + ((u.c - 0x10000) >> 10), mut out)
+                    dump_escape(0xdc00 + ((u.c - 0x10000) & 0x3ff), mut out)
+                }
+            }
+        }
+    }
+    out.push_bytes(s[from..s.len()])
+    out.push_byte('"')
+}
+
+fn dump_escape(c: u32, mut out: std.bytes.Bytes) {
+    out.push_str("\\u")
+    out.push_hex(c.to_u64(), 4, .Lower)
+}
 
 /// `repr(float)`.
-pub fn float_repr(value: f64) -> str { "" }
+pub fn float_repr(value: f64) -> str {
+    let size = value.to_bits() & 0x7fffffffffffffff
+    if size > 0x7ff0000000000000 { return "nan" }
+    let out = ""
+    out.push_f64_shortest(value)
+    // Python writes the exponent with a sign and at least two digits.
+    let e = out.find("e") ?? out.len()
+    if e == out.len() { return out }
+    let fixed: str = out[0..e + 1].clone()
+    let digits = e + 1
+    if out.byte(digits) == '-' {
+        fixed.push("-")
+        digits += 1
+    } else {
+        fixed.push("+")
+    }
+    if out.len() - digits < 2 { fixed.push("0") }
+    fixed.push(out[digits..out.len()])
+    fixed
+}
+
+/// How deeply lists and dicts nest: 0 for a plain value, 1 for `[]`.
+pub fn Value.depth(value: Value) -> u64 {
+    let most: u64 = 0
+    match value {
+        .List(items) => for x in items { most = std.num.max(most, x.depth()) },
+        .Dict(pairs) => for p in pairs { most = std.num.max(most, p.value.depth()) },
+        _ => return 0,
+    }
+    most + 1
+}
+
+/// Python's `bool(value)`.
+pub fn Value.truthy(value: Value) -> bool {
+    match value {
+        .Null => false,
+        .Bool(b) => b,
+        .Int(digits) => digits != "0",
+        .Float(x) => x != 0.0,
+        .Text(s) => s.len() > 0,
+        .List(items) => items.len() > 0,
+        .Dict(pairs) => pairs.len() > 0,
+    }
+}
+
+/// `value[key]` of a dict; `.None` if the key is missing or `value` isn't a dict.
+pub fn Value.get(value: Value, key: str) -> Option<view Value> {
+    let .Dict(pairs) = value else { return .None }
+    let .Some(i) = find_key(pairs, key) else { return .None }
+    .Some(pairs[i].value)
+}
+
+/// Where `key` is in `pairs`.
+pub fn find_key(pairs: Vec<Pair>, key: str) -> Option<u64> { pairs.find_index({ p => p.key == key }) }
+
+/// `pairs[key] = value`: an existing key keeps its place.
+pub fn set_key(mut pairs: Vec<Pair>, key: str, move value: Value) {
+    if find_key(pairs, key) is .Some(i) {
+        pairs[i].value = value
+    } else {
+        pairs.push(Pair { key: key.clone(), value })
+    }
+}
+
+/// `pairs.pop(key, None)`.
+pub fn pop_key(mut pairs: Vec<Pair>, key: str) -> Option<Value> {
+    let .Some(i) = find_key(pairs, key) else { return .None }
+    let .Some(pair) = pairs.try_remove(i) else { return .None }
+    .Some(pair.value)
+}

@@ -1,0 +1,56 @@
+/// A small hash index over the positions of a `Vec`, for keys that live inside its items.
+namespace detect_secrets.pyjson
+
+/// Below this many items, comparing hashes one by one is faster than a table.
+const SMALL: u64 = 16
+
+/// Remembers the hash of item 0, 1, 2 and so on.
+pub struct Slots {
+    priv hashes: Vec<u64>,
+    /// Position + 1 by hash, with linear probing; 0 is free. Empty while there are few items.
+    priv table: Vec<u32>,
+}
+
+/// An index of nothing.
+pub fn Slots.new() -> Slots { Slots { hashes: [], table: [] } }
+
+/// The position whose hash is `hash` and for which `same` agrees.
+pub fn Slots.find(s: Slots, hash: u64, same: u64 -> bool) -> Option<u64> {
+    if s.table.len() == 0 {
+        for i in 0..s.hashes.len() {
+            if s.hashes[i] == hash && same(i) { return .Some(i) }
+        }
+        return .None
+    }
+    let mask = s.table.len() - 1
+    let at = hash & mask
+    while s.table[at] != 0 {
+        let i = s.table[at].to_u64() - 1
+        if s.hashes[i] == hash && same(i) { return .Some(i) }
+        at = (at + 1) & mask
+    }
+    .None
+}
+
+/// Adds the hash of the next item.
+pub fn Slots.push(mut s: Slots, hash: u64) {
+    s.hashes.push(hash)
+    let n = s.hashes.len()
+    if n <= SMALL { return }
+    if n * 2 > s.table.len() {
+        s.table = Vec.filled(if s.table.len() == 0 { SMALL * 8 } else { s.table.len() * 4 }, 0u32)
+        for i in 0..n { place(mut s.table, s.hashes[i], i) }
+    } else {
+        place(mut s.table, hash, n - 1)
+    }
+}
+
+fn place(mut table: Vec<u32>, hash: u64, i: u64) {
+    let mask = table.len() - 1
+    let at = hash & mask
+    while table[at] != 0 { at = (at + 1) & mask }
+    table[at] = (i + 1).to_u32()
+}
+
+/// A hash for `Slots`.
+pub fn hash_of(key: [u8]) -> u64 { std.hash.xxh64(key, 0) }
