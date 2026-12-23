@@ -15,7 +15,15 @@ stdout, stderr and every changed file. To claim a behaviour works, add a case fo
 | `generated_at` | It is the current time |
 | Traceback text | Where Python crashes, only the exit status, stdout and files must match |
 | Which token `--string` reports | Python picks from a set, so it changes from run to run. Any answer seen across 24 hash seeds counts |
+| The order of files in `-v` logs | Python lists files in the file system's order and scans them in parallel. See below |
+| Which filter a log line names, if several apply | Python keeps its default filters in a set. Any answer seen across 24 hash seeds counts |
 | Characters added after Unicode 15.0 | Upstream's own answer depends on the Python version |
+
+`-v` logs of several files are compared in one of two ways, set by `Case.log`. With `files`, the
+reference runs with `-c 1`, so a file's lines stay together: they must match exactly and in order, and
+only whole files may trade places. With `lines`, for parallel runs, the sorted lines must match, so a
+missing, extra or changed line still shows, but not which file it belongs to. Use `files` where possible.
+A log of one file, or of the hook, is compared as it is. The port logs files in the order it lists them.
 
 ## Two references
 
@@ -91,6 +99,15 @@ Each of these was measured, not guessed.
 - Names that git prints in quotes never match a file, so those files are skipped without
   `--all-files`.
 
+### Logging
+
+- **The log never names a secret or its filter.** The original formats the line twice, so every ignored
+  secret gives ``Skipping "0" due to `1`.`` Only the number of these lines says anything.
+- `-v` changes nothing for `audit` and `--list-all-plugins`. `Redundant --disable-filter` and
+  `Duplicate plugin detected` are logged before `-v` takes effect, so they never show.
+- `Invalid filter` appears each time the filters are loaded: once per process, and again after every
+  file `--only-allowlisted` reads.
+
 ### Settings and baselines
 
 - `--force-use-all-plugins` also puts the filters back to their defaults.
@@ -121,12 +138,13 @@ The port reports each of these. It never passes them off as "no secrets", except
 - User patterns with `\N{...}`, repeat counts above 65,535 or a few unusual back references and
   conditions.
 - **Not reported:** Python's `FutureWarning` text for some user patterns.
+- **Not reported:** with several files and a filter that doesn't exist, every worker process of the
+  original logs `Invalid filter` once. The port logs it once in all.
 - **Not reported:** in YAML nested 321 to 323 levels deep, Python's recursion limit depends on the
   exact call path, so the port may crash where the original doesn't, or the other way round.
 
 ## Not covered yet
 
 - Successful verification, which needs a fake server
-- `-v` log output
 - Upstream's 1,039 tests, which call Python functions. Their inputs should become cases
 - Windows and macOS

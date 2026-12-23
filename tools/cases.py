@@ -19,6 +19,9 @@ class Case:
     # output seen across several hash seeds is right.
     unstable: bool = False
     profiles: Tuple[str, ...] = ('plain', 'extras')
+    # How to compare stderr when `-v` logs several files, whose order means nothing. `files`: whole
+    # files may trade places; needs `-c 1`, or the reference mixes them. `lines`: any line may.
+    log: str = ''
 
 
 def scan(name: str, *args: str, **kwargs) -> Case:
@@ -154,8 +157,20 @@ CASES: List[Case] = [
     # `plain` crashes here, because this baseline asks for the gibberish filter.
     hook('gibberish-baseline', '--baseline', '.secrets.baseline', 'setup.py'),
 
+    # Logging
+    Case('log/lines', ('-vv', 'scan', '-n', 'test_data/each_secret.py'), unstable=True),
+    Case('log/yaml', ('-vv', 'scan', '-n', 'test_data/config.yaml'), unstable=True),
+    Case('log/repo', ('-vv', '-c', '1', 'scan', '-n'), log='files'),
+    Case('log/repo-parallel', ('-v', 'scan', '-n'), log='lines'),
+    Case('log/allowlisted', ('-v', 'scan', '-n', '--only-allowlisted', 'test_data/each_secret.py', 'setup.py'),
+         unstable=True),
+    Case('log/string', ('-v', 'scan', '-n', '--string', 'AKIAIOSFODNN7EXAMPLE')),
+    Case('log/not-a-repository', ('-v', 'scan', '-n'), tree='empty', setup=('echo > a.py',)),
+    hook('log', '-v', 'test_data/each_secret.py', 'nope.py', 'test_data/config.ini', unstable=True),
+
     # Audit
     audit('stats', '--stats', 'b.json'),
+    Case('audit/stats-log', ('-vvv', 'audit', '--stats', 'b.json'), setup=(BASELINE,)),
     audit('stats-json', '--stats', '--json', 'b.json'),
     audit('report', '--report', 'b.json'),
     audit('report-only-real', '--report', '--only-real', 'b.json'),
