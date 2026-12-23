@@ -1,0 +1,231 @@
+/// Development tool for `tools/detect_gate.py`: runs the detectors on lines from a file.
+namespace detect_secrets.detect_probe
+
+/// Args: MODE [B64 HEX EXCLUDE] INPUT..., where MODE is one of
+///
+/// - `scan`, `every`, `eager`: B64 and HEX are limits, EXCLUDE is `keyword_exclude` or empty, then
+///   KIND, a file name whose type to use, and LINES. Prints `LINE PLUGIN SECRET-AS-HEX` per hit.
+/// - `describe`: the same options, PLUGIN and LINES. Prints one description per line.
+/// - `regex`: PATTERNS and LINES, as in `scan` but with regexes only. PATTERNS has one
+///   `PLUGIN<TAB>search|findall<TAB>GROUPS<TAB>i|-<TAB>pattern-as-hex` per line.
+/// - `types`: LINES holds file names. Prints each one's type.
+/// - `log`: LARGEST. Prints a checksum of `log(k / n)` for each n up to LARGEST.
+/// - `new`: LINES holds `NAME<TAB>OPTION<TAB>TYPE<TAB>VALUE`. Prints why the plugin is refused.
+/// - `time`: the same options, KIND, REPEATS and LINES. Prints the speed of `scan`.
+///
+/// LINES is a file of records: a 4-byte little-endian length, then that many bytes.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try { run()? } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("detect-probe: cannot read or write $path"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("detect-probe: bad input"); 1 }
+        detect_secrets.detect.Error { message } => { std.sys.Stdio.eprintln(message); 1 }
+    }
+}
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, detect_secrets.detect.Error } {
+    let args = std.os.args()
+    let out = std.bytes.Bytes.new()
+    let mode: view str = args[0]
+    if mode == "regex" {
+        regexes(std.sys.Fs.read_text(args[1])?, read_lines(args[2])?, mut out)?
+    } else if mode == "types" {
+        let names = read_lines(args[1])?
+        for i in 0..names.len() {
+            let name = std.text.from_utf8_slice(names.line(i))?
+            out.push_str("${detect_secrets.detect.file_type(name)}\n")
+        }
+    } else if mode == "log" {
+        logs(std.num.parse_u64(args[1]) ?? 0, mut out)
+    } else if mode == "new" {
+        refusals(read_lines(args[1])?, mut out)?
+    } else if mode == "names" {
+        for name in detect_secrets.detect.class_names() {
+            let kind = detect_secrets.detect.secret_type(name) ?? "?"
+            let back = detect_secrets.detect.class_name(kind) ?? "?"
+            out.push_str("$name\t$kind\t$back\n")
+        }
+    } else {
+        let d = detect_secrets.detect.Detectors.new(settings(args[1], args[2], args[3])?)?
+        let work = detect_secrets.detect.Work.new(d)
+        let hits: Vec<detect_secrets.model.Hit> = []
+        if mode == "describe" {
+            let plugin = (std.num.parse_u64(args[4]) ?? 0).to_u32()
+            let secrets = read_lines(args[5])?
+            for i in 0..secrets.len() {
+                out.push_str(d.describe(plugin, std.text.from_utf8_slice(secrets.line(i))?))
+                out.push_byte('\n')
+            }
+        } else if mode == "time" {
+            time(d, args, mut work, mut hits, mut out)?
+        } else {
+            let kind = detect_secrets.detect.file_type(args[4])
+            let lines = read_lines(args[5])?
+            if mode == "scan" {
+                d.scan(lines, kind, mut work, mut hits)
+            } else if mode == "every" {
+                d.scan_every_line(lines, kind, mut work, mut hits)
+            } else {
+                for i in 0..lines.len() {
+                    for plugin in 0..27u32 {
+                        let from = hits.len()
+                        d.scan_eager(plugin, lines.line(i), kind, mut work, mut hits)
+                        for k in from..hits.len() { hits[k].line = i.to_u32() }
+                    }
+                }
+            }
+            for hit in hits {
+                let line = lines.line(hit.line.to_u64())
+                put(hit.line.to_u64(), hit.plugin, line[hit.secret.lo.to_u64()..hit.secret.hi.to_u64()], mut out)
+            }
+            if work.trouble() is .Some(why) { out.push_str("trouble $why\n") }
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+fn put(line: u64, plugin: u32, secret: [u8], mut out: std.bytes.Bytes) {
+    out.push_u64(line)
+    out.push_byte(' ')
+    out.push_u64(plugin.to_u64())
+    out.push_byte(' ')
+    hex(secret, mut out)
+    out.push_byte('\n')
+}
+
+fn hex(data: [u8], mut out: std.bytes.Bytes) {
+    let digits: [u8; 16] = b"0123456789abcdef"
+    for c in data {
+        out.push_byte(digits[(c >> 4).to_u64()])
+        out.push_byte(digits[(c & 15).to_u64()])
+    }
+}
+
+fn read_lines(path: str) -> detect_secrets.model.Lines needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let all: [u8] = data
+    let lines = detect_secrets.model.Lines.new()
+    let at: u64 = 0
+    while at < all.len() {
+        let n = std.bytes.load_u32_le(all, at).to_u64()
+        lines.push(all[at + 4..at + 4 + n])
+        at += 4 + n
+    }
+    lines
+}
+
+fn settings(b64: str, hex: str, exclude: str) -> detect_secrets.model.Settings fails { std.Malformed } {
+    let plugins: Vec<detect_secrets.model.Entry> = []
+    for name in detect_secrets.detect.class_names() {
+        let options: Vec<detect_secrets.pyjson.Pair> = []
+        if name == "Base64HighEntropyString" {
+            options.push(detect_secrets.pyjson.Pair { key: "limit", value: .Float(std.num.parse_f64(b64)?) })
+        }
+        if name == "HexHighEntropyString" {
+            options.push(detect_secrets.pyjson.Pair { key: "limit", value: .Float(std.num.parse_f64(hex)?) })
+        }
+        if name == "KeywordDetector" {
+            options.push(detect_secrets.pyjson.Pair { key: "keyword_exclude", value: .Text(exclude.clone()) })
+        }
+        plugins.push(detect_secrets.model.Entry { name: name.clone(), options: move options })
+    }
+    detect_secrets.model.Settings { profile: .Plain, plugins: move plugins }
+}
+
+/// The original's algorithm: every regex on every line.
+fn regexes(specs: str, lines: detect_secrets.model.Lines, mut out: std.bytes.Bytes) fails { std.Malformed } {
+    for spec in specs.lines() {
+        let part = spec.split("\t")
+        let plugin = (std.num.parse_u64(part[0]) ?? 0).to_u32()
+        let groups: Vec<u64> = []
+        for g in part[2].split(",") { groups.push((std.num.parse_u64(g) ?? 0)) }
+        let pattern = std.text.from_utf8(std.enc.hex_decode_vec(part[4])?)?
+        let compiled = regex.compile_pcre_with(pattern, regex.PcreOptions { case_insensitive: part[3] == "i" }) catch {
+            regex.Refused { .. } => { fail std.Malformed { at: 0 } }
+        }
+        let scratch = compiled.scratch()
+        for n in 0..lines.len() {
+            let line = lines.line(n)
+            let at: u64 = 0
+            while at <= line.len() {
+                let caps = try { compiled.try_captures_at_scratch(line, at, mut scratch)? } catch {
+                    regex.MatchLimitExceeded {} => {
+                        out.push_str("budget $n $plugin\n")
+                        break
+                    }
+                }
+                let .Some(found) = caps else { break }
+                let .Some(whole) = found[0] else { break }
+                for g in groups {
+                    if found[g] is .Some(s) {
+                        if s.hi > s.lo || groups.len() == 1 { put(n, plugin, line[s.lo..s.hi], mut out) }
+                    } else if groups.len() == 1 {
+                        put(n, plugin, line[0..0], mut out)
+                    }
+                }
+                if part[1] == "search" { break }
+                at = if whole.hi > whole.lo { whole.hi } else { whole.hi + 1 }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn logs(largest: u64, mut out: std.bytes.Bytes) {
+    for n in 1..=largest {
+        let sum: u64 = 0
+        for k in 1..=n { sum = sum * 31 + detect_secrets.detect.c_log(k.to_f64() / n.to_f64()).to_bits() }
+        out.push_u64(sum)
+        out.push_byte('\n')
+    }
+}
+
+fn refusals(cases: detect_secrets.model.Lines, mut out: std.bytes.Bytes) fails { std.Malformed } {
+    for i in 0..cases.len() {
+        let part = std.text.from_utf8_slice(cases.line(i))?.split("\t")
+        let options: Vec<detect_secrets.pyjson.Pair> = []
+        if part.len() > 1 {
+            let kind: view str = part[2]
+            let value: detect_secrets.pyjson.Value = match kind {
+                "float" => .Float(std.num.parse_f64(part[3])?),
+                "int" => .Int(part[3].clone()),
+                "str" => .Text(part[3].clone()),
+                "bool" => .Bool(part[3] == "True"),
+                "list" => .List(if part[3] == "[]" { [] } else { [.Null] }),
+                "dict" => {
+                    let pairs: Vec<detect_secrets.pyjson.Pair> = []
+                    if part[3] != "{}" { pairs.push(detect_secrets.pyjson.Pair { key: "a", value: .Null }) }
+                    .Dict(move pairs)
+                }
+                _ => .Null,
+            }
+            options.push(detect_secrets.pyjson.Pair { key: part[1].clone(), value: move value })
+        }
+        let plugins: Vec<detect_secrets.model.Entry> = [detect_secrets.model.Entry { name: part[0].clone(), options: move options }]
+        let made = try detect_secrets.detect.Detectors.new(detect_secrets.model.Settings { profile: .Plain, plugins: move plugins })
+        match made {
+            .Ok(_) => out.push_str("ok"),
+            .Err(e) => hex(e.message, mut out),
+        }
+        out.push_byte('\n')
+    }
+}
+
+fn time(
+    d: detect_secrets.detect.Detectors, args: Vec<str>, mut work: detect_secrets.detect.Work,
+    mut hits: Vec<detect_secrets.model.Hit>, mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kind = detect_secrets.detect.file_type(args[4])
+    let repeats = (std.num.parse_u64(args[5]) ?? 0)
+    let lines = read_lines(args[6])?
+    let best: u64 = 0xffff_ffff_ffff_ffff
+    for _ in 0..repeats {
+        hits.clear()
+        let start = std.perf.now_ns()
+        d.scan(lines, kind, mut work, mut hits)
+        let took = std.perf.now_ns() - start
+        if took < best { best = took }
+    }
+    let bytes = lines.bytes().len()
+    out.push_str("$bytes bytes, ${lines.len()} lines, ${hits.len()} hits, best ${best / 1000} us, ${bytes * 1000 / best} MB/s\n")
+}
