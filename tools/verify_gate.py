@@ -359,9 +359,12 @@ def answer(rng, port: int, wild: bool, faulty: bool) -> Reply:
 STOPS = ['https://example.test/api/x', 'http://example.test/api', 'https://a.example.test/', 'http://example.test/other', '/other/y', '/', 'https://slack.com/api/z', 'http://slack.com/']
 
 
-def trip(rng) -> Reply:
-    """A sound redirect that sets cookies."""
-    head = [b'HTTP/1.1 %d Go on' % rng.choice([301, 302, 303, 307, 308]), b'Location: ' + rng.choice(STOPS).encode()]
+BAD_STOPS = ['http://[::1', 'https://example.test:99999/', 'https://example.test:x/', 'https://', 'x:y', 'https://a..example.test/', 'https://[::1]x/']
+
+
+def trip(rng, places=STOPS) -> Reply:
+    """A redirect that sets cookies."""
+    head = [b'HTTP/1.1 %d Go on' % rng.choice([301, 302, 303, 307, 308]), b'Location: ' + rng.choice(places).encode()]
     head += [f'Set-Cookie: {cookie(rng)}'.encode('latin-1') for _ in range(rng.choice([1, 2]))]
     return Reply(b'\r\n'.join([*head, b'Content-Length: 0', b'', b'']), keep=True)
 
@@ -402,6 +405,8 @@ def script(seed: int, port: int, wildness: float):
     def reply(i: int) -> Reply:
         if i < stops:
             return trip(random.Random(f'{seed} stop {i}'))
+        if i == stops >= 29 and random.Random(f'{seed} end').random() < 0.5:
+            return trip(random.Random(f'{seed} stop {i}'), BAD_STOPS)
         if i not in ready:
             rng = random.Random(f'{seed} answer {i}')
             ready[i] = answer(rng, port, rng.random() < wildness and i < 40, faulty)
@@ -649,10 +654,9 @@ class Worker:
 
     def ask_port(self, job: dict) -> dict:
         args = {'line': lambda: [job['plugin'], str(job['at']), *job['files']], 'string': lambda: [job['text']]}.get(job['mode'], lambda: job['files'])()
-        mode = 'file' if job['mode'] == 'hook' else job['mode']
         env = {**job['env'], 'VERIFY_NOW': str(job['now']), 'VERIFY_PROFILE': PROFILE}
         try:
-            done = subprocess.run([*self.jail, self.program, job['level'], mode, *args], cwd=job['folder'], env=env, capture_output=True,
+            done = subprocess.run([*self.jail, self.program, job['level'], job['mode'], *args], cwd=job['folder'], env=env, capture_output=True,
                                   timeout=PATIENCE)
         except subprocess.TimeoutExpired:
             return {'hung': True}

@@ -14,7 +14,7 @@ pub layer At(seconds: i64): std.sys.Clock {
 /// Args: `LEVEL MODE ...`, where LEVEL is JSON for `min_level`, or `off`, or `missing`.
 ///
 /// - `line CLASS AT FILE` verifies what CLASS finds on line AT of FILE, counted from 0.
-/// - `file FILE...` scans files, `allowed FILE...` does so for `--only-allowlisted`.
+/// - `file FILE...` scans files, `hook FILE...` as the hook does, `allowed FILE...` for `--only-allowlisted`.
 /// - `string TEXT` is `scan --string TEXT`.
 ///
 /// `VERIFY_PROFILE` is `extras` for the defaults of that installation.
@@ -92,11 +92,14 @@ fn scan(v: detect_secrets.verify.Verifier, settings: detect_secrets.model.Settin
 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 fails { detect_secrets.verify.Stop, detect_secrets.detect.Error, detect_secrets.filters.Error, std.sys.IoError } {
     let allowlisted = args[1] == "allowed"
+    let inputs = detect_secrets.filters.Inputs {}
+    // The worker processes of `scan` merge the gibberish model once more. The hook has none.
+    if args[1] == "file" && args.len() > 3 { inputs.gibberish_models.push(.None) }
     let used = settings.clone()
     if allowlisted { used.filters.retain({ f => f.name != "detect_secrets.filters.allowlist.is_line_allowlisted" }) }
     let s = Scan {
         detectors: detect_secrets.detect.Detectors.new(used)?,
-        filters: detect_secrets.filters.Filters.new(used, detect_secrets.filters.Inputs {})?, settings: used, allowlisted,
+        filters: detect_secrets.filters.Filters.new(used, inputs)?, settings: used, allowlisted,
     }
     let all = detect_secrets.state.Collection.new()
     let work = detect_secrets.verify.Work.new()
