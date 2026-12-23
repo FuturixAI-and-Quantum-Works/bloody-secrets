@@ -1,0 +1,306 @@
+/// `filters/heuristic.py` and `filters/allowlist.py` as hand-written matchers, so that nothing is
+/// compiled at start-up. Each states the regex it replaces; `tools/filters_gate.py` compares them.
+namespace detect_secrets.filters
+
+/// `os.path.splitext(name)[1]`.
+priv fn extension(name: [u8]) -> [u8] {
+    let base = basename(name)
+    let dot = base.len()
+    while dot > 0 && base[dot - 1] != '.' { dot -= 1 }
+    if dot == 0 { return base[base.len()..] }
+    // Leading dots belong to the name.
+    for i in 0..dot - 1 {
+        if base[i] != '.' { return base[dot - 1..] }
+    }
+    base[base.len()..]
+}
+
+/// `os.path.basename`.
+priv fn basename(name: [u8]) -> [u8] {
+    let i = name.len()
+    while i > 0 && name[i - 1] != '/' { i -= 1 }
+    name[i..]
+}
+
+priv fn starts_at(text: [u8], at: u64, word: [u8]) -> bool {
+    at + word.len() <= text.len() && std.bytes.eq(text[at..at + word.len()], word)
+}
+
+priv fn ends_at(text: [u8], end: u64, word: [u8]) -> bool {
+    end >= word.len() && std.bytes.eq(text[end - word.len()..end], word)
+}
+
+priv fn is_gap(b: u8) -> bool { b == ' ' || b == '-' }
+priv fn is_tab_or_space(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// `is_line_allowlisted`.
+priv fn line_allowlisted(filename: [u8], line: [u8], previous_line: [u8]) -> bool {
+    let yaml = std.bytes.eq(extension(filename), ".yaml")
+    has_pragma(line, yaml, false) || has_pragma(previous_line, yaml, true)
+}
+
+/// `{^}[ \t]*{start} *pragma: ?{allowlist}{[ -]nextline}[ -]secret.*?{end}[ \t]*$` for every
+/// comment style, or only `#` in YAML files.
+priv fn has_pragma(text: [u8], yaml: bool, nextline: bool) -> bool {
+    let at: u64 = 0
+    loop {
+        let p = std.bytes.find(text, at, text.len(), "pragma:")
+        if p == text.len() { return false }
+        at = p + 7
+        let q = at
+        if q < text.len() && text[q] == ' ' { q += 1 }
+        if !starts_at(text, q, "allowlist") && (nextline || !starts_at(text, q, "whitelist")) { continue }
+        q += 9
+        if nextline {
+            if q >= text.len() || !is_gap(text[q]) || !starts_at(text, q + 1, "nextline") { continue }
+            q += 9
+        }
+        if q >= text.len() || !is_gap(text[q]) || !starts_at(text, q + 1, "secret") { continue }
+        if in_comment(text, p, q + 7, yaml, nextline) { return true }
+    }
+}
+
+/// Whether the pragma in `text[from..to]` sits in a comment the way `has_pragma` wants.
+priv fn in_comment(text: [u8], from: u64, to: u64, yaml: bool, nextline: bool) -> bool {
+    let b = from
+    while b > 0 && text[b - 1] == ' ' { b -= 1 }
+    if ends_at(text, b, "#") && opens(text, b - 1, nextline) && one_line(text, to) { return true }
+    if yaml { return false }
+    let open_ended = (ends_at(text, b, "//") && opens(text, b - 2, nextline))
+        || (ends_at(text, b, "'") && opens(text, b - 1, nextline))
+        || (ends_at(text, b, "--") && opens(text, b - 2, nextline))
+    if open_ended && one_line(text, to) { return true }
+    if ends_at(text, b, "/*") && opens(text, b - 2, nextline) && closes(text, to, "*/") { return true }
+    while b > 0 && (is_tab_or_space(text[b - 1]) || text[b - 1] == '#') { b -= 1 }
+    ends_at(text, b, "<!--") && opens(text, b - 4, nextline) && closes(text, to, "-->")
+}
+
+/// `^[ \t]*` up to `at`, which only the next-line form asks for.
+priv fn opens(text: [u8], at: u64, nextline: bool) -> bool {
+    if nextline {
+        for i in 0..at {
+            if !is_tab_or_space(text[i]) { return false }
+        }
+    }
+    true
+}
+
+/// `.*?$` from `at`.
+priv fn one_line(text: [u8], at: u64) -> bool {
+    let nl = std.bytes.find_byte(text, at, text.len(), '\n')
+    nl == text.len() || nl + 1 == text.len()
+}
+
+/// `.*?{word}[ \t]*$` from `at`.
+priv fn closes(text: [u8], at: u64, word: [u8]) -> bool {
+    let end = text.len()
+    if end > at && text[end - 1] == '\n' { end -= 1 }
+    while end > at && is_tab_or_space(text[end - 1]) { end -= 1 }
+    if end < at + word.len() || !ends_at(text, end, word) { return false }
+    let stop = end - word.len()
+    std.bytes.find_byte(text, at, stop, '\n') == stop
+}
+
+priv const SEQUENCES: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/\n0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZ+/\n0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\n01234567890123456789\n0123456789ABCDEFABCDEF0123456789ABCDEFABCDEF\nABCDEFGHIJKLMNOPQRSTUVWXYZ=/"
+
+/// `is_sequential_string`: `secret.upper()` is part of one of the sequences.
+priv fn is_sequential(secret: [u8]) -> bool {
+    let upper = [0u8; 80]
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < secret.len() {
+        // The longest sequence has 72 characters.
+        if n > 72 { return false }
+        let b = secret[at]
+        if b < 128 {
+            // A line break inside a secret can't be in a sequence, though it separates them here.
+            if b == '\n' { return false }
+            upper[n] = std.text.ascii_upper(b)
+            n += 1
+            at += 1
+            continue
+        }
+        let s = detect_secrets.pyre.step(secret, at)
+        // The only other characters whose uppercase is ASCII.
+        let word: view str = match s.c {
+            0xdf => "SS",
+            0x131 => "I",
+            0x17f => "S",
+            0xfb00 => "FF",
+            0xfb01 => "FI",
+            0xfb02 => "FL",
+            0xfb03 => "FFI",
+            0xfb04 => "FFL",
+            0xfb05 => "ST",
+            0xfb06 => "ST",
+            _ => return false,
+        }
+        for i in 0..word.len() {
+            upper[n] = word.byte(i)
+            n += 1
+        }
+        at = s.next
+    }
+    let all: [u8] = SEQUENCES
+    n == 0 || std.bytes.find(all, 0, all.len(), upper[..n]) < all.len()
+}
+
+priv fn is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn all_hex(text: [u8]) -> bool {
+    for b in text {
+        if !is_hex(b) { return false }
+    }
+    true
+}
+
+/// `[a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12}`, ignoring case.
+priv fn is_uuid(secret: [u8]) -> bool {
+    if secret.len() < 36 { return false }
+    for i in 8..secret.len() - 27 {
+        if secret[i] == '-' && secret[i + 5] == '-' && secret[i + 10] == '-' && secret[i + 15] == '-'
+            && all_hex(secret[i - 8..i]) && all_hex(secret[i + 1..i + 5]) && all_hex(secret[i + 6..i + 10])
+            && all_hex(secret[i + 11..i + 15]) && all_hex(secret[i + 16..i + 28])
+        { return true }
+    }
+    false
+}
+
+/// The end of the character at `at` if it is `letter` when case is ignored, else `at`. Python also
+/// folds U+0130 and U+0131 to `i`, and U+017F to `s`.
+priv fn eat(text: [u8], at: u64, letter: u8) -> u64 {
+    if at >= text.len() { return at }
+    if std.text.ascii_lower(text[at]) == letter { return at + 1 }
+    if at + 1 < text.len() {
+        if letter == 'i' && text[at] == 0xc4 && (text[at + 1] == 0xb0 || text[at + 1] == 0xb1) { return at + 2 }
+        if letter == 's' && text[at] == 0xc5 && text[at + 1] == 0xbf { return at + 2 }
+    }
+    at
+}
+
+priv fn eat_word(text: [u8], at: u64, word: str) -> Option<u64> {
+    let end = at
+    for i in 0..word.len() {
+        let next = eat(text, end, word.byte(i))
+        if next == end { return .None }
+        end = next
+    }
+    .Some(end)
+}
+
+/// `ids?[^a-z0-9]` at `at`, ignoring case.
+priv fn is_id_at(text: [u8], at: u64) -> bool {
+    let .Some(end) = eat_word(text, at, "id") else { return false }
+    end = eat(text, end, 's')
+    if end >= text.len() { return false }
+    let b = text[end]
+    if b < 128 { return !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) }
+    // U+212A folds to `k`.
+    eat(text, end, 'i') == end && eat(text, end, 's') == end && !starts_at(text, end, "\u{212a}")
+}
+
+/// `(^(id|myid|userid)|_id)s?[^a-z0-9]`, ignoring case.
+priv fn has_id(text: [u8]) -> bool {
+    if is_id_at(text, 0) { return true }
+    if eat_word(text, 0, "my") is .Some(at) && is_id_at(text, at) { return true }
+    if eat_word(text, 0, "user") is .Some(at) && is_id_at(text, at) { return true }
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find_byte(text, at, text.len(), '_')
+        if at == text.len() { return false }
+        at += 1
+        if is_id_at(text, at) { return true }
+    }
+}
+
+/// `is_likely_id_string` for a plugin that isn't a `RegexBasedDetector`.
+priv fn is_likely_id(line: [u8], secret: [u8]) -> bool {
+    let index = std.bytes.find(line, 0, line.len(), secret)
+    has_id(line[..index])
+}
+
+/// `is_templated_secret`. Python's `IndexError` for `''` and `$` counts as a yes.
+priv fn is_templated(secret: [u8]) -> bool {
+    let n = secret.len()
+    if n == 0 { return true }
+    let last = secret[n - 1]
+    if secret[0] == '{' { return last == '}' }
+    if secret[0] == '<' { return last == '>' }
+    if secret[0] == '$' { return n == 1 || (secret[1] == '{' && last == '}') }
+    false
+}
+
+priv fn has_letter(text: [u8]) -> bool {
+    for b in text {
+        if std.text.ascii_lower(b) >= 'a' && std.text.ascii_lower(b) <= 'z' { return true }
+    }
+    false
+}
+
+/// `len(text) > limit`, in characters.
+priv fn longer_than(text: [u8], limit: u64) -> bool {
+    if text.len() <= limit { return false }
+    let n: u64 = 0
+    for b in text {
+        if (b & 0xc0) != 0x80 { n += 1 }
+    }
+    n > limit
+}
+
+/// `is_indirect_reference`: a line of at most 1000 characters with
+/// `([^\v=!:]*)\s*(:=?|[!=]{1,3})\s*([\w.-]+[\[\(][^\v]*[\]\)])`.
+///
+/// Everything before the last character of the operator can be empty, so one `:`, `!` or `=` is
+/// enough to start from. The runs after it can't contain another one, which keeps this linear.
+priv fn is_indirect(line: [u8]) -> bool {
+    if longer_than(line, 1000) { return false }
+    // The last bracket before the next vertical tab, for the stretch that ends at `stretch`.
+    let stretch: u64 = 0
+    let last: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        let b = line[at]
+        at += 1
+        if b != ':' && b != '=' && b != '!' { continue }
+        let i = at
+        while i < line.len() {
+            let s = detect_secrets.pyre.step(line, i)
+            if !detect_secrets.pyre.is_space(s.c) { break }
+            i = s.next
+        }
+        let start = i
+        while i < line.len() {
+            let s = detect_secrets.pyre.step(line, i)
+            if s.c != '.' && s.c != '-' && s.c != '_' && !detect_secrets.pyre.is_alnum(s.c) { break }
+            i = s.next
+        }
+        at = if i > at { i } else { at }
+        if i == start || i >= line.len() || (line[i] != '[' && line[i] != '(') { continue }
+        if i >= stretch {
+            stretch = std.bytes.find_byte(line, i, line.len(), 0x0b)
+            last = stretch
+            while last > i && line[last - 1] != ']' && line[last - 1] != ')' { last -= 1 }
+        }
+        if last > i + 1 { return true }
+    }
+    false
+}
+
+/// `IGNORED_FILE_EXTENSIONS`, each between line breaks.
+priv const NON_TEXT: str = "\n.7z\n.bin\n.bmp\n.bz2\n.class\n.css\n.dmg\n.doc\n.eot\n.exe\n.gif\n.gz\n.ico\n.iml\n.ipr\n.iws\n.jar\n.jpg\n.jpeg\n.lock\n.map\n.mo\n.pdf\n.png\n.prefs\n.psd\n.rar\n.realm\n.s7z\n.sum\n.svg\n.tar\n.tif\n.tiff\n.ttf\n.webp\n.woff\n.xls\n.xlsx\n.zip\n"
+
+priv const LOCK_FILES: str = "\nBrewfile.lock.json\nCartfile.resolved\ncomposer.lock\nGemfile.lock\nPackage.resolved\npackage-lock.json\nPodfile.lock\nyarn.lock\nPipfile.lock\npoetry.lock\nCargo.lock\npackages.lock.json\n"
+
+/// Whether `word` is one of the entries of `list`.
+priv fn is_listed(list: [u8], word: [u8]) -> bool {
+    if word.len() == 0 || std.bytes.find_byte(word, 0, word.len(), '\n') < word.len() { return false }
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(list, at, list.len(), word)
+        if at == list.len() { return false }
+        if list[at - 1] == '\n' && list[at + word.len()] == '\n' { return true }
+        at += 1
+    }
+}
