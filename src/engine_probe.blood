@@ -11,7 +11,7 @@ namespace detect_secrets.engine_probe
 /// - `paths FILE` reads records in groups of three, CWD PATH START, and answers `normpath(PATH)`,
 ///   `relpath(PATH, START)` and `PATH[len(START + '/'):]` as records.
 /// - `scan MODE CORES ROOT FILE...` scans with the default settings. Six records per secret: the name
-///   it is filed under, its own file name, its kind, line, hash and value. MODE is `files`, `custom`
+///   it is filed under, its own file name, its kind, line, hash and value. MODE is `files`, `hook`, `custom`
 ///   (as `-C` does, without `is_invalid_file`), `allowlisted` (first record: `1` if any file was
 ///   text) or `string` (FILE is the string).
 /// - `time CORES` times the stages of a scan of the working directory, without searching.
@@ -62,19 +62,31 @@ fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let files: Vec<str> = []
     for i in 4..args.len() { files.push(args[i].clone()) }
     let out = std.bytes.Bytes.new()
-    if args[1] == "string" {
-        let work = detect_secrets.engine.Work.new(s)
-        let secrets: Vec<detect_secrets.model.Secret> = []
-        s.scan_line(files[0], mut work, mut secrets)
-        for secret in secrets { put(mut out, "", secret) }
-    } else if args[1] == "allowlisted" {
-        let all = try { s.find_allowlisted(files, cores)? } catch {
-            detect_secrets.engine.EmptyFile { name } => { std.sys.Stdio.eprintln("empty: $name"); return 1 }
+    try {
+        if args[1] == "string" {
+            let work = detect_secrets.engine.Work.new(s)
+            let secrets: Vec<detect_secrets.model.Secret> = []
+            s.scan_line(files[0], mut work, mut secrets)?
+            for secret in secrets { put(mut out, "", secret) }
+        } else if args[1] == "allowlisted" {
+            let all = s.find_allowlisted(files, cores)?
+            record(mut out, if all.reached { "1" } else { "0" })
+            for f in all.findings { put(mut out, f.file, f.secret) }
+        } else if args[1] == "hook" {
+            for f in s.find_each(files, cores)? { put(mut out, f.file, f.secret) }
+        } else {
+            for f in s.find_secrets(files, args[3], cores)? { put(mut out, f.file, f.secret) }
         }
-        record(mut out, if all.reached { "1" } else { "0" })
-        for f in all.findings { put(mut out, f.file, f.secret) }
-    } else {
-        for f in s.find_secrets(files, args[3], cores)? { put(mut out, f.file, f.secret) }
+    } catch {
+        detect_secrets.engine.ScanError.Crash { file, message } => {
+            std.sys.Stdio.eprintln("crash: $file: $message")
+            return 1
+        }
+        detect_secrets.engine.ScanError.Unsupported { file, message } => {
+            std.sys.Stdio.eprintln("unsupported: $file: $message")
+            return 1
+        }
+        e => fail e
     }
     std.sys.Stdio.write_out(out)?
     0

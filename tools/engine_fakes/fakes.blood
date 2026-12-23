@@ -24,12 +24,17 @@ pub fn Detectors.new(settings: detect_secrets.model.Settings) -> Detectors fails
 
 pub fn Work.new(d: Detectors) -> Work { Work { unused: d.unused } }
 
-/// Plugin 0 finds `S` and digits, plugin 1 finds `K` and digits.
+/// A digit, or a byte of the lone surrogate the YAML stand-in makes. No other test character has them.
+fn counts(c: u8, first: u8) -> bool {
+    c >= '0' && c <= '9' || first == 'K' && (c == 0xed || c == 0xa0 || c == 0xbd)
+}
+
+/// Plugin 0 finds `S` and digits, plugin 1 finds `K` and digits or surrogates.
 fn search(line: [u8], number: u64, first: u8, plugin: u32, mut hits: Vec<detect_secrets.model.Hit>) {
     let at: u64 = 0
     while at < line.len() {
         let end = at + 1
-        while end < line.len() && line[end] >= '0' && line[end] <= '9' { end += 1 }
+        while end < line.len() && counts(line[end], first) { end += 1 }
         if line[at] == first && end > at + 1 {
             let secret = detect_secrets.model.Span { lo: at.to_u32(), hi: end.to_u32() }
             hits.push(detect_secrets.model.Hit { line: number.to_u32(), plugin, secret })
@@ -137,10 +142,36 @@ pub fn wrap(text: str, how: str, mut out: detect_secrets.model.Lines) {
     if text.contains("MORE") { out.push("S777$how\nK777\n\u{3000}") }
 }
 
-pub fn transform(text: str, mut out: detect_secrets.model.Lines) -> bool {
-    if !text.contains("YAML") { return false }
-    wrap(text, "yaml", mut out)
-    true
+@derive(Copy)
+pub enum Outcome {
+    Lines { surrogates: bool },
+    Refused,
+    Crash,
+    Endless,
+    Unsupported,
+}
+
+/// `RAISE`, `ENDLESS` and `CANNOT` fail; `LONE` turns into a lone surrogate.
+pub fn parse_file(text: str, mut out: detect_secrets.model.Lines) -> Outcome {
+    if text.contains("RAISE") { return .Crash }
+    if text.contains("ENDLESS") { return .Endless }
+    if text.contains("CANNOT") { return .Unsupported }
+    if !text.contains("YAML") { return .Refused }
+    let plain = detect_secrets.model.Lines.new()
+    wrap(text, "yaml", mut plain)
+    for i in 0..plain.len() {
+        let line = plain.line(i)
+        let made = std.bytes.Bytes.new()
+        let at: u64 = 0
+        while at < line.len() {
+            let end = std.bytes.find(line, at, line.len(), "LONE")
+            made.push_bytes(line[at..end])
+            if end < line.len() { for b in [0xedu8, 0xa0u8, 0xbdu8] { made.push_byte(b) } }
+            at = end + 4
+        }
+        out.push(made)
+    }
+    .Lines(text.contains("LONE"))
 }
 
 namespace detect_secrets.state
