@@ -14,7 +14,7 @@ needs {
     let known: Option<Known> = if p.baseline is .Some(b) && b.secrets.len() > 0 { .Some(b.clone()) } else { .None }
     if known is .Some(b) && !baseline_is_staged(b.filename)? { return REFUSED }
 
-    let found = scan(p, p.options.paths, "", 0)?
+    let Found { secrets: found, .. } = scan(p, Job { how: .OneByOne, files: p.options.paths.clone() })?
     let fresh = if known is .Some(b) { found.minus(b.secrets) } else { found.clone() }
     if fresh.len() > 0 {
         let out = if p.options.json { report(fresh, p.settings, false) } else { diagnostics(fresh)? }
@@ -27,14 +27,25 @@ needs {
     kept.trim(.Some(found), p.options.paths, { path => path_exists(path) })
     let outdated = old.version != detect_secrets.VERSION
     if !outdated && kept.exactly_equals(old.secrets) { return 0 }
-    if outdated {
-        fail .NotPorted("upgrading the baseline of an older version from the hook is not ported yet")
-    }
-    overwrite(old.filename, report(kept, p.settings, false))?
+    let text = if outdated { upgraded(old.filename, kept)? } else { report(kept, p.settings, false) }
+    overwrite(old.filename, text)?
     std.sys.Stdio.write_out(
         "The baseline file was updated.\nProbably to keep line numbers of secrets up-to-date.\nPlease `git add ${old.filename}`, thank you.\n\n\n",
     )?
     UPDATED
+}
+
+/// The file `filename` with new results, in the current format.
+priv fn upgraded(filename: str, secrets: detect_secrets.state.Collection) -> str
+needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let text = decode(read_file(filename)?)?
+    try { detect_secrets.state.to_file(detect_secrets.state.update_old(text, secrets)?) } catch {
+        failure => {
+            // The original has opened the file for writing by the time it finds this.
+            if failure is .Crash { message } && message.starts_with("RecursionError") { overwrite(filename, "")? }
+            fail baseline_failure(failure)
+        }
+    }
 }
 
 /// `os.path.exists`.

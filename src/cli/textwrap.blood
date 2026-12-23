@@ -48,7 +48,7 @@ priv fn size(c: Chunk) -> i64 { (c.hi - c.lo).to_i64() }
 
 /// `chunk.strip() == ''`.
 priv fn blank(s: Vec<u32>, c: Chunk) -> bool {
-    for i in c.lo..c.hi { if !is_space(s[i]) { return false } }
+    for i in c.lo..c.hi { if !detect_secrets.pytext.is_space(s[i]) { return false } }
     true
 }
 
