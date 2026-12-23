@@ -78,9 +78,9 @@ pub fn Scanner.scan_owned(
     let .Some(text) = decode(move data) else { return }
     let kind = detect_secrets.detect.file_type(name)
     let made = first_transform(name, text, kind, mut work.made)?
-    work.raw.adopt(move text)
+    work.raw.adopt_whole(move text)
     let found = if made { s.scan_made(name, kind, mut work, mut out)? } else {
-        s.scan_lines(name, kind, work.raw, false, mut work.detect, mut work.filters, mut work.hits, mut work.log, mut work.stale, mut out)?
+        s.scan_lines(name, kind, mut work.raw, false, mut work.detect, mut work.filters, mut work.hits, mut work.log, mut work.stale, mut out)?
     }
     if found || !(kind is .Other) { return }
     work.made.clear()
@@ -112,7 +112,7 @@ priv fn Scanner.scan_made(
     mut out: Vec<detect_secrets.model.Secret>,
 ) -> bool fails { ScanError } {
     work.made.rstrip()
-    s.scan_lines(name, kind, work.made, false, mut work.detect, mut work.filters, mut work.hits, mut work.log, mut work.stale, mut out)?
+    s.scan_lines(name, kind, mut work.made, false, mut work.detect, mut work.filters, mut work.hits, mut work.log, mut work.stale, mut out)?
 }
 
 /// `_process_line_based_plugins`, or `_scan_for_allowlisted_secrets_in_lines` with `allowlisted`. Says
@@ -122,18 +122,19 @@ priv fn Scanner.scan_made(
 /// gives the same secrets as long as nothing goes wrong. If anything does, `replay` starts over in the
 /// original's order, to learn what goes wrong first, or that the original never gets there.
 priv fn Scanner.scan_lines(
-    s: Scanner, name: str, kind: detect_secrets.model.FileType, lines: detect_secrets.model.Lines, allowlisted: bool,
+    s: Scanner, name: str, kind: detect_secrets.model.FileType, mut lines: detect_secrets.model.Lines, allowlisted: bool,
     mut detect: detect_secrets.detect.Work, mut filters: detect_secrets.filters.Work,
     mut hits: Vec<detect_secrets.model.Hit>, mut log: str, mut stale: bool, mut out: Vec<detect_secrets.model.Secret>,
 ) -> bool fails { ScanError } {
     let count = out.len()
     let fine = s.log.is_none() && !s.filters.needs_every_line()
-        && s.scan_quickly(name, kind, lines, allowlisted, mut detect, mut filters, mut hits, mut out)
+        && s.scan_quickly(name, kind, mut lines, allowlisted, mut detect, mut filters, mut hits, mut out)
     if !fine {
         out.truncate(count)
         // Both remember trouble until they are replaced.
         detect = detect_secrets.detect.Work.new(s.detectors)
         filters = detect_secrets.filters.Work.new(s.filters)
+        lines.split()
         s.replay(name, kind, lines, allowlisted, mut log, mut stale, mut out)?
     }
     out.len() > count
@@ -141,13 +142,14 @@ priv fn Scanner.scan_lines(
 
 /// Searches all lines at once. False if anything went wrong, and then `out` has too much or too little.
 priv fn Scanner.scan_quickly(
-    s: Scanner, name: str, kind: detect_secrets.model.FileType, lines: detect_secrets.model.Lines, allowlisted: bool,
+    s: Scanner, name: str, kind: detect_secrets.model.FileType, mut lines: detect_secrets.model.Lines, allowlisted: bool,
     mut detect: detect_secrets.detect.Work, mut filters: detect_secrets.filters.Work,
     mut hits: Vec<detect_secrets.model.Hit>, mut out: Vec<detect_secrets.model.Secret>,
 ) -> bool {
     hits.clear()
     s.detectors.scan(lines, kind, mut detect, mut hits)
     if detect.trouble().is_some() { return false }
+    if hits.len() > 0 { lines.split() }
     let i: u64 = 0
     while i < hits.len() {
         let at = hits[i].line.to_u64()
@@ -362,11 +364,11 @@ pub fn Scanner.scan_allowlisted_bytes(
     let kind = detect_secrets.detect.file_type(name)
     if first_transform(name, text, kind, mut work.made)? {
         work.made.rstrip()
-        let _ = s.scan_lines(name, kind, work.made, true, mut work.detect, mut work.filters, mut work.hits, mut work.log, mut work.stale, mut out)?
+        let _ = s.scan_lines(name, kind, mut work.made, true, mut work.detect, mut work.filters, mut work.hits, mut work.log, mut work.stale, mut out)?
         return true
     }
     work.raw.adopt(move text)
     if work.raw.len() == 0 { fail crash(name, EMPTY_FILE) }
-    let _ = s.scan_lines(name, kind, work.raw, true, mut work.detect, mut work.filters, mut work.hits, mut work.log, mut work.stale, mut out)?
+    let _ = s.scan_lines(name, kind, mut work.raw, true, mut work.detect, mut work.filters, mut work.hits, mut work.log, mut work.stale, mut out)?
     true
 }

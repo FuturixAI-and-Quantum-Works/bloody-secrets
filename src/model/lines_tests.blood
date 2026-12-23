@@ -37,6 +37,25 @@ test "an adopted file keeps its text and hides line endings and trailing space" 
     assert std.bytes.eq(lines.line(1), "y")
 }
 
+test "a whole file finds the line around any place" {
+    let text = "a \n\nb\u{a0}\n  c"
+    let lines = Lines.new()
+    let whole = Lines.new()
+    lines.adopt(text.clone())
+    whole.adopt_whole(text.clone())
+    assert !whole.is_split()
+    for offset in 0..text.len() {
+        let line = lines.line_at(offset, 0)
+        for from in 0..offset + 1 {
+            assert whole.around(offset, from) == (lines.start(line), lines.start(line) + lines.line(line).len())
+        }
+    }
+    whole.split()
+    assert whole.is_split() && whole.len() == lines.len() && std.bytes.eq(whole.line(3), "  c")
+    whole.clear()
+    assert whole.is_split() && whole.len() == 0
+}
+
 test "line_at finds every line of a long file" {
     let text = std.bytes.Bytes.new()
     for i in 0..500 { text.push_u64(i); text.push_byte('\n') }

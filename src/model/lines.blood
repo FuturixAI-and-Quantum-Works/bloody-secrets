@@ -16,6 +16,8 @@ pub struct Lines {
     priv text: std.bytes.Bytes,
     priv file: str = "",
     priv adopted: bool = false,
+    /// `file` was adopted but nobody has looked for its lines, so `at` is empty.
+    priv whole: bool = false,
     priv at: Vec<LineAt>,
 }
 
@@ -30,10 +32,20 @@ pub fn Lines.clear(mut lines: Lines) {
     lines.at.clear()
     lines.file = ""
     lines.adopted = false
+    lines.whole = false
 }
 
+/// Whether the lines are known. Until `split`, those of a file from `adopt_whole` aren't, and only
+/// `bytes`, `file_text` and `around` may be asked.
+@inline
+pub fn Lines.is_split(lines: Lines) -> bool { !lines.whole }
+
 /// How many lines there are.
-pub fn Lines.len(lines: Lines) -> u64 { lines.at.len() }
+pub fn Lines.len(lines: Lines) -> u64 {
+    // Answering 0 would look like a file without secrets.
+    assert !lines.whole
+    lines.at.len()
+}
 
 /// Line `index`, counted from 0.
 pub fn Lines.line(lines: Lines, index: u64) -> [u8] {
@@ -86,11 +98,24 @@ pub fn Lines.file_text(lines: Lines) -> view str { lines.file }
 
 /// Replaces the lines with those of `file`, as Python's `readlines()` splits it, and applies
 /// `rstrip()` to each. `file` must have had its line endings turned into `\n`. Copies no text.
-@overflow(wrap)
 pub fn Lines.adopt(mut lines: Lines, move file: str) {
+    lines.adopt_whole(move file)
+    lines.split()
+}
+
+/// `adopt` without looking for the lines yet. Most files have nothing to find, and then never need it.
+pub fn Lines.adopt_whole(mut lines: Lines, move file: str) {
     lines.clear()
     lines.adopted = true
+    lines.whole = true
     lines.file = file
+}
+
+/// Finishes `adopt_whole`. Does nothing if the lines are known.
+@overflow(wrap)
+pub fn Lines.split(mut lines: Lines) {
+    if !lines.whole { return }
+    lines.whole = false
     let text: [u8] = lines.file
     let n = text.len()
     let lo: u64 = 0
@@ -116,6 +141,18 @@ pub fn Lines.adopt(mut lines: Lines, move file: str) {
         at += 1
     }
     if lo < n { lines.at.push(LineAt { lo, hi: rstrip_end(text, lo, n) }) }
+}
+
+/// Where the line around `offset` of an adopted file starts and ends, without its trailing space.
+/// `from` is some place in that line or before it.
+@inline
+pub fn Lines.around(lines: Lines, offset: u64, from: u64) -> (u64, u64) {
+    let text: [u8] = lines.file
+    let lo = match std.bytes.rfind_byte(text[from..offset], '\n') {
+        .Some(i) => from + i + 1,
+        .None => match std.bytes.rfind_byte(text[0..from], '\n') { .Some(i) => i + 1, .None => 0 },
+    }
+    (lo, rstrip_end(text, lo, std.bytes.find_byte(text, offset, text.len(), '\n')))
 }
 
 /// Applies `rstrip()` to every line. `unstripped` still answers what was there before.

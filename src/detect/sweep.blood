@@ -205,7 +205,9 @@ priv fn leads(b: Block, mut c: Carry, r: Runs) -> Leads {
 /// The line the pass is in.
 @derive(Copy)
 priv struct Place {
+    /// Its number, or the number of the line at `counted` if the buffer isn't split into lines.
     priv line: u64,
+    priv counted: u64,
     /// The line's first byte and the one after its last, in the buffer.
     priv lo: u64,
     priv hi: u64,
@@ -219,10 +221,15 @@ priv fn sweep(
     d: Detectors, lines: detect_secrets.model.Lines, kind: detect_secrets.model.FileType,
     mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
 ) {
-    if lines.len() == 0 || d.on == 0 { return }
     let text = lines.bytes()
-    let start = lines.start(0)
-    let place = Place { line: 0, lo: start, hi: start + lines.line(0).len(), rules: 0, word_end: NONE }
+    if d.on == 0 || (if lines.is_split() { lines.len() == 0 } else { text.is_empty() }) { return }
+    let place = Place { line: 0, counted: 0, lo: 0, hi: 0, rules: 0, word_end: NONE }
+    if lines.is_split() {
+        place.lo = lines.start(0)
+        place.hi = place.lo + lines.line(0).len()
+    } else {
+        place.hi = lines.around(0, 0).1
+    }
     let carry = Carry {}
     let at: u64 = 0
     let n = text.len()
@@ -241,7 +248,7 @@ priv fn sweep(
             follow(d, lines, kind, at + from, found, mut place, mut work, mut hits)
         }
     }
-    run_rules(d, lines, kind, place, mut work, mut hits)
+    run_rules(d, text, lines.is_split(), kind, mut place, mut work, mut hits)
 }
 
 /// Looks at every lead of one block, in order.
@@ -250,22 +257,34 @@ priv fn follow(
     d: Detectors, lines: detect_secrets.model.Lines, kind: detect_secrets.model.FileType,
     base: u64, found: Leads, mut place: Place, mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
 ) {
+    let text = lines.bytes()
+    let split = lines.is_split()
     let rest = found.trigrams | found.closing | found.discord | found.telegram | found.address | found.folds
     while rest != 0 {
         let bit = rest & (0u64.wrapping_sub(rest))
         let at = base + rest.trailing_zeros()
         rest = rest ^ bit
         if at >= place.hi {
-            let line = lines.line_at(at, place.line)
-            if line != place.line {
-                run_rules(d, lines, kind, place, mut work, mut hits)
-                let lo = lines.start(line)
-                place = Place { line, lo, hi: lo + lines.line(line).len(), rules: 0, word_end: NONE }
+            if split {
+                let line = lines.line_at(at, place.line)
+                if line != place.line {
+                    run_rules(d, text, split, kind, mut place, mut work, mut hits)
+                    let lo = lines.start(line)
+                    place = Place { line, counted: 0, lo, hi: lo + lines.line(line).len(), rules: 0, word_end: NONE }
+                }
+            } else {
+                // Past the end of the text there may be leads from what follows it in the last block.
+                if at >= text.len() { continue }
+                let (lo, hi) = lines.around(at, place.hi)
+                if lo != place.lo {
+                    run_rules(d, text, split, kind, mut place, mut work, mut hits)
+                    place = Place { line: place.line, counted: place.counted, lo, hi, rules: 0, word_end: NONE }
+                }
             }
             // Between two lines, or after the last.
             if at >= place.hi { continue }
         }
-        let t = lines.line(place.line)
+        let t = text[place.lo..place.hi]
         let i = at - place.lo
         let open = d.on & ~place.rules
         if open == 0 { continue }
@@ -443,8 +462,15 @@ priv fn discord_dot(t: [u8], i: u64) -> bool {
 
 @inline
 priv fn run_rules(
-    d: Detectors, lines: detect_secrets.model.Lines, kind: detect_secrets.model.FileType,
-    place: Place, mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
+    d: Detectors, text: [u8], split: bool, kind: detect_secrets.model.FileType,
+    mut place: Place, mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
 ) {
-    if place.rules != 0 { exact(d, lines.line(place.line), place.line, kind, place.rules, mut work, mut hits) }
+    if place.rules == 0 { return }
+    let first = hits.len()
+    exact(d, text[place.lo..place.hi], place.line, kind, place.rules, mut work, mut hits)
+    if split || hits.len() == first { return }
+    // Lines are only counted for a hit.
+    place.line += std.bytes.count_byte(text[place.counted..place.lo], '\n')
+    place.counted = place.lo
+    for i in first..hits.len() { hits[i].line = place.line.to_u32() }
 }

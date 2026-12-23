@@ -53,6 +53,12 @@ pub fn Detectors.scan(
     mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
 ) {
     assert d.unused == 0
+    if !lines.is_split() {
+        let own = detect_secrets.model.Lines.new()
+        own.adopt(lines.file_text().to_owned())
+        d.scan(own, kind, mut work, mut hits)
+        return
+    }
     for i in 0..lines.len() {
         search(lines.line(i), i, 'S', 0, mut hits)
         // The file type reaches the plugins.

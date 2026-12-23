@@ -211,6 +211,9 @@ pub fn Work.trouble(work: Work) -> Option<str> { work.trouble.clone() }
 ///
 /// The original keeps a line's hits for one plugin in a set, whose order changes from run to run.
 /// Here they are in the order the plugin finds them, and equal secrets count once, where first found.
+///
+/// `lines` may be a file that isn't split into lines yet (`Lines.adopt_whole`). The hits still name the
+/// lines `Lines.split` will make.
 pub fn Detectors.scan(
     d: Detectors, lines: detect_secrets.model.Lines, kind: detect_secrets.model.FileType,
     mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
