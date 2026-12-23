@@ -1,0 +1,270 @@
+/// `filters/gibberish` and the parts of the `gibberish_detector` package it calls.
+namespace detect_secrets.filters
+
+/// The model has seen each pair this often before training.
+priv const SMOOTHING: i64 = 10
+priv const LETTERS: u64 = 26
+/// Counts up to here are exact as `f64`, so dividing them rounds as Python does.
+priv const EXACT: i64 = 9_007_199_254_740_992
+
+/// Scores for pairs of characters, after normalisation.
+priv struct Model {
+    /// How many times the built-in model alone was merged, up to 3; 0 means `scores` holds the answer.
+    ready: u64,
+    /// Sorted.
+    charset: Vec<u32>,
+    /// `-log(p)` by row and column of `charset`; NaN for a pair the model lacks.
+    scores: Vec<f64>,
+    /// What Python raises as soon as it needs the model.
+    broken: Option<str>,
+}
+
+/// One row of `Model.data`: how often each text follows `key`.
+priv struct Row {
+    key: str,
+    next: Vec<str>,
+    counts: Vec<i64>,
+}
+
+priv fn row_at(mut rows: Vec<Row>, key: str) -> u64 {
+    for i in 0..rows.len() {
+        if rows[i].key == key { return i }
+    }
+    rows.push(Row { key: key.clone(), next: [], counts: [] })
+    rows.len() - 1
+}
+
+/// `Model.update` for one pair.
+priv fn add_count(mut row: Row, next: str, count: i64) {
+    for i in 0..row.next.len() {
+        if row.next[i] == next {
+            row.counts[i] = row.counts[i] + (count - SMOOTHING)
+            return
+        }
+    }
+    row.next.push(next.clone())
+    row.counts.push(count)
+}
+
+/// Merges `models` in order, as repeated calls of `initialize` do. `.None` is the built-in model.
+priv fn load_model(models: Vec<Option<Vec<u8>>>) -> Model fails { Error } {
+    let built_in = true
+    for m in models {
+        if m.is_some() { built_in = false }
+    }
+    if built_in && models.len() >= 1 && models.len() <= 3 {
+        return Model { ready: models.len(), charset: [], scores: [], broken: .None }
+    }
+    let rows: Vec<Row> = []
+    let charset: Vec<u32> = []
+    for m in models {
+        match m {
+            .Some(text) => merge(text, mut rows, mut charset)?,
+            .None => merge_built_in(mut rows, mut charset),
+        }
+    }
+    normalise(rows, move charset)?
+}
+
+priv fn letter(i: u64) -> str {
+    let s = ""
+    s.push_scalar((i + 97).to_u32())
+    s
+}
+
+priv fn merge_built_in(mut rows: Vec<Row>, mut charset: Vec<u32>) {
+    for a in 0..LETTERS {
+        charset.push((a + 97).to_u32())
+        let r = row_at(mut rows, letter(a))
+        for b in 0..LETTERS {
+            add_count(mut rows[r], letter(b), COUNTS[a * LETTERS + b].to_i64())
+        }
+    }
+}
+
+/// `serializer.deserialize` and `Model.update`.
+priv fn merge(text: [u8], mut rows: Vec<Row>, mut charset: Vec<u32>) fails { Error } {
+    let root = std.json.decode_value_bytes(text, 64) catch {
+        std.json.Bad { .. } => { fail Error { message: "ValueError: Invalid model." } }
+    }
+    if !(root is .Object { .. }) { fail Error { message: "TypeError: the gibberish model is not an object" } }
+    let .Some(chars) = root.get_view("charset") else { fail Error { message: "KeyError: 'charset'" } }
+    let .Str(set) = chars else { fail Error { message: "the gibberish model's charset is not text" } }
+    let at: u64 = 0
+    while at < set.len() {
+        let s = detect_secrets.pyre.step(set, at)
+        charset.push(s.c)
+        at = s.next
+    }
+    let .Some(counts) = root.get_view("counts") else { fail Error { message: "KeyError: 'counts'" } }
+    let .Object { keys, values } = counts else { fail Error { message: "the gibberish model's counts are not an object" } }
+    for i in 0..keys.len() {
+        let .Object { keys: nexts, values: numbers } = values.get(i) else {
+            fail Error { message: "a row of the gibberish model is not an object" }
+        }
+        let r = row_at(mut rows, keys.get(i))
+        for j in 0..nexts.len() {
+            let .Some(n) = numbers.get(j).as_i64() else {
+                fail Error { message: "a count in the gibberish model is not a whole number" }
+            }
+            if n >= EXACT || n <= -EXACT { fail Error { message: "a count in the gibberish model is too large" } }
+            add_count(mut rows[r], nexts.get(j), n)
+        }
+    }
+}
+
+/// `Model.normalize`.
+priv fn normalise(rows: Vec<Row>, move charset: Vec<u32>) -> Model fails { Error } {
+    charset.sort_unstable()
+    charset.dedup()
+    let n = charset.len()
+    if n > 4096 { fail Error { message: "the gibberish model's charset is too large" } }
+    let model = Model { ready: 0, charset: move charset, scores: Vec.filled(n * n, std.f64.NAN), broken: .None }
+    if rows.len() == 0 || n == 0 {
+        model.broken = .Some("AssertionError: Attempting to use uninitialized gibberish model.")
+        return model
+    }
+    for row in rows {
+        let total: i64 = 0
+        for c in row.counts {
+            total += c
+            if total >= EXACT || total <= -EXACT { fail Error { message: "the gibberish model's counts are too large" } }
+        }
+        let a = index_of(model.charset, row.key)
+        for i in 0..row.counts.len() {
+            if total == 0 {
+                model.broken = .Some("ZeroDivisionError: division by zero")
+                return model
+            }
+            let p = row.counts[i].to_f64() / total.to_f64()
+            if !(p > 0.0) {
+                model.broken = .Some("ValueError: math domain error")
+                return model
+            }
+            if a is .Some(x) && index_of(model.charset, row.next[i]) is .Some(y) {
+                model.scores[x * n + y] = -log(p)
+            }
+        }
+    }
+    model
+}
+
+/// Where a one-character key is in `charset`.
+priv fn index_of(charset: Vec<u32>, key: str) -> Option<u64> {
+    if key.len() == 0 { return .None }
+    let s = detect_secrets.pyre.step(key, 0)
+    if s.next != key.len() { return .None }
+    find_char(charset, s.c)
+}
+
+priv fn find_char(charset: Vec<u32>, c: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = charset.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if charset[mid] == c { return .Some(mid) }
+        if charset[mid] < c { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// Python 3.12's `sum` of floats, which carries a correction term.
+@derive(Copy)
+priv struct Sum {
+    total: f64,
+    fix: f64,
+    count: u64,
+}
+
+@inline
+priv fn Sum.add(mut s: Sum, x: f64) {
+    if s.count == 0 {
+        s.total = x
+    } else {
+        let t = s.total + x
+        if s.total.abs() >= x.abs() {
+            s.fix += (s.total - t) + x
+        } else {
+            s.fix += (x - t) + s.total
+        }
+        s.total = t
+    }
+    s.count += 1
+}
+
+/// `calculate_probability_of_being_gibberish`.
+priv fn Sum.average(s: Sum) -> f64 {
+    if s.count == 0 { return 0.0 }
+    let sum = if s.fix != 0.0 && s.fix.is_finite() { s.total + s.fix } else { s.total }
+    sum / s.count.to_f64()
+}
+
+/// The score of text that `str.lower` was applied to, or `.None` for Python's `KeyError`.
+priv fn score(model: Model, lowered: [u8]) -> Option<f64> {
+    let sum = Sum { total: 0.0, fix: 0.0, count: 0 }
+    let before: Option<u64> = .None
+    let at: u64 = 0
+    while at < lowered.len() {
+        let index: Option<u64> = .None
+        if model.ready > 0 {
+            let b = lowered[at]
+            at += 1
+            if b >= 'a' && b <= 'z' { index = .Some((b - 'a').to_u64()) }
+        } else {
+            let s = detect_secrets.pyre.step(lowered, at)
+            at = s.next
+            index = find_char(model.charset, s.c)
+        }
+        let .Some(b) = index else { continue }
+        if before is .Some(a) {
+            let x = match model.ready {
+                1 => std.f64.from_bits(SCORES_1[a * LETTERS + b]),
+                2 => std.f64.from_bits(SCORES_2[a * LETTERS + b]),
+                3 => std.f64.from_bits(SCORES_3[a * LETTERS + b]),
+                _ => model.scores[a * model.charset.len() + b],
+            }
+            if x.is_nan() { return .None }
+            sum.add(x)
+        }
+        before = .Some(b)
+    }
+    .Some(sum.average())
+}
+
+/// `log` of glibc 2.39 on a CPU with FMA, for normal positive `x`. Blood's own `ln` can differ in
+/// the last bit. The order of operations is the compiled library's.
+@overflow(wrap)
+priv fn log(x: f64) -> f64 {
+    let ix = x.to_bits()
+    if ix == 0x3ff0000000000000 { return 0.0 }
+    if ix - 0x3fee000000000000 < 0x3090000000000 {
+        let r = x - 1.0
+        let r2 = r * r
+        let r3 = r * r2
+        let low = fma(r2, near(3), fma(r, near(2), near(1)))
+        let mid = fma(r2, near(6), fma(r, near(5), near(4)))
+        let high = fma(r3, near(10), fma(r2, near(9), fma(r, near(8), near(7))))
+        let y = fma(fma(high, r3, mid), r3, low)
+        let split: f64 = 134217728.0
+        let rhi = fma(-split, r, fma(r, split, r))
+        let square = rhi * rhi
+        let hi = fma(square, near(0), r)
+        let lo = fma(near(0) * (r - rhi), r + rhi, fma(square, near(0), r - hi))
+        return hi + fma(y, r3, lo)
+    }
+    let tmp = ix - 0x3fe6000000000000
+    let i = (tmp >> 45) % 128
+    let k = (tmp.to_i64() >> 52).to_f64()
+    let z = std.f64.from_bits(ix - (tmp & 0xfff0000000000000))
+    let r = fma(z, std.f64.from_bits(LOG[18 + i * 2]), -1.0)
+    let w = fma(k, std.f64.from_bits(LOG[0]), std.f64.from_bits(LOG[19 + i * 2]))
+    let hi = r + w
+    let lo = fma(k, std.f64.from_bits(LOG[1]), (w - hi) + r)
+    let r2 = r * r
+    let tail = fma(fma(r, far(4), far(3)), r2, fma(r, far(2), far(1)))
+    fma(r * r2, tail, fma(r2, far(0), lo)) + hi
+}
+
+priv fn fma(x: f64, y: f64, z: f64) -> f64 { std.f64.fma(x, y, z) }
+priv fn far(i: u64) -> f64 { std.f64.from_bits(LOG[2 + i]) }
+priv fn near(i: u64) -> f64 { std.f64.from_bits(LOG[7 + i]) }

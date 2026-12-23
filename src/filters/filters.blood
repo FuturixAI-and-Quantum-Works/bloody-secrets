@@ -1,26 +1,102 @@
 /// Decides which files, lines and secrets to ignore. Owner: filters.
+///
+/// The original picks filters for each of its four passes by parameter name, calls them with what
+/// the pass knows, and skips one that raises `TypeError` for a missing argument. What is left:
+///
+/// | Pass | Filters that run | Here |
+/// |---|---|---|
+/// | `filename` | those that take only a file name | `skips_file` |
+/// | `line` | allowlist, indirect reference, `--exclude-lines` | `skips_line` |
+/// | `secret` | all that take a secret, but not verification, which also wants `context` | `skips_secret` |
+/// | `context` | allowlist again, verification | `skips_secret` |
+///
+/// The answer is an OR, so order matters only when a filter raises. Those that can raise keep the
+/// order of the settings.
 namespace detect_secrets.filters
+
+priv enum Kind {
+    Allowlist,
+    /// `is_baseline_file` and the name it compares with. `.None` raises `KeyError`.
+    Baseline { name: Option<str> },
+    NonText,
+    LockFile,
+    Swagger,
+    Indirect,
+    Sequential,
+    Uuid,
+    LikelyId,
+    Templated,
+    Dollar,
+    NotAlphanumeric,
+    ExcludeFile { patterns: Patterns },
+    ExcludeLine { patterns: Patterns },
+    ExcludeSecret { patterns: Patterns },
+    WordList { words: Words },
+    Gibberish { model: Model, limit: Limit },
+}
+
+@derive(Copy, Eq)
+priv enum Pass { File, Line, Secret, Context }
+
+/// `pattern` of a `regex` filter.
+priv struct Patterns {
+    regexes: Vec<detect_secrets.pyre.Regex>,
+    /// What Python raises whenever the filter runs.
+    broken: Option<str>,
+}
+
+priv struct Words {
+    /// `.None` when there are too few or too many words for an automaton.
+    automaton: Option<regex.AhoCorasick>,
+    list: Vec<str>,
+    broken: Option<str>,
+}
+
+@derive(Copy)
+priv enum Limit {
+    At { value: f64 },
+    /// Comparing with it raises `TypeError`, so the filter never applies.
+    NotNumber,
+    Missing,
+}
 
 /// The configured filters. Read-only, so every worker can share one.
 pub struct Filters {
-    priv count: u64,
+    priv kinds: Vec<Kind>,
+    priv invalid: Vec<str>,
 }
 
 /// One worker's reusable memory, including the regexes it has compiled so far.
 pub struct Work {
-    priv unused: u64,
+    priv scratch: detect_secrets.pyre.Scratch,
+    priv lowered: std.bytes.Bytes,
+    priv stopped: Option<str>,
 }
 
 /// Why the configured filters can't be used.
 @derive(Show)
 pub struct Error { pub message: str }
 
+/// A word list that was loaded before the current one. The original keeps adding to one automaton.
+pub struct WordFile {
+    pub text: Vec<u8>,
+    pub min_length: i64 = 3,
+}
+
 /// The files some filters need, read by the caller because this package does no I/O.
 pub struct Inputs {
     /// The word list named by the `wordlist` filter.
     pub word_list: Option<Vec<u8>> = .None,
-    /// The model named by the `gibberish` filter, or `.None` for the built-in one.
-    pub gibberish_model: Option<Vec<u8>> = .None,
+    /// Word lists the same process loaded earlier, such as a baseline's before `--word-list`.
+    pub earlier_word_lists: Vec<WordFile> = [],
+    /// Every model the process merges, in order; `.None` is the built-in one. The last is the one the
+    /// `gibberish` filter names.
+    ///
+    /// The original merges a model each time it configures itself, and merging one again changes its
+    /// scores. The list is: the baseline's model if a baseline with the filter was loaded, then the
+    /// command line's, then the command line's again if `scan` got more than one file, because each
+    /// worker process configures itself too. `tools/gibberish_rounds.py` checks this.
+    pub gibberish_models: Vec<Option<Vec<u8>>> = [.None],
 }
 
 /// What a secret filter may look at.
@@ -34,25 +110,443 @@ pub struct Subject {
     pub secret: detect_secrets.model.Span,
 }
 
+priv const PREFIX: str = "detect_secrets.filters."
+
 /// Reads the filters from `settings`. Filters that need the file system, the network or Python
 /// (`is_invalid_file`, verification, custom ones) are the engine's job and are skipped here.
+///
+/// Fails when the original stops before it reads any file, and for settings this port can't
+/// follow. What the original only trips over later is reported by `Work.stopped` at that point.
 pub fn Filters.new(settings: detect_secrets.model.Settings, inputs: Inputs) -> Filters fails { Error } {
-    Filters { count: settings.filters.len() }
+    let f = Filters { kinds: [], invalid: [] }
+    for entry in settings.filters { add_filter(mut f, entry, settings.profile, inputs)? }
+    let careful = false
+    for kind in f.kinds {
+        if can_raise(kind) { careful = true }
+    }
+    if !careful { f.kinds.sort_by { a, b => cost(a).cmp(cost(b)) } }
+    f
+}
+
+/// Filters that don't exist. The original logs `Invalid filter: NAME` for each and goes on.
+pub fn Filters.invalid(f: Filters) -> [str] { f.invalid }
+
+/// Whether the original stops at the first line it gets to, because a pattern for lines is broken.
+/// The engine must then pass every line to `skips_line`, not only those with a hit.
+pub fn Filters.needs_every_line(f: Filters) -> bool {
+    for kind in f.kinds {
+        if kind is .ExcludeLine { patterns } && patterns.broken.is_some() { return true }
+    }
+    false
 }
 
 /// Empty scratch memory for `f`.
-pub fn Work.new(f: Filters) -> Work { Work { unused: f.count } }
+pub fn Work.new(f: Filters) -> Work {
+    Work { scratch: detect_secrets.pyre.Scratch.new(), lowered: std.bytes.Bytes.new(), stopped: .None }
+}
+
+/// The first reason this worker's answers can't be trusted: the original would have ended with a
+/// traceback, or a pattern needed more steps than the engine allows. The engine must check it after
+/// each file. Until then the `skips_*` functions answer `false`, so nothing goes missing quietly.
+pub fn Work.stopped(work: Work) -> Option<view str> {
+    if work.stopped is .Some(why) { return .Some(why) }
+    .None
+}
 
 /// Whether a filter that looks only at the file name ignores it.
-pub fn Filters.skips_file(f: Filters, filename: str, mut work: Work) -> bool { false }
+pub fn Filters.skips_file(f: Filters, filename: str, mut work: Work) -> bool {
+    let name: [u8] = filename
+    let none = name[..0]
+    let subject = Subject {
+        filename, line: none, previous_line: none, plugin: "", secret: detect_secrets.model.Span { lo: 0, hi: 0 },
+    }
+    applies(f, .File, subject, mut work)
+}
 
 /// Whether a filter ignores the whole line. `line` has had Python's `rstrip()` applied.
+///
+/// `--string` never asks this: the original skips the pass for a string.
 pub fn Filters.skips_line(
     f: Filters, filename: str, line: [u8], previous_line: [u8], mut work: Work,
-) -> bool { false }
+) -> bool {
+    let subject = Subject {
+        filename, line, previous_line, plugin: "", secret: detect_secrets.model.Span { lo: 0, hi: 0 },
+    }
+    applies(f, .Line, subject, mut work)
+}
 
 /// Whether a filter ignores the secret.
-pub fn Filters.skips_secret(f: Filters, subject: Subject, mut work: Work) -> bool { false }
+pub fn Filters.skips_secret(f: Filters, subject: Subject, mut work: Work) -> bool {
+    applies(f, .Secret, subject, mut work) || applies(f, .Context, subject, mut work)
+}
 
-/// `is_line_allowlisted` by itself, for `--only-allowlisted`.
-pub fn is_allowlisted(filename: str, line: [u8], previous_line: [u8], mut work: Work) -> bool { false }
+/// `is_line_allowlisted` by itself, for `--only-allowlisted`. The original also takes that filter out
+/// of the settings first, so `Filters` must be built without it.
+pub fn is_allowlisted(filename: str, line: [u8], previous_line: [u8], mut work: Work) -> bool {
+    line_allowlisted(filename, line, previous_line)
+}
+
+priv fn pass_of(kind: Kind) -> Pass {
+    match kind {
+        .Baseline { .. } | .NonText | .LockFile | .Swagger | .ExcludeFile { .. } => .File,
+        .Indirect | .ExcludeLine { .. } => .Line,
+        .Allowlist => .Context,
+        _ => .Secret,
+    }
+}
+
+priv fn applies(f: Filters, pass: Pass, subject: Subject, mut work: Work) -> bool {
+    if work.stopped.is_some() { return false }
+    for kind in f.kinds {
+        let own = pass_of(kind)
+        if own != pass && !(kind is .Allowlist && pass == .Line) { continue }
+        if ignores(kind, subject, mut work) { return true }
+        if work.stopped.is_some() { return false }
+    }
+    false
+}
+
+priv fn ignores(kind: Kind, subject: Subject, mut work: Work) -> bool {
+    let secret = subject.line[subject.secret.lo..subject.secret.hi]
+    match kind {
+        .Allowlist => line_allowlisted(subject.filename, subject.line, subject.previous_line),
+        .Baseline { name } => match name {
+            .Some(own) => std.bytes.eq(basename(subject.filename), own),
+            .None => stop(mut work, "KeyError: 'filename'"),
+        },
+        .NonText => is_listed(NON_TEXT, extension(subject.filename)),
+        .LockFile => is_listed(LOCK_FILES, basename(subject.filename)),
+        .Swagger => subject.filename.contains("swagger"),
+        .Indirect => is_indirect(subject.line),
+        .Sequential => is_sequential(secret),
+        .Uuid => is_uuid(secret),
+        .LikelyId => !is_regex_based(subject.plugin) && is_likely_id(subject.line, secret),
+        .Templated => is_templated(secret),
+        .Dollar => secret.len() > 0 && secret[0] == '$',
+        .NotAlphanumeric => !has_letter(secret),
+        .ExcludeFile { patterns } => any_match(patterns, subject.filename, mut work),
+        .ExcludeLine { patterns } => any_match(patterns, subject.line, mut work),
+        .ExcludeSecret { patterns } => any_match(patterns, secret, mut work),
+        .WordList { words } => has_word(words, secret, mut work),
+        .Gibberish { model, limit } => is_word_like(model, limit, subject.plugin, secret, mut work),
+    }
+}
+
+priv fn stop(mut work: Work, why: str) -> bool {
+    work.stopped = .Some(why.clone())
+    false
+}
+
+/// `isinstance(plugin, RegexBasedDetector)`: true for every built-in plugin but these.
+priv fn is_regex_based(plugin: str) -> bool {
+    plugin != "Base64HighEntropyString" && plugin != "HexHighEntropyString" && plugin != "KeywordDetector"
+}
+
+priv fn any_match(patterns: Patterns, text: [u8], mut work: Work) -> bool {
+    if patterns.broken is .Some(why) { return stop(mut work, why) }
+    for r in patterns.regexes {
+        let hit = r.matches(text, mut work.scratch) catch {
+            detect_secrets.pyre.OutOfSteps { .. } => {
+                return stop(mut work, "an --exclude pattern needs too many steps on this text")
+            }
+        }
+        if hit { return true }
+    }
+    false
+}
+
+priv fn has_word(words: Words, secret: [u8], mut work: Work) -> bool {
+    if words.broken is .Some(why) { return stop(mut work, why) }
+    work.lowered.clear()
+    detect_secrets.pyre.push_lower(secret, mut work.lowered)
+    let text: [u8] = work.lowered
+    if words.automaton is .Some(a) { return a.find_bytes_at(text, 0).is_some() }
+    for word in words.list {
+        if std.bytes.find(text, 0, text.len(), word) < text.len() { return true }
+    }
+    false
+}
+
+/// `gibberish.should_exclude_secret`.
+priv fn is_word_like(model: Model, limit: Limit, plugin: str, secret: [u8], mut work: Work) -> bool {
+    if plugin == "PrivateKeyDetector" { return false }
+    let plain = true
+    for b in secret {
+        if !is_hex(b) && b != '-' { plain = false }
+    }
+    if plain { return false }
+    if model.broken is .Some(why) { return stop(mut work, why) }
+    if limit is .Missing { return stop(mut work, "KeyError: 'limit'") }
+    work.lowered.clear()
+    detect_secrets.pyre.push_lower(secret, mut work.lowered)
+    let .Some(value) = score(model, work.lowered) else { return stop(mut work, "KeyError: the gibberish model lacks a pair of characters") }
+    match limit {
+        .At { value: most } => !(value > most),
+        _ => false,
+    }
+}
+
+priv fn can_raise(kind: Kind) -> bool {
+    match kind {
+        .Baseline { name } => name.is_none(),
+        .ExcludeFile { patterns } | .ExcludeLine { patterns } | .ExcludeSecret { patterns } => patterns.broken.is_some(),
+        .WordList { words } => words.broken.is_some(),
+        .Gibberish { model, limit } => model.ready == 0 || limit is .Missing,
+        _ => false,
+    }
+}
+
+/// Cheap filters first.
+priv fn cost(kind: Kind) -> u64 {
+    match kind {
+        .Dollar | .Templated => 0,
+        .NotAlphanumeric | .Sequential | .NonText | .LockFile | .Swagger | .Baseline { .. } => 1,
+        .Uuid | .LikelyId | .Allowlist => 2,
+        .Indirect => 3,
+        .WordList { .. } | .Gibberish { .. } => 4,
+        .ExcludeFile { .. } | .ExcludeLine { .. } | .ExcludeSecret { .. } => 5,
+    }
+}
+
+priv fn option_of(entry: detect_secrets.model.Entry, key: str) -> Option<view detect_secrets.pyjson.Value> {
+    for i in 0..entry.options.len() {
+        if entry.options[i].key == key { return .Some(entry.options[i].value) }
+    }
+    .None
+}
+
+priv fn add_filter(
+    mut f: Filters, entry: detect_secrets.model.Entry, profile: detect_secrets.model.Profile, inputs: Inputs,
+) fails { Error } {
+    let path: view str = entry.name
+    let scheme = scheme_of(path)
+    if scheme.len() > 0 {
+        if scheme != "file" { f.invalid.push(path.to_owned()) }
+        return
+    }
+    if !path.contains(".") {
+        fail Error { message: "ValueError: not enough values to unpack: the filter $path has no module" }
+    }
+    if !path.starts_with(PREFIX) { return }
+    let name: view str = path[PREFIX.len()..]
+    let kind: Kind = match name {
+        "common.is_invalid_file" => return,
+        "common.is_ignored_due_to_verification_policies" => return,
+        "allowlist.is_line_allowlisted" => .Allowlist,
+        "common.is_baseline_file" => .Baseline(match option_of(entry, "filename") {
+            .Some(value) => match value {
+                .Text { value: own } => .Some(own.clone()),
+                // Anything else never equals a name.
+                _ => .Some("/"),
+            },
+            .None => .None,
+        }),
+        "heuristic.is_non_text_file" => .NonText,
+        "heuristic.is_lock_file" => .LockFile,
+        "heuristic.is_swagger_file" => .Swagger,
+        "heuristic.is_indirect_reference" => .Indirect,
+        "heuristic.is_sequential_string" => .Sequential,
+        "heuristic.is_potential_uuid" => .Uuid,
+        "heuristic.is_likely_id_string" => .LikelyId,
+        "heuristic.is_templated_secret" => .Templated,
+        "heuristic.is_prefixed_with_dollar_sign" => .Dollar,
+        "heuristic.is_not_alphanumeric_string" => .NotAlphanumeric,
+        "regex.should_exclude_file" => {
+            let .Some(patterns) = read_patterns(entry)? else { return }
+            .ExcludeFile(move patterns)
+        },
+        "regex.should_exclude_line" => {
+            let .Some(patterns) = read_patterns(entry)? else { return }
+            .ExcludeLine(move patterns)
+        },
+        "regex.should_exclude_secret" => {
+            let .Some(patterns) = read_patterns(entry)? else { return }
+            .ExcludeSecret(move patterns)
+        },
+        "wordlist.should_exclude_secret" => .WordList(read_words(entry, profile, inputs)?),
+        "gibberish.should_exclude_secret" => .Gibberish {
+            model: read_model(entry, profile, inputs)?,
+            limit: match option_of(entry, "limit") {
+                .None => .Missing,
+                .Some(value) => match number_of(value) {
+                    .Some(n) => .At(n),
+                    .None => .NotNumber,
+                },
+            },
+        },
+        _ => {
+            if is_listed(ATTRIBUTES, name) {
+                fail Error { message: "$path is not a filter this port can run" }
+            }
+            f.invalid.push(path.to_owned())
+            return
+        },
+    }
+    f.kinds.push(move kind)
+}
+
+/// `urlparse(path).scheme`.
+priv fn scheme_of(path: str) -> str {
+    let text: [u8] = path
+    let n = std.bytes.find_byte(text, 0, text.len(), ':')
+    if n == text.len() || n == 0 || !std.text.is_ascii_alpha(text[0]) { return "" }
+    for b in text[..n] {
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '+' && b != '-' && b != '.' { return "" }
+    }
+    std.text.ascii_lower_str(path[..n].clone())
+}
+
+priv fn number_of(value: detect_secrets.pyjson.Value) -> Option<f64> {
+    match value {
+        .Float { value: x } => .Some(x),
+        .Int { digits } => .Some(std.num.parse_f64(digits) ?? std.f64.INFINITY),
+        .Bool { value: yes } => .Some(if yes { 1.0 } else { 0.0 }),
+        _ => .None,
+    }
+}
+
+/// Compiles `pattern`, stopping where Python would: at the first item that raises. `.None` means it
+/// raises `TypeError`, which the original treats as a filter that doesn't fit.
+priv fn read_patterns(entry: detect_secrets.model.Entry) -> Option<Patterns> fails { Error } {
+    let out = Patterns { regexes: [], broken: .None }
+    let .Some(value) = option_of(entry, "pattern") else {
+        out.broken = .Some("KeyError: 'pattern'")
+        return .Some(move out)
+    }
+    match value {
+        .List { items } => for item in items {
+            let .Text { value: text } = item else { return .None }
+            if !compile_into(mut out, text)? { break }
+        },
+        // Python goes through text one character at a time.
+        .Text { value: text } => {
+            let at: u64 = 0
+            while at < text.len() {
+                let next = detect_secrets.pyre.step(text, at).next
+                if !compile_into(mut out, text[at..next])? { break }
+                at = next
+            }
+        },
+        .Dict { pairs } => for pair in pairs {
+            if !compile_into(mut out, pair.key)? { break }
+        },
+        _ => return .None,
+    }
+    .Some(move out)
+}
+
+priv fn compile_into(mut out: Patterns, text: str) -> bool fails { Error } {
+    let compiled = detect_secrets.pyre.Regex.compile(text, false) catch {
+        detect_secrets.pyre.Refused { why, ours } => {
+            if ours { fail Error { message: "can't run the pattern $text: $why" } }
+            out.broken = .Some("re.error: $why")
+            return false
+        }
+    }
+    out.regexes.push(move compiled)
+    true
+}
+
+/// `wordlist.initialize`.
+priv fn read_words(
+    entry: detect_secrets.model.Entry, profile: detect_secrets.model.Profile, inputs: Inputs,
+) -> Words fails { Error } {
+    let words = Words { automaton: .None, list: [], broken: .None }
+    let named = option_of(entry, "file_name").is_some()
+    if profile == .Plain {
+        let why = "ModuleNotFoundError: No module named 'ahocorasick'"
+        if named { fail Error { message: move why } }
+        words.broken = .Some(move why)
+        return words
+    }
+    let seen: Set<str> = Set.new()
+    for file in inputs.earlier_word_lists { add_words(file.text, file.min_length.to_f64(), mut words, mut seen)? }
+    if inputs.word_list is .Some(text) {
+        let shortest = 3.0
+        if option_of(entry, "min_length") is .Some(value) {
+            let .Some(n) = number_of(value) else {
+                fail Error { message: "TypeError: min_length of the word list is not a number" }
+            }
+            shortest = n
+        }
+        add_words(text, shortest, mut words, mut seen)?
+    } else if named {
+        fail Error { message: "the word list was not read" }
+    }
+    if words.list.len() == 0 {
+        words.broken = .Some("AttributeError: Not an Aho-Corasick automaton yet")
+    } else {
+        words.automaton = regex.aho_build(words.list)
+    }
+    words
+}
+
+priv fn add_words(text: [u8], shortest: f64, mut words: Words, mut seen: Set<str>) fails { Error } {
+    std.bytes.validate_utf8(text) catch {
+        std.Malformed { .. } => { fail Error { message: "UnicodeDecodeError: the word list is not UTF-8" } }
+    }
+    let lowered = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at
+        while end < text.len() && text[end] != '\n' && text[end] != '\r' { end += 1 }
+        lowered.clear()
+        detect_secrets.pyre.push_lower(text[at..end], mut lowered)
+        at = end + 1
+        let word = strip(lowered)
+        let n: u64 = 0
+        for b in word {
+            if (b & 0xc0) != 0x80 { n += 1 }
+        }
+        // The automaton ignores an empty word.
+        if n == 0 || n.to_f64() < shortest { continue }
+        let owned = std.text.from_utf8_lossy(word)
+        if seen.insert(owned.clone()) { words.list.push(move owned) }
+    }
+}
+
+/// `str.strip`.
+priv fn strip(text: [u8]) -> [u8] {
+    let lo: u64 = 0
+    while lo < text.len() {
+        let s = detect_secrets.pyre.step(text, lo)
+        if !detect_secrets.pyre.is_space(s.c) { break }
+        lo = s.next
+    }
+    let hi = text.len()
+    while hi > lo {
+        let i = detect_secrets.pyre.step_back(text, hi)
+        if !detect_secrets.pyre.is_space(detect_secrets.pyre.step(text, i).c) { break }
+        hi = i
+    }
+    text[lo..hi]
+}
+
+/// `gibberish.initialize`.
+priv fn read_model(
+    entry: detect_secrets.model.Entry, profile: detect_secrets.model.Profile, inputs: Inputs,
+) -> Model fails { Error } {
+    if profile == .Plain {
+        let why = "ModuleNotFoundError: No module named 'gibberish_detector'"
+        if option_of(entry, "limit").is_some() { fail Error { message: move why } }
+        return Model { ready: 0, charset: [], scores: [], broken: .Some(move why) }
+    }
+    let named = false
+    if option_of(entry, "model") is .Some(value) {
+        // An empty path means the built-in model.
+        named = !(value is .Null) && !(value is .Text { value: path } && path.len() == 0)
+    }
+    let n = inputs.gibberish_models.len()
+    if named && (n == 0 || inputs.gibberish_models[n - 1].is_none()) {
+        fail Error { message: "the gibberish model was not read" }
+    }
+    load_model(inputs.gibberish_models)?
+}
+
+/// The gibberish score of lowered text, for the comparison tool.
+pub fn gibberish_score(f: Filters, lowered: [u8]) -> Option<f64> {
+    for kind in f.kinds {
+        if kind is .Gibberish { model, .. } && model.broken.is_none() { return score(model, lowered) }
+    }
+    .None
+}

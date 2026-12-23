@@ -1,0 +1,257 @@
+/// Development tool for `tools/pyre_gate.py` and `tools/filters_gate.py`.
+namespace detect_secrets.filters_probe
+
+/// Args: MODE FILE. See each mode for its input; strings are hex so that they can hold anything.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try { run()? } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("filters-probe: cannot read or write $path"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("filters-probe: input is not valid UTF-8 or hex"); 1 }
+    }
+}
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: filters-probe regex|pcre|filters|scores|lower FILE")
+        return 2
+    }
+    let input = std.sys.Fs.read_text(args[1])?
+    let out = std.bytes.Bytes.new()
+    match args[0] {
+        "regex" => run_regex(input, mut out)?,
+        "filters" => run_filters(input, mut out)?,
+        "scores" => run_scores(input, mut out)?,
+        "lower" => for line in input.lines() {
+            let lowered = std.bytes.Bytes.new()
+            detect_secrets.pyre.push_lower(text(line)?, mut lowered)
+            out.push_str("${std.text.to_hex(std.bytes.of_str(std.bytes.Bytes.into_str_lossy(move lowered)))}\n")
+        },
+        "pcre" => for line in input.lines() {
+            let result = try detect_secrets.pyre.to_pcre(text(line[2..line.len()])?, line.starts_with("i"))
+            match result {
+                .Ok(p) => out.push_str("$p\n"),
+                .Err(e) => out.push_str("refused: ${e.why}\n"),
+            }
+        },
+        _ => return 2,
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+fn text(hex: str) -> str fails { std.Malformed } { std.text.from_utf8(std.enc.hex_decode_vec(hex)?)? }
+
+/// Input: `P<TAB>i|-<TAB>pattern`, each followed by its `S<TAB>from<TAB>end<TAB>subject` lines, with
+/// byte offsets. Output: `ok`, `python <error as hex>` or `ours <reason>` for a pattern, and for a
+/// subject `-`, `steps`, or the span of every group with `-` for an unset one.
+fn run_regex(input: str, mut out: std.bytes.Bytes) fails { std.Malformed } {
+    let current: Option<detect_secrets.pyre.Regex> = .None
+    let scratch = detect_secrets.pyre.Scratch.new()
+    for line in input.lines() {
+        let f = line.split("\t")
+        if f[0] == "P" {
+            let compiled = try detect_secrets.pyre.Regex.compile(text(f[2])?, f[1] == "i")
+            match move compiled {
+                .Ok(r) => {
+                    current = .Some(move r)
+                    out.push_str("ok\n")
+                },
+                .Err(e) => {
+                    current = .None
+                    if e.ours {
+                        out.push_str("ours ${e.why}\n")
+                    } else {
+                        out.push_str("python ${std.text.to_hex(std.bytes.of_str(e.why))}\n")
+                    }
+                },
+            }
+            continue
+        }
+        let .Some(r) = current else {
+            out.push_str("skipped\n")
+            continue
+        }
+        let subject = text(f[3])?
+        let from = number(f[1])
+        let end = number(f[2])
+        let found = try r.captures(subject, from, end, mut scratch)
+        let whole = try r.search(subject, from, end, mut scratch)
+        match found {
+            .Err(_) => out.push_str("steps\n"),
+            .Ok(.None) => out.push_str(if whole is .Ok(.None) { "-\n" } else { "search disagrees\n" }),
+            .Ok(.Some(groups)) => {
+                for i in 0..groups.len() {
+                    if i > 0 { out.push_str(" ") }
+                    if groups[i] is .Some(s) { out.push_str("${s.lo}:${s.hi}") } else { out.push_str("-") }
+                }
+                if !(whole is .Ok(.Some(_))) { out.push_str(" search disagrees") }
+                out.push_str("\n")
+            },
+        }
+    }
+}
+
+fn number(digits: str) -> u64 { std.num.parse_u64(digits) ?? 0 }
+
+/// Input: `C<TAB>config` lines, each followed by its queries. A config is hex JSON with `profile`,
+/// `filters` (each with its `path`), `words` (`[text, min_length]`), `models` (text or null); the
+/// last of `words` and `models` is the current one. Output: `ok` and the invalid filters, or
+/// `error MESSAGE`. Queries, all with hex text: `F name`, `L name line previous`,
+/// `S name plugin lo hi line previous`, `A name line previous`. Output: `0`, `1` or `stopped WHY`.
+fn run_filters(input: str, mut out: std.bytes.Bytes) fails { std.Malformed } {
+    let current: Option<detect_secrets.filters.Filters> = .None
+    let work: Option<detect_secrets.filters.Work> = .None
+    for line in input.lines() {
+        let f = line.split("\t")
+        if f[0] == "C" {
+            let config = text(f[1])?
+            let made = try configure(config)
+            match move made {
+                .Ok(filters) => {
+                    out.push_str("ok")
+                    for name in filters.invalid() { out.push_str(" $name") }
+                    if filters.needs_every_line() { out.push_str(" every-line") }
+                    out.push_str("\n")
+                    work = .Some(detect_secrets.filters.Work.new(filters))
+                    current = .Some(move filters)
+                },
+                .Err(e) => {
+                    current = .None
+                    out.push_str("error ${e.message}\n")
+                },
+            }
+            continue
+        }
+        let .Some(filters) = current else {
+            out.push_str("skipped\n")
+            continue
+        }
+        let .Some(w) = work else { continue }
+        let name = text(f[1])?
+        let yes = match f[0] {
+            "F" => filters.skips_file(name, mut w),
+            "L" => filters.skips_line(name, text(f[2])?, text(f[3])?, mut w),
+            "A" => detect_secrets.filters.is_allowlisted(name, text(f[2])?, text(f[3])?, mut w),
+            _ => {
+                let row = text(f[5])?
+                let before = text(f[6])?
+                let row_bytes: [u8] = row
+                let before_bytes: [u8] = before
+                filters.skips_secret(
+                    detect_secrets.filters.Subject {
+                        filename: name, line: row_bytes, previous_line: before_bytes, plugin: f[2],
+                        secret: detect_secrets.model.Span { lo: number(f[3]).to_u32(), hi: number(f[4]).to_u32() },
+                    }, mut w,
+                )
+            },
+        }
+        if w.stopped() is .Some(why) {
+            out.push_str("stopped $why\n")
+            work = .Some(detect_secrets.filters.Work.new(filters))
+        } else {
+            out.push_str(if yes { "1\n" } else { "0\n" })
+        }
+    }
+}
+
+fn configure(json: str) -> detect_secrets.filters.Filters fails { detect_secrets.filters.Error } {
+    let root = std.json.decode_value_bytes(json, 64) catch {
+        std.json.Bad { .. } => { fail detect_secrets.filters.Error { message: "probe: bad JSON" } }
+    }
+    let plain = root.get_view("profile") is .Some(p) && p is .Str("plain")
+    let settings = detect_secrets.model.Settings {
+        profile: if plain { .Plain } else { .Extras },
+    }
+    if root.get_view("filters") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let .Dict { pairs } = convert(items.get(i)) else { continue }
+            let entry = detect_secrets.model.Entry { name: "" }
+            for pair in move pairs {
+                if pair.key == "path" {
+                    if pair.value is .Text { value } { entry.name = value.clone() }
+                } else {
+                    entry.options.push(move pair)
+                }
+            }
+            settings.filters.push(move entry)
+        }
+    }
+    let inputs = detect_secrets.filters.Inputs { gibberish_models: [] }
+    if root.get_view("words") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let .List { items: file } = convert(items.get(i)) else { continue }
+            let .Text { value: body } = file[0] else { continue }
+            let .Int { digits } = file[1] else { continue }
+            let bytes = std.bytes.of_str(body)
+            if i + 1 == items.len() {
+                inputs.word_list = .Some(move bytes)
+            } else {
+                inputs.earlier_word_lists.push(detect_secrets.filters.WordFile {
+                    text: move bytes, min_length: std.num.parse_i64(digits) ?? 0,
+                })
+            }
+        }
+    }
+    if root.get_view("models") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let model: Option<Vec<u8>> = match convert(items.get(i)) {
+                .Text { value } => .Some(std.bytes.of_str(value)),
+                _ => .None,
+            }
+            inputs.gibberish_models.push(move model)
+        }
+    }
+    detect_secrets.filters.Filters.new(settings, inputs)?
+}
+
+/// The project's own parser is another module's work, so this uses std's.
+fn convert(v: std.json.Value) -> detect_secrets.pyjson.Value {
+    match v {
+        .Str { value } => .Text(value.clone()),
+        .Bool { value } => .Bool(value),
+        .List { items } => {
+            let list: Vec<detect_secrets.pyjson.Value> = []
+            for i in 0..items.len() { list.push(convert(items.get(i))) }
+            .List(move list)
+        },
+        .Object { keys, values } => {
+            let pairs: Vec<detect_secrets.pyjson.Pair> = []
+            for i in 0..keys.len() {
+                pairs.push(detect_secrets.pyjson.Pair { key: keys.get(i).clone(), value: convert(values.get(i)) })
+            }
+            .Dict(move pairs)
+        },
+        .Null => .Null,
+        other => if other.as_i64() is .Some(n) { .Int("$n") } else { .Float(other.as_f64() ?? 0.0) },
+    }
+}
+
+/// Input: `M<TAB>config` lines as above, each followed by hex texts that `str.lower` was applied
+/// to. Output: `ok` or `error`, then the bits of each score.
+fn run_scores(input: str, mut out: std.bytes.Bytes) fails { std.Malformed } {
+    let filters: Option<detect_secrets.filters.Filters> = .None
+    for line in input.lines() {
+        if line.starts_with("M\t") {
+            let config = text(line[2..line.len()])?
+            let made = try configure(config)
+            match move made {
+                .Ok(f) => {
+                    filters = .Some(move f)
+                    out.push_str("ok\n")
+                },
+                .Err(e) => {
+                    filters = .None
+                    out.push_str("error ${e.message}\n")
+                },
+            }
+            continue
+        }
+        let .Some(f) = filters else { continue }
+        if detect_secrets.filters.gibberish_score(f, text(line)?) is .Some(x) {
+            out.push_u64(x.to_bits())
+            out.push_str("\n")
+        } else {
+            out.push_str("none\n")
+        }
+    }
+}
