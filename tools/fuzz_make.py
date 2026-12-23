@@ -40,6 +40,13 @@ def as_text(data: bytes) -> str:
 
 # Text from regular expressions
 
+PIECES = (
+    'api', 'key', 'auth', 'service', 'account', 'db', 'database', 'priv', 'private', 'client', 'pass', 'password', 'passwd', 'pwd', 'secret',
+    'contrase\u00f1a', 'contrasena', 'token', 'pw', 'word', 'w', 's', 'id', 'x', '1', 'cloudant', 'cl', 'ibm', 'cloud', 'iam', 'cos', 'hmac', 'access',
+    'softlayer', 'sl', 'aws', 'artifactory', '\u017fecret', '\u212aey',
+)
+
+
 def from_regex(rng: random.Random, pattern: re.Pattern) -> str:
     groups = {}
 
@@ -184,8 +191,21 @@ class Maker:
         self.used.append(made)
         return made
 
+    def keyword(self) -> str:
+        """A word, or pieces of the names that rules look for, run together."""
+        rng = self.rng
+        if self.maybe(.6):
+            return rng.choice(WORDS)
+        made = ''
+        for _ in range(rng.choice((1, 2, 2, 3))):
+            piece = rng.choice(PIECES)
+            if self.maybe(.2):
+                piece = piece[:rng.randrange(1, len(piece) + 1)]
+            made += rng.choice(('', '', '_', '-')) * bool(made) + rng.choice((piece, piece, piece.title(), piece.upper()))
+        return made
+
     def key(self) -> str:
-        return self.rng.choice(WORDS) if self.maybe(.8) else self.rng.choice((
+        return self.keyword() if self.maybe(.8) else self.rng.choice((
             '"password"', "'token'", '1', 'null', 'yes', '? a', 'a b', 'pass:word', '__line__', '__value__', '-', '~', 'caf\u00e9', '[a]', '{a: b}',
             '!!str x', '&k key', '*a', '"a\\tb"', '1.5', '2001-01-01', 'PassWord', 'password[]', 'api.key', 'x' * 130, '=', '@a', '%x', '`a`',
         ))
@@ -197,14 +217,22 @@ class Maker:
         text = rng.choice(('pragma: allowlist secret', 'pragma: whitelist secret', 'pragma:allowlist secret', 'pragma: allowlist-secret',
                            'pragma: allowlist secret because', 'Pragma: allowlist secret', 'pragma: allowlist  secret'))
         if self.maybe(.3):
-            text = rng.choice(('pragma: allowlist nextline secret', 'pragma: allowlist-nextline secret', 'pragma: whitelist nextline secret'))
+            text = rng.choice(('pragma: allowlist nextline secret', 'pragma: allowlist-nextline secret', 'pragma: whitelist nextline secret',
+                               'pragma: allowlist nextline-secret', 'pragma:allowlist-nextline-secret'))
             return [rng.choice(('', '', ' ', 'x ')) + f'{start}{rng.choice(("", " "))}{text}{end}', line]
         return [f'{line}{rng.choice(("", " ", "  ", chr(9)))}{start}{rng.choice((" ", "", "  "))}{text}{end}{rng.choice(("", " "))}']
 
     def line(self, kind: str) -> list:
         rng = self.rng
-        name, value = rng.choice(WORDS), self.secret()
+        if self.maybe(.02):
+            # This plugin wants the whole line.
+            return [from_regex(rng, self.material.plugins['TelegramBotTokenDetector'][0])]
+        name, value = self.keyword(), self.secret()
         quote = rng.choice(('"', "'", '`', '', '"'))
+        if self.maybe(.03):
+            # One rule allows up to 50 characters here.
+            gap = ''.join(rng.choices('(.,-+>\u00e9)', k=rng.choice((1, 5, 49, 50, 51, 52))))
+            return [f'{rng.choice(("", "x "))}{name}{gap}{rng.choice(("", " ", "  "))}{quote or chr(34)}{value}{quote or chr(34)};']
         style = rng.randrange(14)
         if kind in ('.yaml', '.yml', '.eyaml') and style < 10:
             style = rng.choice((1, 1, 1, 9))
@@ -429,6 +457,8 @@ class Maker:
             (.10, lambda: self.option('--exclude-files', self.pattern())),
             (.10, lambda: self.option('--exclude-secrets', self.pattern())),
             (.04, lambda: self.option('--exclude-secrets', self.pattern()) + self.option('--exclude-secrets', self.pattern())),
+            # Public addresses only show without this filter.
+            (.05, lambda: self.option('--disable-filter', FILTERS + 'heuristic.is_not_alphanumeric_string')),
             (.12, lambda: self.option('--disable-filter', FILTERS + rng.choice((
                 'allowlist.is_line_allowlisted', 'heuristic.is_sequential_string', 'heuristic.is_potential_uuid', 'heuristic.is_likely_id_string',
                 'heuristic.is_templated_secret', 'heuristic.is_prefixed_with_dollar_sign', 'heuristic.is_indirect_reference',
@@ -543,6 +573,7 @@ class Maker:
             (.5, lambda: ['label', some(), rng.choice((True, False, None)), rng.choice((2, 3, 10))]),
             (.2, lambda: ['verified', some(), rng.choice((True, False))]),
             (.2, lambda: ['line', some(), rng.choice((0, 1, 2, 5, 1000, None, -1))]),
+            (.05, lambda: ['lines', rng.choice((0, 0, 3))]),
             (.2, lambda: ['drop-secret', some()]),
             (.1, lambda: ['drop-file', some()]),
             (.1, lambda: ['rename-file', some(), rng.choice((*self.paths, 'gone.py', './' + self.paths[0], 'sub\\x.py'))]),
@@ -655,6 +686,9 @@ def edit(text: str, changes: list) -> str:
             pick.pop('line_number', None)
             if args[1] is not None:
                 pick['line_number'] = args[1]
+        elif op == 'lines':
+            for secret in secrets:
+                secret['line_number'] = args[0]
         elif op == 'hash':
             pick['hashed_secret'] = args[1]
         elif op == 'drop-secret':

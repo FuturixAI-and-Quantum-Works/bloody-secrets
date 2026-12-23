@@ -678,7 +678,8 @@ def upstream(args: argparse.Namespace) -> int:
     print(f"\n{len(tests)} tests: {len(made)} as {len(cases)} cases, {len(missing)} can't be a run:")
     for why, number in collections.Counter(missing.values()).most_common():
         print(f'  {number:4} {why or "NO REASON KNOWN"}')
-    print(*(f'  no reason: {test}' for test, why in missing.items() if not why), sep='\n')
+        names = collections.Counter(test.split('[')[0] for test, reason in missing.items() if reason == why)
+        print(*(f'         {name}' + (f' ({n} times)' if n > 1 else '') for name, n in names.items()), sep='\n')
     print(f'{len(seen)} kinds of difference')
     return 1 if seen or '' in missing.values() else 0
 

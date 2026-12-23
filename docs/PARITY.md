@@ -25,6 +25,31 @@ only whole files may trade places. With `lines`, for parallel runs, the sorted l
 missing, extra or changed line still shows, but not which file it belongs to. Use `files` where possible.
 A log of one file, or of the hook, is compared as it is. The port logs files in the order it lists them.
 
+## Random runs
+
+`tools/fuzz.py` makes random repositories, baselines and command lines, runs both programs in both profiles
+and compares them like `tools/parity.py`. A case can be a sequence: scan, change files, scan again with the
+baseline, label it, run the hook. It makes a differing case as small as it can and stores it, and
+`--replay FILE` runs it again. The same `--seed` gives the same cases.
+
+- For speed, the reference is loaded once and forks for each run, with one worker process. One in 50 cases,
+  and every difference, also runs with the real program.
+- A run the port refuses with status 70 isn't counted as the same, but by its reason.
+- `by seed` counts runs that are only the same under another hash seed (see "Allowed differences").
+- It never uses verification or `--plugin` and `--filter`.
+
+`tools/fuzz.py --upstream` runs upstream's own tests, records what they pass to the original, and turns
+that into runs of both programs: 941 of the 1,039 tests. The other 98 can't be a run with `-n`:
+
+| Tests | Why |
+|---|---|
+| 46 of the plugins | They verify a secret over a fake network, or test a helper only that uses. `tools/verify_gate.py` covers verification |
+| 8 in `core/potential_secret_test.py`, 6 in `core/secrets_collection_test.py` | They compare, trim or print Python objects, or scan a diff, which neither program offers |
+| 11 in `core/plugins/initialize_test.py`, 1 in `core/upgrades` | They look up or load plugin classes, mostly custom ones |
+| 16 in `util` | Helpers by themselves: colours, versions, code snippets |
+| 8 in `audit` | The iterator and the prompt by themselves. Labelling uses both |
+| `plugins/base_test.py`, `transformers/import_test.py` | They list Python classes |
+
 ## Two references
 
 A plain `pip install detect-secrets` and one with the optional extras behave differently **by
@@ -191,5 +216,4 @@ The port reports each of these. It never passes them off as "no secrets", except
 
 ## Not covered yet
 
-- Upstream's 1,039 tests, which call Python functions. Their inputs should become cases
 - Windows and macOS
