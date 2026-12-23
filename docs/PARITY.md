@@ -170,6 +170,8 @@ The port reports each of these. It never passes them off as "no secrets", except
 - Custom plugins: secrets with fields of unusual types, and file names that aren't UTF-8.
 - Server replies too malformed for `curl`, such as the status line `HTTP/1.9 200`, and a few unusual
   redirects and encodings, while verifying.
+- **Not reported:** a server's reply that claims to be packed with `deflate` but holds garbage. Blood's
+  library may call it broken where zlib still waits for more, so the secret counts as unverified.
 - **Not reported:** a `git` on `PATH` that is executable but can't run, for example because a library is
   missing. The original crashes there.
 - **Not reported:** custom code that changes `context.lines` or the settings during a scan. The port's own

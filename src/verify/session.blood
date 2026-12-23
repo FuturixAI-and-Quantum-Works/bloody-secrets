@@ -319,14 +319,14 @@ fn Exchange.take(mut x: Exchange, env: Environment, reply: Option<Reply>) -> Opt
     if where_to.is_empty() {
         // The body has to arrive and unpack, even where nobody looks at it.
         if !r.whole { return .Some(.Broken) }
-        let .Some(body) = r.unpacked() else { return .Some(.Broken) }
+        let .Some(body) = r.unpacked()? else { return .Some(.Broken) }
         return .Some(.Reply(Reply { status: r.status, headers: copy_headers(r.headers), body, whole: true }))
     }
     r.discard_body()?
     let later = x.redirects > 0
     let next = x.follow(env, r, where_to)?
     // From the second redirect on, `requests` reads the body once more after it has prepared the next request.
-    if later && r.is_cut_off() { .Some(.Broken) } else { next }
+    if later && r.is_cut_off()? { .Some(.Broken) } else { next }
 }
 
 /// One step of `resolve_redirects`.
