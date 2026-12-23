@@ -1,6 +1,558 @@
 /// `ConfigFileTransformer`: rewrites INI values as `key = "value"` lines. Owner: ini.
+///
+/// `parse` stands for `configparser`, `Entries.emit` for `IniFileParser` and `_parse_file`. Nothing is
+/// allocated before the first option, and most files are refused before that.
 namespace detect_secrets.transform.ini
+
+/// The owner of options in `[DEFAULT]`.
+const DEFAULTS: u32 = 0
+/// The owner of options below the header that `add_header` puts in front.
+const GLOBAL: u32 = 0xFFFF_FFFE
+/// The owner of an entry that is itself a section header.
+const HEADER: u32 = 0xFFFF_FFFF
+/// `configparser.MAX_INTERPOLATION_DEPTH`.
+const MAX_DEPTH: u64 = 10
+/// Up to this many entries, comparing hashes one by one beats a table.
+const FEW: u64 = 16
+
+/// An option or a section header, as ranges of the text. The options of the section at index `i`
+/// have the owner `i + 1` and follow it directly. `[DEFAULT]` may come back, so it has no header entry.
+@derive(Copy)
+priv struct Entry {
+    owner: u32,
+    hash: u32,
+    key_lo: u64,
+    key_hi: u64,
+    /// The value with its continuation lines, as written: blank lines, comments and indents included.
+    lo: u64,
+    hi: u64,
+}
+
+/// Everything `configparser` keeps, in file order, with an index from (owner, key) to entry.
+priv struct Entries {
+    all: Vec<Entry>,
+    /// Open addressing; 0 is empty, else the entry's index plus 1. Unused up to `FEW` entries.
+    slots: Vec<u32>,
+    /// The entries owned by `DEFAULTS`.
+    defaults: Vec<u32>,
+    headers: u64,
+}
+
+/// `IniFileParser.lines`: the part of the file no key has claimed yet.
+@derive(Copy)
+priv struct Rest {
+    at: u64,
+    /// 0-based number of the line at `at`.
+    line: u64,
+}
 
 /// Appends the transformed lines to `out`. Returns false where the original raises
 /// `ParsingError`, leaving `out` empty. `add_header` is the eager variant.
-pub fn transform(text: str, add_header: bool, mut out: detect_secrets.model.Lines) -> bool { false }
+pub fn transform(text: str, add_header: bool, mut out: detect_secrets.model.Lines) -> bool {
+    let b: [u8] = text
+    let entries = Entries { all: [], slots: [], defaults: [], headers: 0 }
+    if parse(b, add_header, mut entries) && (add_header || entries.headers > 0) && emit(entries, b, add_header, mut out) {
+        return true
+    }
+    out.clear()
+    false
+}
+
+/// `RawConfigParser._read`. A line it can't read only raises at the end of the file, but nothing in
+/// between can undo that, so the first one settles it.
+priv fn parse(b: [u8], add_header: bool, mut entries: Entries) -> bool {
+    let at: u64 = 0
+    if !add_header {
+        // Decided on the first real line, for nearly every source file.
+        loop {
+            at = skip_space(b, at, b.len())
+            if at == b.len() { return false }
+            if !is_comment(b[at]) { break }
+            at = b.find_byte(at, b.len(), '\n')
+        }
+        if b[at] != '[' { return false }
+        while at > 0 && b[at - 1] != '\n' { at -= 1 }
+    }
+    let owner = GLOBAL
+    let has_option = false
+    let indent: u64 = 0
+    while at < b.len() {
+        let end = b.find_byte(at, b.len(), '\n')
+        let lo = skip_space(b, at, end)
+        let start = at
+        at = if end < b.len() { end + 1 } else { end }
+        if lo == end || is_comment(b[lo]) { continue }
+        let hi = trim_end(b, lo, end)
+        let column = count_chars(b, start, lo)
+        if has_option && column > indent {
+            entries.all[entries.all.len() - 1].hi = hi
+            continue
+        }
+        indent = column
+        if b[lo] == '[' {
+            let close = last_bracket(b, lo + 1, hi)
+            if close > lo + 1 {
+                has_option = false
+                let name = b[lo + 1..close]
+                if std.bytes.eq(name, "DEFAULT") {
+                    owner = DEFAULTS
+                    continue
+                }
+                if add_header && std.bytes.eq(name, "global") { return false }
+                let header = Entry { owner: HEADER, hash: hash_of(HEADER, name), key_lo: lo + 1, key_hi: close, lo: 0, hi: 0 }
+                if !add(mut entries, b, header) { return false }
+                entries.headers += 1
+                owner = entries.all.len().to_u32()
+                continue
+            }
+        }
+        if owner == GLOBAL && !add_header { return false }
+        let split = b.find_byte2(lo, hi, '=', ':')
+        if split == hi || split == lo { return false }
+        let key_hi = trim_end(b, lo, split)
+        let option = Entry {
+            owner, hash: hash_of(owner, b[lo..key_hi]), key_lo: lo, key_hi, lo: skip_space(b, split + 1, hi), hi,
+        }
+        if !add(mut entries, b, option) { return false }
+        if owner == DEFAULTS { entries.defaults.push((entries.all.len() - 1).to_u32()) }
+        has_option = true
+    }
+    true
+}
+
+/// Adds an entry, or returns false when its owner already has that key.
+priv fn add(mut entries: Entries, b: [u8], entry: Entry) -> bool {
+    if find(entries, b, entry.owner, entry.hash, b[entry.key_lo..entry.key_hi]) is .Some(_) { return false }
+    entries.all.push(entry)
+    let count = entries.all.len()
+    if count > FEW {
+        if count * 2 > entries.slots.len() {
+            let size = if entries.slots.len() == 0 { FEW * 4 } else { entries.slots.len() * 4 }
+            entries.slots.clear()
+            for _ in 0..size { entries.slots.push(0) }
+            for i in 0..count { claim(mut entries.slots, entries.all[i].hash, i) }
+        } else {
+            claim(mut entries.slots, entry.hash, count - 1)
+        }
+    }
+    true
+}
+
+priv fn claim(mut slots: Vec<u32>, hash: u32, index: u64) {
+    let mask = slots.len() - 1
+    let slot = hash.to_u64() & mask
+    while slots[slot] != 0 { slot = (slot + 1) & mask }
+    slots[slot] = (index + 1).to_u32()
+}
+
+priv fn find(entries: Entries, b: [u8], owner: u32, hash: u32, key: [u8]) -> Option<u64> {
+    if entries.all.len() <= FEW {
+        for i in 0..entries.all.len() {
+            if is_entry(entries.all[i], b, owner, hash, key) { return .Some(i) }
+        }
+        return .None
+    }
+    let mask = entries.slots.len() - 1
+    let slot = hash.to_u64() & mask
+    while entries.slots[slot] != 0 {
+        let i = entries.slots[slot].to_u64() - 1
+        if is_entry(entries.all[i], b, owner, hash, key) { return .Some(i) }
+        slot = (slot + 1) & mask
+    }
+    .None
+}
+
+@inline
+priv fn is_entry(e: Entry, b: [u8], owner: u32, hash: u32, key: [u8]) -> bool {
+    e.hash == hash && e.owner == owner && std.bytes.eq(b[e.key_lo..e.key_hi], key)
+}
+
+priv fn hash_of(owner: u32, key: [u8]) -> u32 { std.hash.wyhash(key, owner.to_u64()).to_u32() }
+
+/// `parser.get(section, key, raw=True)`: the section's own option, else the default.
+priv fn lookup(entries: Entries, b: [u8], owner: u32, key: [u8]) -> Option<u64> {
+    if find(entries, b, owner, hash_of(owner, key), key) is .Some(i) { return .Some(i) }
+    if owner == DEFAULTS { return .None }
+    find(entries, b, DEFAULTS, hash_of(DEFAULTS, key), key)
+}
+
+/// Buffers `emit` reuses from option to option.
+priv struct Scratch {
+    value: std.bytes.Bytes,
+    line: std.bytes.Bytes,
+}
+
+/// `IniFileParser.__iter__`: `[DEFAULT]`, then every section with the defaults first. Returns false on
+/// an interpolation error.
+priv fn emit(entries: Entries, b: [u8], add_header: bool, mut out: detect_secrets.model.Lines) -> bool {
+    let percent = b.find_byte(0, b.len(), '%') < b.len()
+    let rest = Rest { at: 0, line: 0 }
+    let base = out.len()
+    let scratch = Scratch { value: std.bytes.Bytes.new(), line: std.bytes.Bytes.new() }
+    for d in entries.defaults {
+        if !option(entries, b, DEFAULTS, d.to_u64(), base, mut rest, mut scratch, mut out) { return false }
+    }
+    let i: u64 = 0
+    if add_header {
+        if !section(entries, b, GLOBAL, mut i, percent, base, mut rest, mut scratch, mut out) { return false }
+    }
+    while i < entries.all.len() {
+        // Once no line is left, only an interpolation error can still change the result.
+        if rest.at == b.len() && !percent { return true }
+        i += 1
+        if entries.all[i - 1].owner == HEADER {
+            let owner = i.to_u32()
+            if !section(entries, b, owner, mut i, percent, base, mut rest, mut scratch, mut out) { return false }
+        }
+    }
+    true
+}
+
+/// One section whose options start at entry `i`. Leaves `i` at the next header.
+priv fn section(
+    entries: Entries, b: [u8], owner: u32, mut i: u64, percent: bool, base: u64,
+    mut rest: Rest, mut scratch: Scratch, mut out: detect_secrets.model.Lines,
+) -> bool {
+    for d in entries.defaults {
+        if rest.at == b.len() && !percent { return true }
+        let e = entries.all[d.to_u64()]
+        let index = lookup(entries, b, owner, b[e.key_lo..e.key_hi]) ?? d.to_u64()
+        if !option(entries, b, owner, index, base, mut rest, mut scratch, mut out) { return false }
+    }
+    while i < entries.all.len() && entries.all[i].owner != HEADER {
+        let e = entries.all[i]
+        if e.owner == owner {
+            let key = b[e.key_lo..e.key_hi]
+            let done = entries.defaults.len() > 0 && find(entries, b, DEFAULTS, hash_of(DEFAULTS, key), key).is_some()
+            if !done && !option(entries, b, owner, i, base, mut rest, mut scratch, mut out) { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+/// One option as `section` sees it: interpolates its value, then emits the lines it claims.
+priv fn option(
+    entries: Entries, b: [u8], owner: u32, index: u64, base: u64,
+    mut rest: Rest, mut scratch: Scratch, mut out: detect_secrets.model.Lines,
+) -> bool {
+    let e = entries.all[index]
+    if e.lo == e.hi { return true }
+    let key = b[e.key_lo..e.key_hi]
+    if b.find_byte(e.lo, e.hi, '%') == e.hi {
+        if rest.at < b.len() {
+            claim_lines(b, key, b[e.lo..e.hi], true, base, mut rest, mut scratch.line, mut out)
+        }
+        return true
+    }
+    scratch.value.clear()
+    let raw = std.bytes.Bytes.new()
+    join(b[e.lo..e.hi], mut raw)
+    if !interpolate(entries, b, owner, raw, 1, mut scratch.value) { return false }
+    if rest.at < b.len() && scratch.value.len() > 0 {
+        claim_lines(b, key, scratch.value, false, base, mut rest, mut scratch.line, mut out)
+    }
+    true
+}
+
+/// The value as `configparser` stores it, except that runs of blank lines are dropped. They can't
+/// matter: `_construct_values_list` skips them and no option name holds a line break.
+priv fn join(value: [u8], mut to: std.bytes.Bytes) {
+    let at = value.find_byte(0, value.len(), '\n')
+    to.push_bytes(value[0..trim_end(value, 0, at)])
+    while at < value.len() {
+        let end = value.find_byte(at + 1, value.len(), '\n')
+        let lo = skip_space(value, at + 1, end)
+        if lo < end && !is_comment(value[lo]) {
+            to.push_byte('\n')
+            to.push_bytes(value[lo..trim_end(value, lo, end)])
+        }
+        at = end
+    }
+}
+
+/// `BasicInterpolation._interpolate_some`. Returns false on any of its errors.
+priv fn interpolate(
+    entries: Entries, b: [u8], owner: u32, value: [u8], depth: u64, mut to: std.bytes.Bytes,
+) -> bool {
+    if depth > MAX_DEPTH { return false }
+    let n = value.len()
+    let at: u64 = 0
+    loop {
+        let p = value.find_byte(at, n, '%')
+        to.push_bytes(value[at..p])
+        if p == n { return true }
+        if p + 1 == n { return false }
+        if value[p + 1] == '%' {
+            to.push_byte('%')
+            at = p + 2
+            continue
+        }
+        if value[p + 1] != '(' { return false }
+        let close = value.find_byte(p + 2, n, ')')
+        if close == p + 2 || close + 1 >= n || value[close + 1] != 's' { return false }
+        let .Some(index) = lookup(entries, b, owner, value[p + 2..close]) else { return false }
+        at = close + 2
+        let e = entries.all[index]
+        let inner = b[e.lo..e.hi]
+        if inner.find_byte(0, inner.len(), '%') == inner.len() {
+            join(inner, mut to)
+            continue
+        }
+        // The `%` may sit in a comment between the value's lines, so look again without those.
+        let raw = std.bytes.Bytes.new()
+        join(inner, mut raw)
+        if raw.view_of().find_byte(0, raw.len(), '%') == raw.len() {
+            to.push_bytes(raw)
+        } else if !interpolate(entries, b, owner, raw, depth + 1, mut to) {
+            return false
+        }
+    }
+}
+
+/// `_construct_values_list`, one value at a time. With `raw`, `src` is text as written in the file;
+/// otherwise it is a finished value.
+@derive(Copy)
+priv struct Values {
+    raw: bool,
+    /// The rest of the current line, already stripped when `raw`.
+    at: u64,
+    end: u64,
+    /// The line break after the current line, or the end of `src`.
+    next: u64,
+    first: bool,
+}
+
+priv fn Values.new(src: [u8], raw: bool) -> Values {
+    if !raw { return Values { raw, at: 0, end: src.len(), next: src.len(), first: true } }
+    let next = src.find_byte(0, src.len(), '\n')
+    Values { raw, at: 0, end: trim_end(src, 0, next), next, first: true }
+}
+
+/// The next value as a range of `src`. Only the first may be empty.
+priv fn Values.next(mut v: Values, src: [u8]) -> Option<(u64, u64)> {
+    loop {
+        while v.at < v.end || v.first {
+            v.first = false
+            let lo = v.at
+            let hi = lo
+            let skip: u64 = 0
+            while hi < v.end {
+                skip = line_break(src, hi, v.end)
+                if skip > 0 { break }
+                hi += 1
+            }
+            v.at = hi + skip
+            if hi > lo || lo == 0 { return .Some((lo, hi)) }
+        }
+        if v.next == src.len() { return .None }
+        let end = src.find_byte(v.next + 1, src.len(), '\n')
+        let lo = skip_space(src, v.next + 1, end)
+        v.next = end
+        if lo < end && !is_comment(src[lo]) {
+            v.at = lo
+            v.end = trim_end(src, lo, end)
+        }
+    }
+}
+
+/// `_get_value_and_line_offset` and the loop in `_parse_file` that turns its answer into lines. The
+/// first value is looked for next to its key; later ones take whichever lines come next. If the file
+/// ends first, nothing is left for the keys after this one. Each line is therefore visited once, plus
+/// once more where a key stops.
+priv fn claim_lines(
+    b: [u8], key: [u8], src: [u8], raw: bool, base: u64,
+    mut rest: Rest, mut scratch: std.bytes.Bytes, mut out: detect_secrets.model.Lines,
+) {
+    let values = Values.new(src, raw)
+    let value = values.next(src)
+    let found = false
+    while rest.at < b.len() {
+        let end = b.find_byte(rest.at, b.len(), '\n')
+        let lo = skip_space(b, rest.at, end)
+        if lo < end {
+            if is_comment(b[lo]) {
+                let line = b[lo..trim_end(b, lo, end)]
+                if is_nextline_pragma(line) {
+                    pad(mut out, base + rest.line)
+                    out.push(line)
+                }
+            } else {
+                let .Some((from, to)) = value else { return }
+                if found || is_assignment(b[lo..trim_end(b, lo, end)], key, src[from..to]) {
+                    found = true
+                    if to > from {
+                        pad(mut out, base + rest.line)
+                        push_value(key, src[from..to], mut scratch, mut out)
+                    }
+                    value = values.next(src)
+                }
+            }
+        }
+        rest.at = if end < b.len() { end + 1 } else { end }
+        rest.line += 1
+    }
+}
+
+priv fn pad(mut out: detect_secrets.model.Lines, len: u64) {
+    while out.len() < len { out.push("") }
+}
+
+priv fn push_value(key: [u8], value: [u8], mut scratch: std.bytes.Bytes, mut out: detect_secrets.model.Lines) {
+    if is_nextline_pragma(value) {
+        out.push(value)
+        return
+    }
+    let lo: u64 = 0
+    let hi = value.len()
+    if (value[0] == '"' || value[0] == '\'') && value[hi - 1] == value[0] {
+        lo = 1
+        // A lone quote is both the first and the last one.
+        hi = if hi > 1 { hi - 1 } else { 1 }
+    }
+    scratch.clear()
+    scratch.push_bytes(key)
+    scratch.push_str(" = \"")
+    while lo < hi {
+        let quote = value.find_byte(lo, hi, '"')
+        scratch.push_bytes(value[lo..quote])
+        if quote == hi { break }
+        scratch.push_str("\\\"")
+        lo = quote + 1
+    }
+    scratch.push_byte('"')
+    out.push(scratch)
+}
+
+/// `^\s*{key}[ :=]+{value}` on a stripped line.
+priv fn is_assignment(line: [u8], key: [u8], value: [u8]) -> bool {
+    if !line.starts_with(key) { return false }
+    let from = key.len()
+    let to = from
+    while to < line.len() && is_delimiter(line[to]) { to += 1 }
+    if to == from { return false }
+    let head: u64 = 0
+    while head < value.len() && is_delimiter(value[head]) { head += 1 }
+    if head < value.len() {
+        // The value's own delimiters are the end of the run, which must keep one for itself.
+        return to - from > head && line[to - head..line.len()].starts_with(value)
+    }
+    let run = line[from + 1..to]
+    run.len() >= head && (head == 0 || run.find(0, run.len(), value) < run.len())
+}
+
+@inline
+priv fn is_delimiter(c: u8) -> bool { c == ' ' || c == ':' || c == '=' }
+
+/// `_is_allowlist_nextline_secret_comment`:
+/// `^[ \t]*[#;] *pragma: ?allowlist[ -]nextline[ -]secret`.
+priv fn is_nextline_pragma(line: [u8]) -> bool {
+    let at: u64 = 0
+    while at < line.len() && (line[at] == ' ' || line[at] == '\t') { at += 1 }
+    if at == line.len() || !is_comment(line[at]) { return false }
+    at += 1
+    while at < line.len() && line[at] == ' ' { at += 1 }
+    if !line[at..line.len()].starts_with("pragma:") { return false }
+    at += 7
+    if at < line.len() && line[at] == ' ' { at += 1 }
+    let tail = line[at..line.len()]
+    tail.len() >= 25 && tail.starts_with("allowlist") && (tail[9] == ' ' || tail[9] == '-')
+        && tail[10..18].starts_with("nextline") && (tail[18] == ' ' || tail[18] == '-')
+        && tail[19..25].starts_with("secret")
+}
+
+@inline
+priv fn is_comment(c: u8) -> bool { c == '#' || c == ';' }
+
+/// The last `]` in `b[lo..hi]`, or `lo`.
+priv fn last_bracket(b: [u8], lo: u64, hi: u64) -> u64 {
+    let i = hi
+    while i > lo {
+        i -= 1
+        if b[i] == ']' { return i }
+    }
+    lo
+}
+
+/// `str.isspace` for ASCII: `\t` to `\r`, `\x1c` to `\x1f` and the space.
+@inline
+priv fn is_ascii_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) }
+
+/// The length of the character at `i` if it is one of Python's non-ASCII spaces, else 0.
+@cold
+priv fn wide_space(b: [u8], i: u64, end: u64) -> u64 {
+    if end - i < 2 { return 0 }
+    if b[i] == 0xC2 { return if b[i + 1] == 0x85 || b[i + 1] == 0xA0 { 2 } else { 0 } }
+    if end - i < 3 { return 0 }
+    let mid = b[i + 1]
+    let last = b[i + 2]
+    let space = match b[i] {
+        0xE1 => mid == 0x9A && last == 0x80,
+        0xE2 => (mid == 0x80 && (last <= 0x8A || last == 0xA8 || last == 0xA9 || last == 0xAF))
+            || (mid == 0x81 && last == 0x9F),
+        0xE3 => mid == 0x80 && last == 0x80,
+        _ => false,
+    }
+    if space { 3 } else { 0 }
+}
+
+/// The first character in `b[from..to]` that isn't a space, or `to`.
+@inline
+priv fn skip_space(b: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to {
+        if is_ascii_space(b[i]) {
+            i += 1
+        } else if b[i] < 0x80 {
+            return i
+        } else {
+            let wide = wide_space(b, i, to)
+            if wide == 0 { return i }
+            i += wide
+        }
+    }
+    to
+}
+
+/// The end of `b[from..to]` without its trailing spaces.
+@inline
+priv fn trim_end(b: [u8], from: u64, to: u64) -> u64 {
+    let i = to
+    while i > from {
+        if is_ascii_space(b[i - 1]) {
+            i -= 1
+        } else if b[i - 1] < 0x80 {
+            return i
+        } else if i - from >= 2 && wide_space(b, i - 2, i) == 2 {
+            i -= 2
+        } else if i - from >= 3 && wide_space(b, i - 3, i) == 3 {
+            i -= 3
+        } else {
+            return i
+        }
+    }
+    from
+}
+
+/// How many characters `b[from..to]` holds.
+@inline
+priv fn count_chars(b: [u8], from: u64, to: u64) -> u64 {
+    let count: u64 = 0
+    for i in from..to {
+        if b[i] & 0xC0 != 0x80 { count += 1 }
+    }
+    count
+}
+
+/// The length of the line break at `i` as `str.splitlines` sees it, or 0.
+@inline
+priv fn line_break(b: [u8], i: u64, end: u64) -> u64 {
+    let c = b[i]
+    if c >= ' ' && c < 0x80 { return 0 }
+    if c < ' ' {
+        if c == '\r' && i + 1 < end && b[i + 1] == '\n' { return 2 }
+        return if (c >= 10 && c <= 13) || (c >= 28 && c <= 30) { 1 } else { 0 }
+    }
+    if c == 0xC2 { return if b[i + 1] == 0x85 { 2 } else { 0 } }
+    if c == 0xE2 && b[i + 1] == 0x80 && (b[i + 2] == 0xA8 || b[i + 2] == 0xA9) { 3 } else { 0 }
+}
