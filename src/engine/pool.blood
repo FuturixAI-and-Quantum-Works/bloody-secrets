@@ -147,7 +147,8 @@ priv fn Scanner.scan_part(
     reached: std.sync.Atomic<bool>, cores: u64,
 ) -> Vec<FileResult> needs { std.sys.Fs, std.tasks.Tasks } {
     let limit = (to - from) / FILES_PER_WORKER + 1
-    let asked = worker_count(cores)
+    // Counting CPUs reads several files, so one worker's worth of work doesn't ask.
+    let asked = if limit == 1 { 1 } else { worker_count(cores) }
     let workers = if asked < limit { asked } else { limit }
     let next = std.sync.Atomic.new<u64>(from)
     let failed = std.sync.Atomic.new<bool>(false)
