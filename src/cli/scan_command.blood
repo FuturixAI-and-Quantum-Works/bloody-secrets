@@ -3,8 +3,8 @@ namespace detect_secrets.cli
 
 priv fn scan_command(p: Prepared) -> u8
 needs {
-    std.os.Libc,
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
+    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio,
+    std.tasks.Tasks,
 } fails { Stop, std.sys.IoError } {
     if p.options.list_all_plugins {
         let out: str = ""
@@ -33,8 +33,8 @@ needs {
     let cores = p.options.cores.unwrap_or(0)
     // More workers than CPUs gain nothing, and each one costs a task.
     let workers: u64 = if cores <= 0 { 0 } else { std.num.min(cores.to_u64(), std.tasks.Tasks.width()) }
-    let files = list(p.options, workers)?
-    if p.options.verbose > 0 && files.is_empty() && lacks_repository(p.options)? {
+    let files = if p.python is .Some(python) { list_custom(python, p)? } else { list(p.options, workers)? }
+    if p.options.verbose > 0 && p.python.is_none() && files.is_empty() && lacks_repository(p.options)? {
         std.sys.Stdio.eprintln("[scan]\tWARNING\tDid not detect git repository. Try scanning all files instead.")
     }
     if p.options.only_allowlisted {
@@ -42,7 +42,7 @@ needs {
         let Found { secrets, reached } = scan(p, Job { how: .Allowlisted, files, cores: workers })?
         let settings = p.settings.clone()
         if reached { let _ = detect_secrets.state.remove_entry(mut settings.filters, ALLOWLIST) }
-        std.sys.Stdio.write_out(report(secrets, settings, false))?
+        std.sys.Stdio.write_out(report(secrets, recorded(p, settings)?, false))?
         return 0
     }
     if cores < 0 && files.len() != 1 { fail .Crash("ValueError: Number of processes must be at least 1") }
@@ -50,12 +50,15 @@ needs {
     let Found { secrets: found, .. } = scan(p, job)?
     if p.baseline is .Some(old) {
         found.merge(old.secrets)
-        overwrite(old.filename, report(found, p.settings, false))?
+        overwrite(old.filename, report(found, recorded(p, p.settings)?, false))?
     } else {
-        std.sys.Stdio.write_out(report(found, p.settings, p.options.slim))?
+        let settings = recorded(p, p.settings)?
+        if p.options.slim { check_line_numbers(found)? }
+        std.sys.Stdio.write_out(report(found, settings, p.options.slim))?
     }
     // Everything is written. Freeing thousands of file names one by one first would take longer than
     // the report did.
+    p.end()
     std.sys.Process.exit(0)
     0
 }
@@ -101,7 +104,9 @@ priv fn line_from_stdin() -> str needs { std.sys.Stdio } fails { Stop, std.sys.I
 }
 
 /// `scan_adhoc_string`, with the newline `print` adds.
-priv fn scan_string(p: Prepared, line: str) -> str needs { std.sys.Stdio } fails { Stop } {
+priv fn scan_string(p: Prepared, line: str) -> str
+needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } fails { Stop } {
+    if p.python is .Some(python) { return string_custom(python, p, line)? }
     if p.settings.plugins.is_empty() { fail .Crash("ValueError: max() arg is an empty sequence") }
     // Keeps `is_line_allowlisted`, unlike `--only-allowlisted`: `scan_line` applies it.
     let scanner = scanner_for(p.settings, p.inputs)?

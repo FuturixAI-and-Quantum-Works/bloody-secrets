@@ -8,12 +8,14 @@ pub const NOT_PORTED: u8 = 70
 /// Runs `program` (`.Main` or `.Hook`) with `args`, which exclude the program's own name.
 pub fn run(program: Parser, profile: detect_secrets.model.Profile, args: Vec<str>) -> u8
 needs {
-    std.os.Libc,
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks,
+    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Tty,
+    std.tasks.Tasks,
 } fails { std.sys.IoError } {
     if program == .Main && args.is_empty() { return finish(.Help { parser: program }, program, profile)? }
     let start = ready(program, profile, args)?
     let .Ready(prepared) = start else { return if start is .Ended(status) { status } else { 1 } }
+    defer prepared.end()
+    if prepared.python is .Some(python) { python.set_verbose(prepared.options.verbose) }
     try {
         if program == .Hook {
             hook_command(prepared)?
@@ -37,8 +39,10 @@ pub enum Start {
 
 /// The original's `parse_args`.
 pub fn ready(program: Parser, profile: detect_secrets.model.Profile, args: Vec<str>) -> Start
-needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
-    try { .Ready(prepare(program, profile, parse(program, profile, args)?)?) } catch {
+needs {
+    std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    try { .Ready(prepare(program, profile, args, parse(program, profile, args)?)?) } catch {
         Stop.Crash { message } => {
             // The hook turns any `ValueError` from this stage into a silent failure.
             if program == .Hook && is_value_error(message) { return .Ended(1) }
@@ -80,6 +84,7 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
             std.sys.Stdio.eprintln("${prog(program)}: $message")
             1
         },
+        .Exit { status } => status,
         .NotPorted { message } => {
             std.sys.Stdio.eprintln("${prog(program)}: $message")
             NOT_PORTED
