@@ -1,0 +1,215 @@
+/// Stand-ins for the detectors, used only by `tools/audit_gate.py`. `fakes.py` has the Python half and
+/// says what they find.
+namespace detect_secrets.detect
+
+const RULES: u32 = 27
+const LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ@"
+const BASE64: u32 = 8
+const HEX: u32 = 9
+const KEYWORD: u32 = 14
+
+pub struct Detectors {
+    priv rules: Vec<u32>,
+    priv limits: Vec<f64>,
+    priv exclude: str,
+}
+
+pub struct Work { priv unused: u64 }
+
+@derive(Show)
+pub struct Error { pub message: str }
+
+pub fn Detectors.new(settings: detect_secrets.model.Settings) -> Detectors fails { Error } {
+    let d = Detectors { rules: [], limits: [], exclude: "" }
+    for entry in settings.plugins {
+        let rule: u32 = 99
+        for i in 0..RULES { if names_of(i).0 == entry.name { rule = i } }
+        if rule == 99 { fail Error { message: "TypeError: no plugin ${entry.name}" } }
+        let limit = if rule == HEX { 3.0 } else { 4.5 }
+        for p in entry.options {
+            if p.key == "limit" && (rule == HEX || rule == BASE64) {
+                match p.value {
+                    .Int(digits) => limit = std.num.parse_f64(digits) ?? 99.0,
+                    .Float(x) => limit = x,
+                    .Bool(b) => limit = if b { 1.0 } else { 0.0 },
+                    _ => fail Error { message: "TypeError: limit" },
+                }
+                if limit < 0.0 || limit > 8.0 { fail Error { message: "ValueError: limit" } }
+            } else if p.key == "keyword_exclude" && rule == KEYWORD {
+                // Only plain lowercase words are used in the gate.
+                if p.value.truthy() {
+                    let .Text(word) = p.value else { fail Error { message: "TypeError: keyword_exclude" } }
+                    d.exclude = word.clone()
+                }
+            } else {
+                fail Error { message: "TypeError: unexpected ${p.key}" }
+            }
+        }
+        d.rules.push(rule)
+        d.limits.push(limit)
+    }
+    d
+}
+
+/// A rule's class name and `secret_type`.
+fn names_of(rule: u32) -> (view str, view str) {
+    match rule {
+        0 => ("ArtifactoryDetector", "Artifactory Credentials"),
+        1 => ("AWSKeyDetector", "AWS Access Key"),
+        2 => ("AzureStorageKeyDetector", "Azure Storage Account access key"),
+        3 => ("BasicAuthDetector", "Basic Auth Credentials"),
+        4 => ("CloudantDetector", "Cloudant Credentials"),
+        5 => ("DiscordBotTokenDetector", "Discord Bot Token"),
+        6 => ("GitHubTokenDetector", "GitHub Token"),
+        7 => ("GitLabTokenDetector", "GitLab Token"),
+        8 => ("Base64HighEntropyString", "Base64 High Entropy String"),
+        9 => ("HexHighEntropyString", "Hex High Entropy String"),
+        10 => ("IbmCloudIamDetector", "IBM Cloud IAM Key"),
+        11 => ("IbmCosHmacDetector", "IBM COS HMAC Credentials"),
+        12 => ("IPPublicDetector", "Public IP (ipv4)"),
+        13 => ("JwtTokenDetector", "JSON Web Token"),
+        14 => ("KeywordDetector", "Secret Keyword"),
+        15 => ("MailchimpDetector", "Mailchimp Access Key"),
+        16 => ("NpmDetector", "NPM tokens"),
+        17 => ("OpenAIDetector", "OpenAI Token"),
+        18 => ("PrivateKeyDetector", "Private Key"),
+        19 => ("PypiTokenDetector", "PyPI Token"),
+        20 => ("SendGridDetector", "SendGrid API Key"),
+        21 => ("SlackDetector", "Slack Token"),
+        22 => ("SoftlayerDetector", "SoftLayer Credentials"),
+        23 => ("SquareOAuthDetector", "Square OAuth Secret"),
+        24 => ("StripeDetector", "Stripe Access Key"),
+        25 => ("TelegramBotTokenDetector", "Telegram Bot Token"),
+        _ => ("TwilioKeyDetector", "Twilio API Key"),
+    }
+}
+
+pub fn Work.new(d: Detectors) -> Work { Work { unused: d.rules.len() } }
+
+pub fn Work.trouble(work: Work) -> Option<str> {
+    assert work.unused < 100
+    .None
+}
+
+/// Length of the body character at `at`, or 0.
+fn body(s: [u8], at: u64) -> u64 {
+    if at >= s.len() { return 0 }
+    let a = s[at]
+    if (a >= '0' && a <= '9') || a == '_' { return 1 }
+    if at + 1 >= s.len() { return 0 }
+    let b = s[at + 1]
+    if (a == 0xce && b == 0xa3) || (a == 0xc4 && b == 0xb0) || (a == 0xc3 && (b == 0xa9 || b == 0x9c)) { return 2 }
+    if a == 0xed && b >= 0xa0 { 3 } else { 0 }
+}
+
+fn body_end(s: [u8], from: u64) -> u64 {
+    let at = from
+    while body(s, at) > 0 { at += body(s, at) }
+    at
+}
+
+fn has_word(line: [u8], word: str) -> bool {
+    let low = std.bytes.Bytes.new()
+    for c in line { low.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    word.len() > 0 && std.bytes.find(low, 0, low.len(), word) < low.len()
+}
+
+struct Search {
+    number: u32,
+    plugin: u32,
+    yaml: bool,
+    eager: bool,
+}
+
+fn Detectors.search(d: Detectors, line: [u8], how: Search, mut hits: Vec<detect_secrets.model.Hit>) {
+    let rule = d.rules[how.plugin]
+    let quoted = rule == BASE64 || rule == HEX
+    let any_quoted = !quoted
+    for pass in 0..2 {
+        // The second pass is the eager one, without quotes or limit.
+        if pass == 1 && (any_quoted || !how.eager) { return }
+        let at: u64 = 0
+        // A quote that closed one secret can't open the next.
+        let used: u64 = 0
+        while at < line.len() {
+            if line[at] != LETTERS.byte(rule.to_u64()) || (quoted && pass == 0 && (at <= used || line[at - 1] != '"')) {
+                at += 1
+                continue
+            }
+            let end = body_end(line, at + 1)
+            let from = at
+            at = end
+            if rule == KEYWORD {
+                if how.yaml && (from == 0 || line[from - 1] != '"') { continue }
+                if !has_word(line, d.exclude) { push(line, how, from + 1, end, mut hits) }
+                return
+            }
+            if end == from + 1 { continue }
+            if quoted && pass == 0 {
+                if end == line.len() || line[end] != '"' { continue }
+                any_quoted = true
+                at = end + 1
+                used = at
+                let digits: f64 = 0.0
+                for i in from..end { if line[i] >= '0' && line[i] <= '9' { digits += 1.0 } }
+                if !(digits > d.limits[how.plugin]) { continue }
+            }
+            push(line, how, from, end, mut hits)
+        }
+    }
+}
+
+fn push(line: [u8], how: Search, lo: u64, hi: u64, mut hits: Vec<detect_secrets.model.Hit>) {
+    assert hi <= line.len()
+    let secret = detect_secrets.model.Span { lo: lo.to_u32(), hi: hi.to_u32() }
+    hits.push(detect_secrets.model.Hit { line: how.number, plugin: how.plugin, secret })
+}
+
+pub fn Detectors.scan(
+    d: Detectors, lines: detect_secrets.model.Lines, kind: detect_secrets.model.FileType,
+    mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
+) {
+    work.unused = d.rules.len()
+    for i in 0..lines.len() {
+        for plugin in 0..d.rules.len() {
+            let how = Search { number: i.to_u32(), plugin: plugin.to_u32(), yaml: kind is .Yaml, eager: false }
+            d.search(lines.line(i), how, mut hits)
+        }
+    }
+}
+
+pub fn Detectors.scan_eager(
+    d: Detectors, plugin: u32, line: [u8], kind: detect_secrets.model.FileType,
+    mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
+) {
+    work.unused = d.rules.len()
+    d.search(line, Search { number: 0, plugin, yaml: kind is .Yaml, eager: true }, mut hits)
+}
+
+pub fn Detectors.describe(d: Detectors, plugin: u32, secret: str) -> str {
+    "${d.rules[plugin]}${secret.len()}"
+}
+
+pub fn secret_type(class_name: str) -> Option<view str> {
+    for i in 0..RULES { if names_of(i).0 == class_name { return .Some(names_of(i).1) } }
+    .None
+}
+
+pub fn class_name(secret_type: str) -> Option<view str> {
+    for i in 0..RULES { if names_of(i).1 == secret_type { return .Some(names_of(i).0) } }
+    .None
+}
+
+pub fn class_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..RULES { out.push(names_of(i).0.to_owned()) }
+    out
+}
+
+/// Enough for the names in the gate.
+pub fn file_type(filename: str) -> detect_secrets.model.FileType {
+    if filename.ends_with(".yaml") || filename.ends_with(".yml") { .Yaml }
+    else if filename.ends_with(".py") { .Python }
+    else if filename.ends_with(".ini") { .Ini }
+    else { .Other }
+}
