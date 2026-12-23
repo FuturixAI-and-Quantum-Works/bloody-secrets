@@ -301,6 +301,9 @@ fn parse_proxy(text: str) -> Option<Proxy> {
     for i in 0..host.len() { if host.byte(i) == ':' { port_at = i } }
     if host.contains("]") && std.bytes.find_byte(host, port_at, host.len(), ']') < host.len() { port_at = host.len() }
     if port_at == 0 || !std.bytes.is_ascii(host) { return .None }
+    // `urllib3` takes brackets only around the whole name.
+    let name = part(host, 0, port_at)
+    if (name.contains("[") || name.contains("]")) && !(name.starts_with("[") && name.ends_with("]")) { return .None }
     let port = if port_at < host.len() { part(host, port_at + 1, host.len()) } else { "" }
     for i in 0..port.len() { if !is_digit(port.byte(i)) { return .None } }
     if port.len() > 0 && (std.num.parse_u64(port) ?? 100_000) > 65535 { return .None }
