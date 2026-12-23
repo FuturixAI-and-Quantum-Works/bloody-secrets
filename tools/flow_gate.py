@@ -35,6 +35,21 @@ OLD = EDIT % (
     "b['plugins_used'] = [{'name': 'AWSKeyDetector'}, {'name': 'GitHubTokenDetector'}]")
 NEW = EDIT % "b['version'] = '9.0.0'"
 UNKNOWN = EDIT % "b['plugins_used'].append({'name': 'NopeDetector'})"
+# Python code only a baseline names.
+CUSTOM = '''cat > plugin.py <<'E'
+import re
+from detect_secrets.plugins.base import RegexBasedDetector
+
+
+class HippoDetector(RegexBasedDetector):
+    secret_type = 'Hippo'
+    denylist = (re.compile(r'hippo\\w+'),)
+E
+echo 'def drop(secret): return secret.endswith("mus")' > filter.py
+printf 'x = "hippopotamus"\\ny = "hippodrome"\\n' > hippo.py; git add .'''
+PLUGIN = EDIT % "b['plugins_used'].append({'name': 'HippoDetector', 'path': 'file://plugin.py'})"
+FILTER = EDIT % "b['filters_used'].append({'path': 'file://filter.py::drop'})"
+MODULE = EDIT % "b['filters_used'].append({'path': 'somewhere.drop'})"
 MOVED = "sed -i '1i # first' a.py"
 GONE = 'echo nothing > a.py'
 # Repositories for `-C`: one is the root itself, the other is above it.
@@ -81,6 +96,10 @@ NO_FILTERS = '$REF scan -n clean.py > b.json; ' + EDIT % "b['filters_used'] = []
 
 def scan(name: str, *args: str, setup=START, **kwargs) -> Case:
     return Case(f'scan/{name}', ('scan', *args), tree='empty', setup=setup, **kwargs)
+
+
+def audit(name: str, *args: str, **kwargs) -> Case:
+    return Case(f'audit/{name}', ('audit', *args), tree='empty', **kwargs)
 
 
 def hook(name: str, *args: str, setup=BASE, **kwargs) -> Case:
@@ -276,6 +295,19 @@ CASES = [
     scan('only-verified-second-look', '--only-verified', 'a.txt', setup=(*START, ODD_KIND)),
     scan('only-verified-second-look-two', '--only-verified', 'a.txt', 'clean.py', setup=(*START, ODD_KIND)),
     hook('only-verified-second-look', '--only-verified', 'a.txt', setup=(*START, ODD_KIND)),
+] + [
+    case for name, setup in (
+        ('missing-plugin', (PLUGIN,)), ('missing-filter', (FILTER,)), ('missing-module', (MODULE,)),
+        ('plugin', (CUSTOM, PLUGIN)), ('filter', (CUSTOM, FILTER)),
+    ) for case in (
+        scan(f'custom/{name}', '-n', *B, 'hippo.py', 'clean.py', setup=(*BASE, *setup)),
+        scan(f'custom-string/{name}', '-n', *B, '--string', 'hippopotamus', setup=(*BASE, *setup)),
+        scan(f'custom-nothing-to-scan/{name}', '-n', *B, 'nope', setup=(*BASE, *setup)),
+        hook(f'custom/{name}', '-n', *B, 'hippo.py', 'clean.py', setup=(*BASE, *setup)),
+        audit(f'custom/{name}', '--report', 'b.json', setup=(*BASE, *setup)),
+        audit(f'custom-stats/{name}', '--stats', 'b.json', setup=(*BASE, *setup)),
+        audit(f'custom-label/{name}', 'b.json', setup=(*BASE, *setup), stdin='y\nn\n'),
+    )
 ]
 
 DECLARED = [
