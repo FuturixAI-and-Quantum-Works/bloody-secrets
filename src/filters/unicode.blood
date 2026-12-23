@@ -54,13 +54,6 @@ pub fn is_alnum(c: u32) -> bool {
     in_table(ALNUM, c)
 }
 
-/// `str.isspace` for one character.
-pub fn is_space(c: u32) -> bool {
-    if c < 128 { return c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) }
-    c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029
-        || c == 0x202f || c == 0x205f || c == 0x3000
-}
-
 /// One character of valid UTF-8 and where the next one starts.
 @derive(Copy)
 pub struct Step {
