@@ -48,8 +48,8 @@ ENTRIES = {
     },
 }
 TIMESTAMP = re.compile(r'("generated_at": ")[^"]*(")')
-# The first line of what `-v` logs about a file. The line about an ignored secret ends with a period.
-NEW_FILE = re.compile(r'^(?=\[scan\]\t(?:INFO\tChecking file: |WARNING\tUnable to open file: |INFO\tSkipping ".*" due to `.*`$))', re.M)
+# The first line of what `-v` logs about a file. The line about an ignored secret is always the same.
+NEW_FILE = re.compile(r'^(?=\[scan\]\t(?:INFO\tChecking file: |WARNING\tUnable to open file: |INFO\tSkipping "(?!0" due to `1`\.$)))', re.M)
 TRACEBACK = b'Traceback (most recent call last)'
 CRASH = '<python traceback>'
 # A closed port, so neither side can send a test secret to a real service.
