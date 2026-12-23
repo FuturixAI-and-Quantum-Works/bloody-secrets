@@ -49,6 +49,8 @@ needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError }
     let cwd = std.sys.Fs.resolve(".")?
     let base = if root.is_empty() { cwd.clone() } else { detect_secrets.pypath.realpath(cwd, root)? }
     let place = Place { checked: cwd == base, all_files, cwd, base }
+    // A root that is part of a loop of links stays unresolved.
+    let solid = root.is_empty() || detect_secrets.pypath.kind_of(place.base).is_some()
     let dirs: Vec<Dir> = []
     let listed: Vec<str> = []
     for path in paths {
@@ -57,7 +59,9 @@ needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError }
             dirs.push(Dir { open: path.clone(), real: detect_secrets.pypath.realpath(place.cwd, path)? })
         } else if kind is .Some(.File) {
             // The original checks the path from the working directory, then joins it to the root.
-            let real = detect_secrets.pypath.realpath_from(place.base, path)?
+            let real = if solid { detect_secrets.pypath.realpath_from(place.base, path)? } else {
+                detect_secrets.pypath.realpath(place.cwd, detect_secrets.pypath.join(place.base, path))?
+            }
             if place.relative(real) is .Some(name) { listed.push(name) }
         }
     }
@@ -236,7 +240,7 @@ priv fn list_dir(place: Place, dir: Dir, mut todo: Vec<Dir>, mut found: Found) n
                 if link { found.links.push(detect_secrets.pypath.join(dir.real, e.name)) }
                 if link && (detect_secrets.pypath.kind_of(path) is .Some(.Dir)) { continue }
                 let real = if link {
-                    try { detect_secrets.pypath.realpath_from(dir.real, e.name)? } catch {
+                    try { detect_secrets.pypath.realpath_known(place.cwd, dir.real, e.name, path)? } catch {
                         bad => { found.error = .Some(bad); return }
                     }
                 } else { detect_secrets.pypath.join(dir.real, e.name) }

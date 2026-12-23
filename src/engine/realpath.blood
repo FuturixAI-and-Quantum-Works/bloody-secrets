@@ -9,10 +9,24 @@ priv struct SeenLink {
 
 /// `os.path.realpath(path)`. `cwd` must be the real working directory.
 pub fn realpath(cwd: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    realpath_from(cwd, path)?
+    realpath_known(cwd, cwd, path, path)?
 }
 
-/// `realpath(join(base, path))` when `base` is already real, which saves checking its parts again.
+/// `os.path.realpath(path)` when it is known to be `name` in the directory `base`, and `base` is real.
+///
+/// Where links form a loop, the answer depends on how `path` is spelled: Python recognizes a link it has
+/// seen by its spelling, so from a relative path it may go around once more and end at another link.
+pub fn realpath_known(cwd: str, base: str, name: str, path: str) -> str
+needs { std.sys.Fs } fails { std.sys.IoError } {
+    let seen: Vec<SeenLink> = []
+    let (out, ok) = resolve(base.clone(), name, mut seen)?
+    if ok { return normpath(out) }
+    seen.clear()
+    let (spelled, _) = resolve("", path, mut seen)?
+    abspath(cwd, spelled)
+}
+
+/// `realpath(join(base, path))` when `base` is absolute and already real, which saves checking its parts again.
 pub fn realpath_from(base: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let seen: Vec<SeenLink> = []
     let (out, _) = resolve(base.clone(), path, mut seen)?
@@ -57,11 +71,15 @@ needs { std.sys.Fs } fails { std.sys.IoError } {
     (path, true)
 }
 
-/// Everything before the last part of an absolute path without trailing slashes.
+/// `path` without its last part, or one more `..` if there is nothing to remove. `path` has no trailing
+/// slash, as everything `resolve` builds.
 priv fn parent(path: str) -> str {
+    if path.is_empty() { return ".." }
     let at = path.len()
     while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
-    if at <= 1 { return "/" }
+    if path[at..path.len()] == ".." { return join(path, "..") }
+    if at == 0 { return "" }
+    if at == 1 { return "/" }
     let kept: view str = path[0..at - 1]
     kept.to_owned()
 }
