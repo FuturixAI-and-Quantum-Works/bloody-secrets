@@ -88,6 +88,7 @@ def hook(name: str, *args: str, setup=BASE, **kwargs) -> Case:
 
 B = ('--baseline', 'b.json')
 NON_TEXT = 'detect_secrets.filters.heuristic.is_non_text_file'
+ODD_KIND = f"echo 'x = \"{GITHUB}\"' > a.txt; git add ."
 CASES = [
     scan('git', '-n'),
     scan('slim', '-n', '--slim'),
@@ -265,15 +266,13 @@ CASES = [
     hook('unverifiable', 'sub/b.py'),
     hook('only-verified', '--only-verified', 'sub/b.py'),
     hook('verifiable', 'a.py'),
+    # Read a second time as INI, because nothing was found as text.
+    scan('only-verified-second-look', '--only-verified', 'a.txt', setup=(*START, ODD_KIND)),
+    scan('only-verified-second-look-two', '--only-verified', 'a.txt', 'clean.py', setup=(*START, ODD_KIND)),
+    hook('only-verified-second-look', '--only-verified', 'a.txt', setup=(*START, ODD_KIND)),
 ]
 
-ODD_KIND = f"echo 'x = \"{GITHUB}\"' > a.txt; git add ."
 DECLARED = [
-    # The original reads these again as INI, where it could find something to verify.
-    (scan('only-verified-second-look', '--only-verified', 'a.txt', setup=(*START, ODD_KIND)), 'a.txt'),
-    (scan('only-verified-second-look-two', '--only-verified', 'a.txt', 'clean.py', setup=(*START, ODD_KIND)), 'a.txt'),
-    (hook('only-verified-second-look', '--only-verified', 'a.txt', setup=(*START, ODD_KIND)), 'a.txt'),
-] + [
     (case, name) for name, setup in (('endless.yaml', ENDLESS), ('odd.yaml', ODD_KEY)) for case in (
         scan(f'one/{name}', '-n', name, setup=(*START, setup)),
         scan(f'among-others/{name}', '-n', '--all-files', setup=(*START, setup)),

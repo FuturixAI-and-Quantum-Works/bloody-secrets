@@ -48,6 +48,7 @@ pub layer Offline: Checking {
 }
 
 /// The original stops reading the file here but keeps what it has.
+@derive(Copy)
 priv struct FileEnds {}
 
 /// What `--string` found: the secrets that are left, and what to say about each.
