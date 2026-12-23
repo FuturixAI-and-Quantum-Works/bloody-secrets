@@ -1,0 +1,255 @@
+/// `re._compiler._compile`, writing PCRE instead of opcodes.
+namespace detect_secrets.pyre
+
+priv const MAX_COUNT: u64 = 65_535
+
+priv struct Emitter {
+    out: str,
+    /// PCRE group for each Python group. `marks` is an empty group that is set along with it, for
+    /// `(?(1)...)`; 0 means there is none.
+    groups: Vec<u64>,
+    marks: Vec<u64>,
+    count: u64,
+    /// The subject has to be lowered first, because of a case-insensitive `\1`.
+    lowers: bool,
+    /// Something in the pattern tells upper case from lower case.
+    exact: bool,
+    has_ref: bool,
+    /// Inside a repeat after which CPython can leave a group with an old or half-updated span.
+    loose: bool,
+    /// For each Python group, whether it is in such a repeat, and whether the pattern reads it back.
+    unsure: Vec<bool>,
+    used: Vec<bool>,
+    /// The first thing this port can't express. Python's own errors come first.
+    problem: Option<str>,
+}
+
+priv fn Emitter.refuse(mut e: Emitter, why: str) {
+    if e.problem.is_none() { e.problem = .Some(why.clone()) }
+}
+
+priv fn Emitter.set(mut e: Emitter, set: CharSet, folded: bool) {
+    // With `folded`, Python lowers the character before it looks, so lowering it earlier is safe.
+    if e.has_ref && !folded && !ignores_case(set) { e.exact = true }
+    push_set(set, mut e.out)
+}
+
+/// `flags` with a group's own flags applied.
+priv fn combine(flags: u32, add: u32, del: u32) -> u32 {
+    let base = if (add & TYPE_FLAGS) != 0 { flags & ~TYPE_FLAGS } else { flags }
+    (base | add) & ~del
+}
+
+priv fn Emitter.sequence(mut e: Emitter, seq: Seq, flags: u32) fails { Refused } {
+    for node in seq.nodes { e.node(node, flags)? }
+}
+
+priv fn Emitter.node(mut e: Emitter, node: Node, flags: u32) fails { Refused } {
+    let icase = (flags & FLAG_I) != 0
+    let unicode = (flags & FLAG_U) != 0
+    match node {
+        .Lit { c } => e.set(CharSet { ranges: literal_set(c, icase, unicode) }, icase && unicode),
+        .NotLit { c } => e.set(CharSet { ranges: literal_set(c, icase, unicode), negate: true }, icase && unicode),
+        .Any => {
+            let ranges: Vec<Range> = []
+            if (flags & FLAG_S) == 0 { ranges.push(Range { lo: '\n', hi: '\n' }) }
+            e.set(CharSet { ranges: move ranges, negate: true }, true)
+        },
+        .In { items, negate } => e.set(class_set(items, negate, icase, unicode), icase && unicode),
+        .At { place } => e.place(place, (flags & FLAG_M) != 0, unicode),
+        .Branch { arms } => {
+            e.out.push("(?:")
+            for i in 0..arms.len() {
+                if i > 0 { e.out.push("|") }
+                e.sequence(arms[i], flags)?
+            }
+            e.out.push(")")
+        },
+        .Group { gid, add, del, body } => {
+            let inner = combine(flags, add, del)
+            if gid == 0 {
+                e.out.push("(?:")
+                e.sequence(body, inner)?
+                e.out.push(")")
+            } else {
+                e.unsure[gid] = e.loose
+                e.count += 1
+                e.groups[gid] = e.count
+                e.out.push("(")
+                e.sequence(body, inner)?
+                e.out.push(")")
+                if e.marks[gid] != 0 {
+                    e.count += 1
+                    e.marks[gid] = e.count
+                    e.out.push("()")
+                }
+            }
+        },
+        .Atomic { body } => {
+            e.out.push("(?>")
+            e.sequence(body, flags)?
+            e.out.push(")")
+        },
+        .Repeat { greed, min, max, body } => e.repeat(greed, min, max, body, flags)?,
+        .Ref { gid, .. } => {
+            e.used[gid] = true
+            if icase && unicode {
+                e.lowers = true
+                e.reference(gid)
+            } else if icase {
+                e.exact = true
+                e.out.push("(?i-u:")
+                e.reference(gid)
+                e.out.push(")")
+            } else {
+                e.exact = true
+                e.reference(gid)
+            }
+        },
+        .Cond { gid, inside, yes, no } => {
+            if gid < e.used.len() { e.used[gid] = true }
+            if inside { e.refuse("a condition on the group that contains it is not supported") }
+            let mark = "\\g{@$gid}"
+            e.out.push("(?:$mark(?:")
+            e.sequence(yes, flags)?
+            e.out.push(")|(?!$mark)(?:")
+            for other in no { e.sequence(other, flags)? }
+            e.out.push("))")
+        },
+        .Look { behind, negate, body } => {
+            if behind {
+                if body.lo > UNBOUNDED { fail Refused { why: "looks too much behind" } }
+                if body.lo != body.hi { fail Refused { why: "look-behind requires fixed-width pattern" } }
+            }
+            e.out.push(if behind { "(?<" } else { "(?" })
+            e.out.push(if negate { "!" } else { "=" })
+            e.sequence(body, flags)?
+            e.out.push(")")
+        },
+    }
+}
+
+/// Group numbers aren't known until every group is written, so `\g{#n}` stands for Python's group
+/// `n` and `\g{@n}` for its mark. `resolve` fills them in.
+priv fn Emitter.reference(mut e: Emitter, gid: u64) { e.out.push("\\g{#$gid}") }
+
+priv fn Emitter.place(mut e: Emitter, place: Place, lines: bool, unicode: bool) {
+    match place {
+        .Begin => e.out.push(if lines { "(?m:^)" } else { "\\A" }),
+        .End => e.out.push(if lines { "(?m:$)" } else { "\\Z" }),
+        .TextBegin => e.out.push("\\A"),
+        .TextEnd => e.out.push("\\z"),
+        .Boundary => {
+            let w = if unicode { "[\\p{L}\\p{N}_]" } else { "[0-9A-Z_a-z]" }
+            e.out.push("(?:(?<=$w)(?!$w)|(?<!$w)(?=$w))")
+        },
+        .NotBoundary => {
+            let w = if unicode { "[\\p{L}\\p{N}_]" } else { "[0-9A-Z_a-z]" }
+            // Python 3.12 never matches `\B` in an empty string.
+            e.out.push("(?:(?<=$w)(?=$w)|(?!\\A\\z)(?<!$w)(?!$w))")
+        },
+    }
+}
+
+priv fn Emitter.repeat(mut e: Emitter, greed: Greed, min: u64, max: u64, body: Seq, flags: u32) fails { Refused } {
+    if (flags & FLAG_T) != 0 {
+        let name = match greed {
+            .Max => "MAX_REPEAT",
+            .Min => "MIN_REPEAT",
+            .Possessive => "POSSESSIVE_REPEAT",
+        }
+        fail Refused { why: "internal: unsupported template operator $name" }
+    }
+    let single = body.nodes.len() == 1
+        && (body.nodes[0] is .Lit { .. } || body.nodes[0] is .In { .. } || body.nodes[0] is .Any
+            || body.nodes[0] is .NotLit { .. })
+    let outer = e.loose
+    if greed == .Possessive || (body.lo == 0 && max > 1) { e.loose = true }
+    if !single { e.out.push("(?:") }
+    e.sequence(body, flags)?
+    e.loose = outer
+    if !single { e.out.push(")") }
+    if min > MAX_COUNT || (max > MAX_COUNT && max != UNBOUNDED) {
+        e.refuse("a repeat count above $MAX_COUNT is not supported")
+        return
+    }
+    if min == 0 && max == UNBOUNDED {
+        e.out.push("*")
+    } else if min == 1 && max == UNBOUNDED {
+        e.out.push("+")
+    } else if min == 0 && max == 1 {
+        e.out.push("?")
+    } else if min == max {
+        e.out.push("{$min}")
+    } else if max == UNBOUNDED {
+        e.out.push("{$min,}")
+    } else {
+        e.out.push("{$min,$max}")
+    }
+    match greed {
+        .Max => (),
+        .Min => e.out.push("?"),
+        .Possessive => e.out.push("+"),
+    }
+}
+
+/// Replaces `\g{#n}` and `\g{@n}` with PCRE's group numbers.
+priv fn resolve(e: Emitter) -> str {
+    let text: [u8] = e.out
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] != '#' && text[at] != '@' {
+            out.push_byte(text[at])
+            at += 1
+            continue
+        }
+        let table: view Vec<u64> = if text[at] == '#' { e.groups } else { e.marks }
+        at += 1
+        let gid: u64 = 0
+        while text[at] != '}' {
+            gid = gid * 10 + (text[at] - '0').to_u64()
+            at += 1
+        }
+        out.push_u64(table[gid])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Writes a whole tree.
+priv fn emit(mut e: Emitter, tree: Seq, flags: u32) fails { Refused } {
+    if tree.lo > 0 { push_first(mut e, tree, flags, flags) }
+    e.sequence(tree, flags)?
+    for gid in 0..e.used.len() {
+        if e.used[gid] && e.unsure[gid] {
+            e.refuse("a reference to a group inside a possessive repeat, or a repeat of something that can be empty, is not supported")
+        }
+    }
+}
+
+/// `_get_charset_prefix`: a search only starts where the first class matches. CPython reads that class
+/// with the flags of the whole pattern, so `(?a:\W)` can't start at a letter beyond ASCII. Emits that
+/// condition when it says more than the class does.
+priv fn push_first(mut e: Emitter, seq: Seq, inner: u32, flags: u32) {
+    if seq.nodes.len() == 0 { return }
+    if seq.nodes[0] is .Group { add, del, body, .. } {
+        push_first(mut e, body, combine(inner, add, del), flags)
+        return
+    }
+    let unicode = (inner & FLAG_U) != 0
+    let .In { items, negate } = seq.nodes[0] else { return }
+    if unicode == ((flags & FLAG_U) != 0) { return }
+    if (inner & FLAG_I) != 0 {
+        let unused: Vec<Range> = []
+        for item in items {
+            match item {
+                .Lit { c } => if is_cased(c, unicode) { return },
+                .Range { lo, hi } => if hi > 0xffff || push_lowered(Range { lo, hi }, unicode, mut unused) { return },
+                .Cat { .. } => (),
+            }
+        }
+    }
+    e.out.push("(?=")
+    e.set(class_set(items, negate, false, !unicode), true)
+    e.out.push(")")
+}

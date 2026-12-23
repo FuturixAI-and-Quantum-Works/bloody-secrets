@@ -1,0 +1,924 @@
+/// `re._parser`: turns a pattern into a tree, or refuses it with CPython's message.
+namespace detect_secrets.pyre
+
+priv const FLAG_T: u32 = 1
+priv const FLAG_I: u32 = 2
+priv const FLAG_L: u32 = 4
+priv const FLAG_M: u32 = 8
+priv const FLAG_S: u32 = 16
+priv const FLAG_U: u32 = 32
+priv const FLAG_X: u32 = 64
+priv const FLAG_A: u32 = 256
+priv const TYPE_FLAGS: u32 = 292
+
+/// `*` and `+` without a bound.
+priv const UNBOUNDED: u64 = 4_294_967_295
+/// Any width of `MAXWIDTH` or more.
+priv const WIDEST: u64 = std.u64.MAX
+priv const MAX_GROUPS: u64 = 1_073_741_823
+/// Python gives up with `RecursionError` a little later; the PCRE engine at 249 groups.
+priv const MAX_NESTING: u64 = 240
+
+@derive(Copy, Eq)
+priv enum Category { Digit, NotDigit, Space, NotSpace, Word, NotWord }
+
+/// One member of a character class.
+@derive(Copy, Eq)
+priv enum Item {
+    Lit { c: u32 },
+    Range { lo: u32, hi: u32 },
+    Cat { which: Category },
+}
+
+@derive(Copy, Eq)
+priv enum Place { Begin, End, TextBegin, TextEnd, Boundary, NotBoundary }
+
+@derive(Copy, Eq)
+priv enum Greed { Max, Min, Possessive }
+
+priv struct Seq {
+    nodes: Vec<Node>,
+    lo: u64,
+    hi: u64,
+}
+
+priv enum Node {
+    Lit { c: u32 },
+    NotLit { c: u32 },
+    Any,
+    In { items: Vec<Item>, negate: bool },
+    At { place: Place },
+    Branch { arms: Vec<Seq> },
+    /// `gid` 0 is a group that captures nothing.
+    Group { gid: u64, add: u32, del: u32, body: Seq },
+    Atomic { body: Seq },
+    Repeat { greed: Greed, min: u64, max: u64, body: Seq },
+    Ref { gid: u64, lo: u64, hi: u64 },
+    /// `no` has at most one entry.
+    Cond { gid: u64, inside: bool, yes: Seq, no: Vec<Seq> },
+    Look { behind: bool, negate: bool, body: Seq },
+}
+
+/// Either what one escape stands for, or a class member.
+@derive(Copy)
+priv enum Escape {
+    Char { c: u32 },
+    Cat { which: Category },
+    At { place: Place },
+    Ref { gid: u64 },
+}
+
+@derive(Copy)
+priv struct GroupInfo {
+    closed: bool,
+    lo: u64,
+    hi: u64,
+}
+
+priv struct GroupName {
+    name: Vec<u32>,
+    gid: u64,
+}
+
+@derive(Copy)
+priv struct RefPos { gid: u64, pos: u64 }
+
+/// The next piece of the pattern: nothing, a character, or a backslash and a character.
+@derive(Copy, Eq)
+priv enum Token {
+    End,
+    Char { c: u32 },
+    Escape { c: u32 },
+}
+
+priv fn Token.len(t: Token) -> u64 {
+    match t {
+        .End => 0,
+        .Char { .. } => 1,
+        .Escape { .. } => 2,
+    }
+}
+
+priv fn Token.is_char(t: Token, c: u32) -> bool { if t is .Char(d) { c == d } else { false } }
+
+priv struct Parser {
+    text: Vec<u32>,
+    index: u64,
+    next: Token,
+    flags: u32,
+    groups: Vec<GroupInfo>,
+    names: Vec<GroupName>,
+    lookbehind_groups: Option<u64>,
+    ref_pos: Vec<RefPos>,
+    conditions: Vec<u64>,
+    has_ref: bool,
+}
+
+/// `re.error.__str__`.
+priv fn error_at(text: [u32], message: str, pos: u64) -> Refused {
+    let why = "$message at position $pos"
+    let line: u64 = 1
+    let start: u64 = 0
+    let multi = false
+    for i in 0..text.len() {
+        if text[i] == '\n' {
+            multi = true
+            if i < pos {
+                line += 1
+                start = i + 1
+            }
+        }
+    }
+    if multi {
+        let column = pos + 1 - start
+        why = "$why (line $line, column $column)"
+    }
+    Refused { why }
+}
+
+priv fn Parser.tell(p: Parser) -> u64 { p.index - p.next.len() }
+
+/// `source.error(message, offset)`.
+priv fn Parser.error(p: Parser, message: str, offset: u64) -> Refused {
+    error_at(p.text, message, p.tell() - offset)
+}
+
+priv fn Parser.advance(mut p: Parser) fails { Refused } {
+    if p.index >= p.text.len() {
+        p.next = .End
+        return
+    }
+    let c = p.text[p.index]
+    if c == '\\' {
+        p.index += 1
+        if p.index >= p.text.len() {
+            fail error_at(p.text, "bad escape (end of pattern)", p.text.len() - 1)
+        }
+        p.next = .Escape { c: p.text[p.index] }
+    } else {
+        p.next = .Char { c }
+    }
+    p.index += 1
+}
+
+priv fn Parser.eat(mut p: Parser, c: u32) -> bool fails { Refused } {
+    if !p.next.is_char(c) { return false }
+    p.advance()?
+    true
+}
+
+priv fn Parser.get(mut p: Parser) -> Token fails { Refused } {
+    let t = p.next
+    p.advance()?
+    t
+}
+
+priv fn push_token(mut out: Vec<u32>, t: Token) {
+    match t {
+        .End => (),
+        .Char { c } => out.push(c),
+        .Escape { c } => {
+            out.push('\\')
+            out.push(c)
+        },
+    }
+}
+
+priv fn text_of(chars: [u32]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in chars { let _ = out.push_scalar(c) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn token_text(t: Token) -> str {
+    let chars: Vec<u32> = []
+    push_token(mut chars, t)
+    text_of(chars)
+}
+
+priv fn is_octal(c: u32) -> bool { c >= '0' && c <= '7' }
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+priv fn is_letter(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn is_blank(c: u32) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+priv fn hex_value(c: u32) -> Option<u32> {
+    if is_digit(c) { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+priv fn digit_of(t: Token) -> Option<u32> {
+    if t is .Char(c) && is_digit(c) { return .Some(c) }
+    .None
+}
+
+/// `getuntil`.
+priv fn Parser.until(mut p: Parser, stop: u32, what: str) -> Vec<u32> fails { Refused } {
+    let out: Vec<u32> = []
+    loop {
+        let t = p.get()?
+        if t is .End {
+            if out.len() == 0 { fail p.error("missing $what", 0) }
+            let mark: Vec<u32> = [stop]
+            fail p.error("missing ${text_of(mark)}, unterminated name", out.len())
+        }
+        if t.is_char(stop) {
+            if out.len() == 0 { fail p.error("missing $what", 1) }
+            break
+        }
+        push_token(mut out, t)
+    }
+    out
+}
+
+priv fn Parser.check_name(p: Parser, name: Vec<u32>, offset: u64) fails { Refused } {
+    if !is_identifier(name) {
+        fail p.error("bad character in group name ${repr(name)}", name.len() + offset)
+    }
+}
+
+priv fn Parser.find_name(p: Parser, name: Vec<u32>) -> Option<u64> {
+    for entry in p.names {
+        if std.slice.eq(entry.name.view_of(), name.view_of()) { return .Some(entry.gid) }
+    }
+    .None
+}
+
+priv fn Parser.is_closed(p: Parser, gid: u64) -> bool { gid < p.groups.len() && p.groups[gid].closed }
+
+priv fn Parser.check_lookbehind(p: Parser, gid: u64) fails { Refused } {
+    if p.lookbehind_groups is .Some(limit) {
+        if !p.is_closed(gid) { fail p.error("cannot refer to an open group", 0) }
+        if gid >= limit {
+            fail p.error("cannot refer to group defined in the same lookbehind subpattern", 0)
+        }
+    }
+}
+
+priv fn add_width(a: u64, b: u64) -> u64 { if a > WIDEST - b { WIDEST } else { a + b } }
+
+priv fn times_width(a: u64, n: u64) -> u64 {
+    if a == 0 || n == 0 { return 0 }
+    if a > WIDEST / n { WIDEST } else { a * n }
+}
+
+priv fn width_of(nodes: Vec<Node>) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for node in nodes {
+        let (a, b): (u64, u64) = match node {
+            .Lit { .. } | .NotLit { .. } | .Any | .In { .. } => (1u64, 1u64),
+            .At { .. } | .Look { .. } => (0u64, 0u64),
+            .Group { body, .. } => (body.lo, body.hi),
+            .Atomic { body } => (body.lo, body.hi),
+            .Ref { lo, hi, .. } => (lo, hi),
+            .Repeat { min, max, body, .. } => {
+                let most = if max == UNBOUNDED && body.hi > 0 { WIDEST } else { times_width(body.hi, max) };
+                (times_width(body.lo, min), most)
+            },
+            .Branch { arms } => {
+                let least = WIDEST
+                let most: u64 = 0
+                for arm in arms {
+                    if arm.lo < least { least = arm.lo }
+                    if arm.hi > most { most = arm.hi }
+                };
+                (least, most)
+            },
+            .Cond { yes, no, .. } => {
+                let least = yes.lo
+                let most = yes.hi
+                if no.len() == 0 { least = 0 }
+                for other in no {
+                    if other.lo < least { least = other.lo }
+                    if other.hi > most { most = other.hi }
+                };
+                (least, most)
+            },
+        }
+        lo = add_width(lo, a)
+        hi = add_width(hi, b)
+    };
+    (lo, hi)
+}
+
+priv fn finish(move nodes: Vec<Node>) -> Seq {
+    let (lo, hi) = width_of(nodes)
+    Seq { nodes: move nodes, lo, hi }
+}
+
+priv fn category_of(c: u32) -> Option<Category> {
+    match c {
+        'd' => .Some(.Digit),
+        'D' => .Some(.NotDigit),
+        's' => .Some(.Space),
+        'S' => .Some(.NotSpace),
+        'w' => .Some(.Word),
+        'W' => .Some(.NotWord),
+        _ => .None,
+    }
+}
+
+/// `\a \b \f \n \r \t \v \\`.
+priv fn control_of(c: u32) -> Option<u32> {
+    match c {
+        'a' => .Some(7),
+        'b' => .Some(8),
+        'f' => .Some(12),
+        'n' => .Some(10),
+        'r' => .Some(13),
+        't' => .Some(9),
+        'v' => .Some(11),
+        '\\' => .Some('\\'),
+        _ => .None,
+    }
+}
+
+/// Appends up to `n` digits accepted by `ok`.
+priv fn Parser.take_while(mut p: Parser, n: u64, octal: bool, mut out: Vec<u32>) fails { Refused } {
+    for _i in 0..n {
+        let .Char(c) = p.next else { break }
+        if !(if octal { is_octal(c) } else { hex_value(c).is_some() }) { break }
+        out.push(c)
+        p.advance()?
+    }
+}
+
+priv fn octal_value(digits: [u32]) -> u32 {
+    let v: u32 = 0
+    for d in digits { v = v * 8 + (d - '0') }
+    v
+}
+
+/// `\x`, `\u`, `\U`, `\N`, and what is left once digits are handled. `text` is `\` and `c`.
+priv fn Parser.common_escape(mut p: Parser, c: u32, mut text: Vec<u32>) -> u32 fails { Refused } {
+    let width: u64 = if c == 'x' { 2 } else if c == 'u' { 4 } else if c == 'U' { 8 } else { 0 }
+    if width > 0 {
+        p.take_while(width, false, mut text)?
+        if text.len() != width + 2 { fail p.error("incomplete escape ${text_of(text)}", text.len()) }
+        let v: u64 = 0
+        for i in 2..text.len() { v = v * 16 + (hex_value(text[i]) ?? 0).to_u64() }
+        if v > 0x10ffff { fail p.error("bad escape ${text_of(text)}", text.len()) }
+        return v.to_u32()
+    }
+    if c == 'N' {
+        if !p.eat('{')? { fail p.error("missing {", 0) }
+        let _ = p.until('}', "character name")?
+        fail Refused { why: "\\N{...} needs Python's table of character names, which this port leaves out", ours: true }
+    }
+    if is_letter(c) || is_digit(c) { fail p.error("bad escape ${text_of(text)}", text.len()) }
+    c
+}
+
+/// `_class_escape`.
+priv fn Parser.class_escape(mut p: Parser, c: u32) -> Escape fails { Refused } {
+    if control_of(c) is .Some(v) { return .Char(v) }
+    if category_of(c) is .Some(which) { return .Cat(which) }
+    let text: Vec<u32> = ['\\', c]
+    if is_octal(c) {
+        p.take_while(2, true, mut text)?
+        let v = octal_value(text.view_of()[1..])
+        if v > 255 {
+            fail p.error("octal escape value ${text_of(text)} outside of range 0-0o377", text.len())
+        }
+        return .Char(v)
+    }
+    .Char(p.common_escape(c, mut text)?)
+}
+
+/// `_escape`.
+priv fn Parser.escape(mut p: Parser, c: u32) -> Escape fails { Refused } {
+    if c == 'A' { return .At(.TextBegin) }
+    if c == 'Z' { return .At(.TextEnd) }
+    if c == 'b' { return .At(.Boundary) }
+    if c == 'B' { return .At(.NotBoundary) }
+    if category_of(c) is .Some(which) { return .Cat(which) }
+    if control_of(c) is .Some(v) { return .Char(v) }
+    let text: Vec<u32> = ['\\', c]
+    if c == '0' {
+        p.take_while(2, true, mut text)?
+        return .Char(octal_value(text.view_of()[1..]))
+    }
+    if is_digit(c) {
+        if digit_of(p.next) is .Some(second) {
+            text.push(second)
+            p.advance()?
+            if is_octal(c) && is_octal(second) && digit_of(p.next) is .Some(third) && is_octal(third) {
+                text.push(third)
+                p.advance()?
+                let v = octal_value(text.view_of()[1..])
+                if v > 255 {
+                    fail p.error("octal escape value ${text_of(text)} outside of range 0-0o377", text.len())
+                }
+                return .Char(v)
+            }
+        }
+        let gid: u64 = 0
+        for i in 1..text.len() { gid = gid * 10 + (text[i] - '0').to_u64() }
+        if gid < p.groups.len() {
+            if !p.is_closed(gid) { fail p.error("cannot refer to an open group", text.len()) }
+            p.check_lookbehind(gid)?
+            return .Ref(gid)
+        }
+        fail p.error("invalid group reference $gid", text.len() - 1)
+    }
+    .Char(p.common_escape(c, mut text)?)
+}
+
+priv fn push_unique(mut items: Vec<Item>, item: Item) {
+    if !items.contains(item) { items.push(item) }
+}
+
+/// The part of `_parse` that reads `[...]`, after the `[`.
+priv fn Parser.class(mut p: Parser) -> Node fails { Refused } {
+    let here = p.tell() - 1
+    let negate = p.eat('^')?
+    let items: Vec<Item> = []
+    loop {
+        let this = p.get()?
+        if this is .End { fail p.error("unterminated character set", p.tell() - here) }
+        if this.is_char(']') && items.len() > 0 { break }
+        let first: Item = p.class_member(this)?
+        if !p.eat('-')? {
+            push_unique(mut items, first)
+            continue
+        }
+        let that = p.get()?
+        if that is .End { fail p.error("unterminated character set", p.tell() - here) }
+        if that.is_char(']') {
+            push_unique(mut items, first)
+            push_unique(mut items, .Lit { c: '-' })
+            break
+        }
+        // The message quotes only the start of an escape such as `\x41`, as CPython does.
+        let second: Item = p.class_member(that)?
+        let ok = false
+        if first is .Lit(lo) && second is .Lit(hi) {
+            if lo <= hi {
+                ok = true
+                push_unique(mut items, .Range { lo, hi })
+            }
+        }
+        if !ok {
+            fail p.error("bad character range ${token_text(this)}-${token_text(that)}", this.len() + 1 + that.len())
+        }
+    }
+    if items.len() == 1 && items[0] is .Lit(c) {
+        return if negate { .NotLit(c) } else { .Lit(c) }
+    }
+    .In { items: move items, negate }
+}
+
+priv fn Parser.class_member(mut p: Parser, t: Token) -> Item fails { Refused } {
+    match t {
+        .Escape { c } => match p.class_escape(c)? {
+            .Cat { which } => .Cat(which),
+            .Char { c: v } => .Lit(v),
+            _ => .Lit(c),
+        },
+        .Char { c } => .Lit(c),
+        .End => .Lit(0),
+    }
+}
+
+/// Whether two nodes compare equal in Python, where subpatterns compare by identity.
+priv fn same_node(a: Node, b: Node) -> bool {
+    match a {
+        .Lit { c } => if b is .Lit(d) { c == d } else { false },
+        .NotLit { c } => if b is .NotLit(d) { c == d } else { false },
+        .Any => b is .Any,
+        .At { place } => if b is .At(other) { place == other } else { false },
+        .Ref { gid, .. } => if b is .Ref { gid: other, .. } { gid == other } else { false },
+        .In { items, negate } => if b is .In { items: others, negate: other } {
+            negate == other && std.slice.eq(items.view_of(), others.view_of())
+        } else { false },
+        _ => false,
+    }
+}
+
+/// `_parse_sub`.
+priv fn Parser.alternation(mut p: Parser, verbose: bool, depth: u64) -> Seq fails { Refused } {
+    if depth > MAX_NESTING {
+        fail Refused { why: "the pattern nests more than $MAX_NESTING groups", ours: true }
+    }
+    let skips = verbose
+    let arms: Vec<Seq> = []
+    loop {
+        arms.push(p.sequence(skips, depth, depth == 0 && arms.len() == 0)?)
+        if !p.eat('|')? { break }
+        if depth == 0 { skips = (p.flags & FLAG_X) != 0 }
+    }
+    if arms.len() == 1 {
+        let .Some(only) = arms.try_pop() else { return finish([]) }
+        return only
+    }
+    let out: Vec<Node> = []
+    // Move a common start out of the arms. This decides which arms become a class below.
+    loop {
+        let shared = for arm in arms {
+            if arm.nodes.len() == 0 || !same_node(arm.nodes[0], arms[0].nodes[0]) { break false }
+        } else { true }
+        if !shared { break }
+        for i in 0..arms.len() {
+            if arms[i].nodes.try_remove(0) is .Some(node) {
+                if i == 0 { out.push(move node) }
+            }
+        }
+    }
+    let items: Vec<Item> = []
+    let is_class = for arm in arms {
+        if arm.nodes.len() != 1 { break false }
+        match arm.nodes[0] {
+            .Lit { c } => push_unique(mut items, .Lit(c)),
+            .In { items: more, negate: false } => for item in more { push_unique(mut items, item) },
+            _ => break false,
+        }
+    } else { true }
+    if is_class {
+        out.push(.In { items: move items, negate: false })
+    } else {
+        for arm in mut arms {
+            let (lo, hi) = width_of(arm.nodes)
+            arm.lo = lo
+            arm.hi = hi
+        }
+        out.push(.Branch(move arms))
+    }
+    finish(move out)
+}
+
+/// `_parse`.
+priv fn Parser.sequence(mut p: Parser, verbose: bool, depth: u64, first: bool) -> Seq fails { Refused } {
+    let skips = verbose
+    let nodes: Vec<Node> = []
+    loop {
+        let this = p.next
+        if this is .End || this.is_char('|') || this.is_char(')') { break }
+        p.advance()?
+        let c: u32 = match this {
+            .Escape { c: e } => {
+                match p.escape(e)? {
+                    .Char { c: v } => nodes.push(.Lit(v)),
+                    .Cat { which } => nodes.push(.In { items: [Item.Cat { which }], negate: false }),
+                    .At { place } => nodes.push(.At(place)),
+                    .Ref { gid } => {
+                        p.has_ref = true
+                        nodes.push(.Ref { gid, lo: p.groups[gid].lo, hi: p.groups[gid].hi })
+                    },
+                }
+                continue
+            },
+            .Char { c: v } => v,
+            .End => break,
+        }
+        if skips {
+            if is_blank(c) { continue }
+            if c == '#' {
+                loop {
+                    let t = p.get()?
+                    if t is .End || t.is_char('\n') { break }
+                }
+                continue
+            }
+        }
+        match c {
+            '[' => nodes.push(p.class()?),
+            '.' => nodes.push(.Any),
+            '^' => nodes.push(.At(.Begin)),
+            '$' => nodes.push(.At(.End)),
+            '*' | '+' | '?' | '{' => p.repeat(c, mut nodes)?,
+            '(' => {
+                let start = p.tell() - 1
+                if p.eat('?')? {
+                    if p.extension(start, mut skips, depth, first && nodes.len() == 0, mut nodes)? { continue }
+                } else {
+                    let gid = p.open_group([])?
+                    p.group_body(start, gid, skips, depth, 0, 0, false, mut nodes)?
+                }
+            },
+            _ => nodes.push(.Lit(c)),
+        }
+    }
+    let flat: Vec<Node> = []
+    for node in move nodes {
+        match move node {
+            .Group { gid: 0, add: 0, del: 0, body } => {
+                let Seq { nodes: inner, .. } = move body
+                flat.append_move(move inner)
+            },
+            other => flat.push(move other),
+        }
+    }
+    finish(move flat)
+}
+
+/// Reads a repetition count whose first character is `c` and applies it to the last node.
+priv fn Parser.repeat(mut p: Parser, c: u32, mut nodes: Vec<Node>) fails { Refused } {
+    let here = p.tell()
+    let min: u64 = 0
+    let max = UNBOUNDED
+    if c == '?' {
+        max = 1
+    } else if c == '+' {
+        min = 1
+    } else if c == '{' {
+        if p.next.is_char('}') {
+            nodes.push(.Lit(c))
+            return
+        }
+        let lo: Vec<u32> = []
+        let hi: Vec<u32> = []
+        while digit_of(p.next) is .Some(d) {
+            lo.push(d)
+            p.advance()?
+        }
+        let comma = p.eat(',')?
+        if comma {
+            while digit_of(p.next) is .Some(d) {
+                hi.push(d)
+                p.advance()?
+            }
+        }
+        if !p.eat('}')? {
+            nodes.push(.Lit(c))
+            p.index = here
+            p.advance()?
+            return
+        }
+        if lo.len() > 0 { min = repeat_count(lo)? }
+        if !comma {
+            max = if lo.len() > 0 { min } else { UNBOUNDED }
+        } else if hi.len() > 0 {
+            max = repeat_count(hi)?
+        }
+        if max < min { fail p.error("min repeat greater than max repeat", p.tell() - here) }
+    }
+    let .Some(last) = nodes.try_pop() else { fail p.error("nothing to repeat", p.tell() - here + 1) }
+    if last is .At(_) { fail p.error("nothing to repeat", p.tell() - here + 1) }
+    if last is .Repeat { .. } { fail p.error("multiple repeat", p.tell() - here + 1) }
+    let body: Seq = match move last {
+        .Group { gid: 0, add: 0, del: 0, body: inner } => move inner,
+        other => {
+            let one: Vec<Node> = []
+            one.push(move other)
+            finish(move one)
+        },
+    }
+    let greed: Greed = if p.eat('?')? { .Min } else if p.eat('+')? { .Possessive } else { .Max }
+    nodes.push(.Repeat { greed, min, max, body: move body })
+}
+
+priv fn repeat_count(digits: [u32]) -> u64 fails { Refused } {
+    let v: u64 = 0
+    for d in digits {
+        v = v * 10 + (d - '0').to_u64()
+        // Python raises OverflowError, not re.error.
+        if v >= UNBOUNDED { fail Refused { why: "the repetition number is too large" } }
+    }
+    v
+}
+
+priv fn Parser.open_group(mut p: Parser, move name: Vec<u32>) -> u64 fails { Refused } {
+    let gid = p.groups.len()
+    p.groups.push(GroupInfo { closed: false, lo: 0, hi: 0 })
+    if name.len() > 0 {
+        if p.find_name(name) is .Some(old) {
+            fail p.error("redefinition of group name ${repr(name)} as group $gid; was group $old", name.len() + 1)
+        }
+        p.names.push(GroupName { name: move name, gid })
+    }
+    gid
+}
+
+priv fn Parser.close_paren(mut p: Parser, start: u64) fails { Refused } {
+    if !p.eat(')')? { fail p.error("missing ), unterminated subpattern", p.tell() - start) }
+}
+
+priv fn Parser.group_body(
+    mut p: Parser, start: u64, gid: u64, verbose: bool, depth: u64, add: u32, del: u32, atomic: bool,
+    mut nodes: Vec<Node>,
+) fails { Refused } {
+    let skips = (verbose || (add & FLAG_X) != 0) && (del & FLAG_X) == 0
+    let body = p.alternation(skips, depth + 1)?
+    p.close_paren(start)?
+    if gid > 0 { p.groups[gid] = GroupInfo { closed: true, lo: body.lo, hi: body.hi } }
+    if atomic {
+        nodes.push(.Atomic(move body))
+    } else {
+        nodes.push(.Group { gid, add, del, body: move body })
+    }
+}
+
+/// Everything that starts with `(?`. Returns whether the caller should go straight on, which only
+/// matters after flags for the whole pattern.
+priv fn Parser.extension(
+    mut p: Parser, start: u64, mut verbose: bool, depth: u64, at_start: bool, mut nodes: Vec<Node>,
+) -> bool fails { Refused } {
+    let t = p.get()?
+    let c: u32 = match t {
+        .End => { fail p.error("unexpected end of pattern", 0) },
+        .Escape { .. } => { fail p.error("unknown extension ?${token_text(t)}", 3) },
+        .Char { c: v } => v,
+    }
+    match c {
+        'P' => {
+            if p.eat('<')? {
+                let name = p.until('>', "group name")?
+                p.check_name(name, 1)?
+                let gid = p.open_group(move name)?
+                p.group_body(start, gid, verbose, depth, 0, 0, false, mut nodes)?
+                return true
+            }
+            if p.eat('=')? {
+                let name = p.until(')', "group name")?
+                p.check_name(name, 1)?
+                let .Some(gid) = p.find_name(name) else {
+                    fail p.error("unknown group name ${repr(name)}", name.len() + 1)
+                }
+                if !p.is_closed(gid) { fail p.error("cannot refer to an open group", name.len() + 1) }
+                p.check_lookbehind(gid)?
+                p.has_ref = true
+                nodes.push(.Ref { gid, lo: p.groups[gid].lo, hi: p.groups[gid].hi })
+                return true
+            }
+            let other = p.get()?
+            if other is .End { fail p.error("unexpected end of pattern", 0) }
+            fail p.error("unknown extension ?P${token_text(other)}", other.len() + 2)
+        },
+        ':' => p.group_body(start, 0, verbose, depth, 0, 0, false, mut nodes)?,
+        '#' => loop {
+            if p.next is .End { fail p.error("missing ), unterminated comment", p.tell() - start) }
+            if p.get()?.is_char(')') { break }
+        },
+        '=' | '!' | '<' => {
+            let kind = c
+            let outer = p.lookbehind_groups
+            if c == '<' {
+                let sign = p.get()?
+                if sign is .End { fail p.error("unexpected end of pattern", 0) }
+                if sign.is_char('=') {
+                    kind = '='
+                } else if sign.is_char('!') {
+                    kind = '!'
+                } else {
+                    fail p.error("unknown extension ?<${token_text(sign)}", sign.len() + 2)
+                }
+                if outer is .None { p.lookbehind_groups = .Some(p.groups.len()) }
+            }
+            let body = p.alternation(verbose, depth + 1)?
+            if c == '<' { p.lookbehind_groups = outer }
+            p.close_paren(start)?
+            nodes.push(.Look { behind: c == '<', negate: kind == '!', body: move body })
+        },
+        '(' => p.condition(start, verbose, depth, mut nodes)?,
+        '>' => p.group_body(start, 0, verbose, depth, 0, 0, true, mut nodes)?,
+        _ => {
+            if flag_of(c) == 0 && c != '-' { fail p.error("unknown extension ?${token_text(t)}", 2) }
+            let add: u32 = 0
+            let del: u32 = 0
+            if p.read_flags(c, mut add, mut del)? {
+                if !at_start {
+                    fail p.error("global flags not at the start of the expression", p.tell() - start)
+                }
+                verbose = (p.flags & FLAG_X) != 0
+                return true
+            }
+            p.group_body(start, 0, verbose, depth, add, del, false, mut nodes)?
+        },
+    }
+    true
+}
+
+/// `(?(group)yes|no)`, after the second `(`.
+priv fn Parser.condition(mut p: Parser, start: u64, verbose: bool, depth: u64, mut nodes: Vec<Node>) fails { Refused } {
+    let name = p.until(')', "group name")?
+    let numeric = true
+    for c in name {
+        if !is_digit(c) { numeric = false }
+    }
+    let gid: u64 = 0
+    if numeric {
+        for c in name {
+            // Digits keep their exact value in the message, so stop before a number overflows.
+            if gid > MAX_GROUPS * 100 { break }
+            gid = gid * 10 + (c - '0').to_u64()
+        }
+        if gid == 0 { fail p.error("bad group number", name.len() + 1) }
+        if gid >= MAX_GROUPS {
+            let from: u64 = 0
+            while name[from] == '0' { from += 1 }
+            fail p.error("invalid group reference ${text_of(name.view_of()[from..])}", name.len() + 1)
+        }
+        let known = false
+        for r in p.ref_pos {
+            if r.gid == gid { known = true }
+        }
+        if !known { p.ref_pos.push(RefPos { gid, pos: p.tell() - name.len() - 1 }) }
+    } else {
+        p.check_name(name, 1)?
+        let .Some(found) = p.find_name(name) else {
+            fail p.error("unknown group name ${repr(name)}", name.len() + 1)
+        }
+        gid = found
+    }
+    p.check_lookbehind(gid)?
+    let inside = gid < p.groups.len() && !p.groups[gid].closed
+    if !p.conditions.contains(gid) { p.conditions.push(gid) }
+    if depth + 1 > MAX_NESTING {
+        fail Refused { why: "the pattern nests more than $MAX_NESTING groups", ours: true }
+    }
+    let yes = p.sequence(verbose, depth + 1, false)?
+    let no: Vec<Seq> = []
+    if p.eat('|')? {
+        no.push(p.sequence(verbose, depth + 1, false)?)
+        if p.next.is_char('|') {
+            fail p.error("conditional backref with more than two branches", 0)
+        }
+    }
+    p.close_paren(start)?
+    nodes.push(.Cond { gid, inside, yes: move yes, no: move no })
+}
+
+priv fn flag_of(c: u32) -> u32 {
+    match c {
+        'i' => FLAG_I,
+        'L' => FLAG_L,
+        'm' => FLAG_M,
+        's' => FLAG_S,
+        'x' => FLAG_X,
+        'a' => FLAG_A,
+        't' => FLAG_T,
+        'u' => FLAG_U,
+        _ => 0,
+    }
+}
+
+/// The next flag letter. `missing` is the message when something else is there.
+priv fn Parser.flag_letter(mut p: Parser, stops: str, at_end: str, missing: str) -> u32 fails { Refused } {
+    let t = p.get()?
+    if t is .End { fail p.error(at_end, 0) }
+    if t is .Char(c) {
+        for stop in stops.chars() {
+            if c == stop { return c }
+        }
+        if flag_of(c) != 0 { return c }
+        if is_alpha(c) { fail p.error("unknown flag", 1) }
+    }
+    fail p.error(missing, t.len())
+}
+
+/// `_parse_flags`. Returns whether the flags are for the whole pattern.
+priv fn Parser.read_flags(mut p: Parser, letter: u32, mut add: u32, mut del: u32) -> bool fails { Refused } {
+    let c = letter
+    if c != '-' {
+        loop {
+            let flag = flag_of(c)
+            if flag == FLAG_L { fail p.error("bad inline flags: cannot use 'L' flag with a str pattern", 0) }
+            add = add | flag
+            if (flag & TYPE_FLAGS) != 0 && (add & TYPE_FLAGS) != flag {
+                fail p.error("bad inline flags: flags 'a', 'u' and 'L' are incompatible", 0)
+            }
+            c = p.flag_letter(")-:", "missing -, : or )", "missing -, : or )")?
+            if c == ')' || c == '-' || c == ':' { break }
+        }
+    }
+    if c == ')' {
+        p.flags = p.flags | add
+        return true
+    }
+    if (add & FLAG_T) != 0 { fail p.error("bad inline flags: cannot turn on global flag", 1) }
+    if c == '-' {
+        c = p.flag_letter("", "missing flag", "missing flag")?
+        loop {
+            let flag = flag_of(c)
+            if (flag & TYPE_FLAGS) != 0 {
+                fail p.error("bad inline flags: cannot turn off flags 'a', 'u' and 'L'", 0)
+            }
+            del = del | flag
+            c = p.flag_letter(":", "missing :", "missing :")?
+            if c == ':' { break }
+        }
+    }
+    if (del & FLAG_T) != 0 { fail p.error("bad inline flags: cannot turn off global flag", 1) }
+    if (add & del) != 0 { fail p.error("bad inline flags: flag turned on and off", 1) }
+    false
+}
+
+/// `re._parser.parse`.
+priv fn parse(mut p: Parser) -> Seq fails { Refused } {
+    p.advance()?
+    let tree = p.alternation(false, 0)?
+    if (p.flags & FLAG_A) == 0 {
+        p.flags = p.flags | FLAG_U
+    } else if (p.flags & FLAG_U) != 0 {
+        fail Refused { why: "ASCII and UNICODE flags are incompatible" }
+    }
+    if p.next is .Char(_) { fail p.error("unbalanced parenthesis", 0) }
+    for r in p.ref_pos {
+        if r.gid >= p.groups.len() {
+            fail error_at(p.text, "invalid group reference ${r.gid}", r.pos)
+        }
+    }
+    tree
+}

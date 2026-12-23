@@ -1,0 +1,361 @@
+/// Character sets as Python's `re._compiler` builds them, spelled as PCRE classes.
+namespace detect_secrets.pyre
+
+/// Inclusive.
+@derive(Copy, Eq)
+priv struct Range { lo: u32, hi: u32 }
+
+priv const CATS_WORD: u8 = 1
+priv const CATS_NOT_WORD: u8 = 2
+priv const CATS_DIGIT: u8 = 4
+priv const CATS_NOT_DIGIT: u8 = 8
+
+/// The characters one atom matches: `ranges` and `cats` together, or everything else.
+priv struct CharSet {
+    ranges: Vec<Range>,
+    cats: u8 = 0,
+    negate: bool = false,
+}
+
+priv fn holds(ranges: Vec<Range>, c: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = ranges.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < ranges[mid].lo {
+            hi = mid
+        } else if c > ranges[mid].hi {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Sorts and joins ranges.
+priv fn tidy(mut ranges: Vec<Range>) {
+    ranges.sort_unstable_by { a, b => a.lo.cmp(b.lo) }
+    let n: u64 = 0
+    for i in 0..ranges.len() {
+        let r = ranges[i]
+        if n > 0 && r.lo <= ranges[n - 1].hi + 1 {
+            if r.hi > ranges[n - 1].hi { ranges[n - 1] = Range { lo: ranges[n - 1].lo, hi: r.hi } }
+        } else {
+            ranges[n] = r
+            n += 1
+        }
+    }
+    ranges.truncate(n)
+}
+
+/// Removes sorted `points` from tidy ranges.
+priv fn without(ranges: Vec<Range>, points: Vec<u32>) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let k: u64 = 0
+    for r in ranges {
+        let lo = r.lo
+        while k < points.len() && points[k] < lo { k += 1 }
+        while k < points.len() && points[k] <= r.hi {
+            if points[k] > lo { out.push(Range { lo, hi: points[k] - 1 }) }
+            lo = points[k] + 1
+            k += 1
+        }
+        if lo <= r.hi { out.push(Range { lo, hi: r.hi }) }
+    }
+    out
+}
+
+priv fn lower_as(c: u32, unicode: bool) -> u32 {
+    if unicode { return lower_char(c) }
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+/// `iscased`.
+priv fn is_cased(c: u32, unicode: bool) -> bool {
+    if unicode { return lower_char(c) != c || upper_char(c) != c }
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+/// Every character that has a lowercase, in order.
+priv fn uppercase_letters(unicode: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let rows: u64 = if unicode { LOWER.len() / 4 } else { 1 }
+    for row in 0..rows {
+        let c = LOWER[row * 4]
+        while c <= LOWER[row * 4 + 1] {
+            out.push(c)
+            c += LOWER[row * 4 + 2]
+        }
+    }
+    out
+}
+
+priv fn push_folds(c: u32, mut out: Vec<Range>) {
+    let i: u64 = 0
+    while i < FOLDS.len() {
+        if FOLDS[i] == c { out.push(Range { lo: FOLDS[i + 1], hi: FOLDS[i + 1] }) }
+        i += 2
+    }
+}
+
+/// `{c : lower(c) in base}`. `wide` holds the ranges Python also tests against `upper(lower(c))`.
+priv fn before_lower(move base: Vec<Range>, wide: Vec<Range>, unicode: bool) -> Vec<Range> {
+    tidy(mut base)
+    let drop: Vec<u32> = []
+    let add: Vec<Range> = []
+    for c in uppercase_letters(unicode) {
+        let has = holds(base, c)
+        let wants = holds(base, lower_as(c, unicode))
+        if has && !wants { drop.push(c) }
+        if wants && !has { add.push(Range { lo: c, hi: c }) }
+    }
+    let out = without(base, drop)
+    out.append_copy(add)
+    if wide.len() > 0 {
+        let sorted = wide.clone()
+        tidy(mut sorted)
+        for row in 0..UPPER.len() / 4 {
+            let c = UPPER[row * 4]
+            while c <= UPPER[row * 4 + 1] {
+                if holds(sorted, upper_char(c)) {
+                    out.push(Range { lo: c, hi: c })
+                }
+                c += UPPER[row * 4 + 2]
+            }
+        }
+        // An uppercase character reaches the same test through its lowercase.
+        for c in uppercase_letters(unicode) {
+            if holds(sorted, upper_char(lower_as(c, unicode))) { out.push(Range { lo: c, hi: c }) }
+        }
+    }
+    tidy(mut out)
+    out
+}
+
+/// The characters a literal matches.
+priv fn literal_set(c: u32, icase: bool, unicode: bool) -> Vec<Range> {
+    let out: Vec<Range> = [Range { lo: c, hi: c }]
+    if !icase || !is_cased(c, unicode) { return out }
+    let small = lower_as(c, unicode)
+    out[0] = Range { lo: small, hi: small }
+    if small < 128 && small != 'i' && small != 's' && small != 'k' {
+        let big = small - 32
+        out.push(Range { lo: big, hi: big })
+        tidy(mut out)
+        return out
+    }
+    if unicode { push_folds(small, mut out) }
+    before_lower(move out, [], unicode)
+}
+
+priv fn add_category(mut set: CharSet, which: Category, unicode: bool) {
+    match which {
+        .Space => for i in 0..SPACES.len() {
+            if unicode || SPACES[i].lo == 9 || SPACES[i].lo == 32 { set.ranges.push(SPACES[i]) }
+        },
+        .NotSpace => {
+            let gaps: Vec<Range> = []
+            for i in 0..SPACES.len() {
+                if unicode || SPACES[i].lo == 9 || SPACES[i].lo == 32 { gaps.push(SPACES[i]) }
+            }
+            push_complement(gaps, mut set.ranges)
+        },
+        .Digit => if unicode { set.cats = set.cats | CATS_DIGIT } else { set.ranges.push(Range { lo: '0', hi: '9' }) },
+        .NotDigit => if unicode {
+            set.cats = set.cats | CATS_NOT_DIGIT
+        } else {
+            push_complement([Range { lo: '0', hi: '9' }], mut set.ranges)
+        },
+        .Word => if unicode { set.cats = set.cats | CATS_WORD } else { push_ascii_word(mut set.ranges) },
+        .NotWord => if unicode {
+            set.cats = set.cats | CATS_NOT_WORD
+        } else {
+            let word: Vec<Range> = []
+            push_ascii_word(mut word)
+            push_complement(word, mut set.ranges)
+        },
+    }
+}
+
+/// `str.isspace`.
+priv const SPACES: [Range; 11] = [
+    Range { lo: 9, hi: 13 }, Range { lo: 28, hi: 31 }, Range { lo: 32, hi: 32 }, Range { lo: 0x85, hi: 0x85 },
+    Range { lo: 0xa0, hi: 0xa0 }, Range { lo: 0x1680, hi: 0x1680 }, Range { lo: 0x2000, hi: 0x200a },
+    Range { lo: 0x2028, hi: 0x2029 }, Range { lo: 0x202f, hi: 0x202f }, Range { lo: 0x205f, hi: 0x205f },
+    Range { lo: 0x3000, hi: 0x3000 },
+]
+
+priv fn push_ascii_word(mut out: Vec<Range>) {
+    out.push(Range { lo: '0', hi: '9' })
+    out.push(Range { lo: 'A', hi: 'Z' })
+    out.push(Range { lo: '_', hi: '_' })
+    out.push(Range { lo: 'a', hi: 'z' })
+}
+
+/// Appends everything outside `ranges`, which must be tidy.
+priv fn push_complement(ranges: Vec<Range>, mut out: Vec<Range>) {
+    let lo: u32 = 0
+    for r in ranges {
+        if r.lo > lo { out.push(Range { lo, hi: r.lo - 1 }) }
+        lo = r.hi + 1
+    }
+    if lo <= 0x10ffff { out.push(Range { lo, hi: 0x10ffff }) }
+}
+
+/// `_optimize_charset` and the opcode that tests its result.
+///
+/// It keeps one of CPython's bugs: inside a class, with IGNORECASE, an uppercase letter beyond
+/// U+FFFF matches nothing, not even itself.
+priv fn class_set(items: Vec<Item>, negate: bool, icase: bool, unicode: bool) -> CharSet {
+    let set = CharSet { ranges: [], negate }
+    let base: Vec<Range> = []
+    let wide: Vec<Range> = []
+    let cased = false
+    for item in items {
+        match item {
+            .Cat { which } => add_category(mut set, which, unicode),
+            .Lit { c } => {
+                if !icase {
+                    base.push(Range { lo: c, hi: c })
+                    continue
+                }
+                let small = lower_as(c, unicode)
+                if small > 0xffff {
+                    cased = true
+                    base.push(Range { lo: c, hi: c })
+                    continue
+                }
+                if is_cased(c, unicode) { cased = true }
+                base.push(Range { lo: small, hi: small })
+                if unicode { push_folds(small, mut base) }
+            },
+            .Range { lo, hi } => {
+                if !icase {
+                    base.push(Range { lo, hi })
+                    continue
+                }
+                if hi > 0xffff {
+                    cased = true
+                    base.push(Range { lo, hi })
+                    wide.push(Range { lo, hi })
+                }
+                if lo <= 0xffff {
+                    let top = if hi > 0xffff { 0xffffu32 } else { hi }
+                    if push_lowered(Range { lo, hi: top }, unicode, mut base) { cased = true }
+                }
+            },
+        }
+    }
+    if cased { base = before_lower(move base, wide, unicode) }
+    set.ranges.append_copy(base)
+    tidy(mut set.ranges)
+    set
+}
+
+/// Adds the lowercase of every character in `r`, and says whether any of them has a case.
+priv fn push_lowered(r: Range, unicode: bool, mut out: Vec<Range>) -> bool {
+    let part: Vec<Range> = [r]
+    let gone: Vec<u32> = []
+    let cased = false
+    let extra: Vec<Range> = []
+    for c in uppercase_letters(unicode) {
+        if c >= r.lo && c <= r.hi {
+            cased = true
+            gone.push(c)
+            let small = lower_as(c, unicode)
+            extra.push(Range { lo: small, hi: small })
+            if unicode { push_folds(small, mut extra) }
+        }
+    }
+    let kept = without(part, gone)
+    if unicode {
+        let i: u64 = 0
+        while i < FOLDS.len() {
+            if holds(kept, FOLDS[i]) { extra.push(Range { lo: FOLDS[i + 1], hi: FOLDS[i + 1] }) }
+            i += 2
+        }
+        if !cased {
+            for row in 0..UPPER.len() / 4 {
+                let c = UPPER[row * 4]
+                while c <= UPPER[row * 4 + 1] {
+                    if c >= r.lo && c <= r.hi { cased = true }
+                    c += UPPER[row * 4 + 2]
+                }
+            }
+        }
+    } else if r.lo <= 'z' && r.hi >= 'a' {
+        cased = true
+    }
+    out.append_copy(kept)
+    out.append_copy(extra)
+    cased
+}
+
+/// Whether `lower(c)` is in the set exactly when `c` is.
+priv fn ignores_case(set: CharSet) -> bool {
+    for c in uppercase_letters(true) {
+        if holds(set.ranges, c) != holds(set.ranges, lower_char(c)) { return false }
+    }
+    true
+}
+
+priv fn push_point(c: u32, mut out: str) {
+    out.push("\\x{")
+    std.text.push_hex_u64(mut out, c.to_u64(), 1)
+    out.push("}")
+}
+
+/// Writes the set as one PCRE atom.
+priv fn push_set(set: CharSet, mut out: str) {
+    let ranges: Vec<Range> = []
+    let every = Range { lo: 0, hi: 0x10ffff }
+    let both_words: u8 = CATS_WORD | CATS_NOT_WORD
+    let both_digits: u8 = CATS_DIGIT | CATS_NOT_DIGIT
+    if (set.cats & both_words) == both_words || (set.cats & both_digits) == both_digits {
+        ranges.push(every)
+    } else {
+        // Surrogates can't occur in UTF-8, and PCRE refuses to name them.
+        for r in set.ranges {
+            if r.lo < 0xd800 { ranges.push(Range { lo: r.lo, hi: if r.hi < 0xd800 { r.hi } else { 0xd7ffu32 } }) }
+            if r.hi > 0xdfff { ranges.push(Range { lo: if r.lo > 0xdfff { r.lo } else { 0xe000u32 }, hi: r.hi }) }
+        }
+    }
+    let full = ranges.len() > 0 && ranges[0].lo == 0 && ranges[ranges.len() - 1].hi == 0x10ffff
+        && (ranges.len() == 1 || (ranges.len() == 2 && ranges[0].hi >= 0xd7ff && ranges[1].lo <= 0xe000))
+    let empty = ranges.len() == 0 && set.cats == 0
+    if (full && set.negate) || (empty && !set.negate) {
+        // Nothing matches. Keep the width of one character.
+        out.push("(?:(?!)\\x{0})")
+        return
+    }
+    if full || empty {
+        out.push("[\\x{0}-\\x{d7ff}\\x{e000}-\\x{10ffff}]")
+        return
+    }
+    if ranges.len() == 1 && ranges[0].lo == ranges[0].hi && set.cats == 0 && !set.negate {
+        let c = ranges[0].lo
+        if is_digit(c) || is_letter(c) { out.push_scalar(c) } else { push_point(c, mut out) }
+        return
+    }
+    out.push(if set.negate { "[^" } else { "[" })
+    for r in ranges {
+        if r.lo == 0xd800 && r.hi < 0xe000 { continue }
+        push_point(r.lo, mut out)
+        if r.hi > r.lo {
+            out.push("-")
+            push_point(r.hi, mut out)
+        }
+    }
+    if !full {
+        if (set.cats & CATS_WORD) != 0 { out.push("\\p{L}\\p{N}_") }
+        if (set.cats & CATS_NOT_WORD) != 0 {
+            // Every other category, and connector punctuation without `_`.
+            out.push("\\p{M}\\p{S}\\p{Z}\\p{C}\\p{Pd}\\p{Ps}\\p{Pe}\\p{Pi}\\p{Pf}\\p{Po}")
+            out.push("\\x{203f}\\x{2040}\\x{2054}\\x{fe33}\\x{fe34}\\x{fe4d}-\\x{fe4f}\\x{ff3f}")
+        }
+        if (set.cats & CATS_DIGIT) != 0 { out.push("\\p{Nd}") }
+        if (set.cats & CATS_NOT_DIGIT) != 0 { out.push("\\P{Nd}") }
+    }
+    out.push("]")
+}
