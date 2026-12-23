@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +33,8 @@ from refenv import REF_SHA
 from refenv import reference_bin
 
 NOT_PORTED = 70
+# Seconds. The slowest case takes the reference about 20.
+PATIENCE = 300
 WORK = CACHE / 'work'
 DJANGO = CACHE / 'corpus' / 'django'
 ENTRIES = {
@@ -106,10 +109,19 @@ def unordered(log: str, how: str) -> str:
 def execute(case: Case, profile: str, program: Path, seed: int = 0) -> dict:
     tree = prepare(case, profile)
     before = {} if case.tree == 'django' else snapshot(tree)
-    result = subprocess.run(
-        [str(program), *case.args], cwd=tree, env=environment(seed),
-        input=case.stdin.encode(), capture_output=True,
+    # In a session of its own, so that its workers go too if it has to be stopped.
+    process = subprocess.Popen(
+        [str(program), *case.args], cwd=tree, env=environment(seed), start_new_session=True,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
+    try:
+        stdout, stderr = process.communicate(case.stdin.encode(), PATIENCE)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        sys.exit(f'{case.name}: {program} was still running after {PATIENCE} s. The reference can hang by '
+                 'chance when a worker fails; nothing was cached, so run this again.')
+    result = subprocess.CompletedProcess(case.args, process.returncode, stdout, stderr)
     after = {} if case.tree == 'django' else snapshot(tree)
 
     def text(data: bytes) -> str:

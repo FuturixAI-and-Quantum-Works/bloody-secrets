@@ -12,6 +12,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import types
 import warnings
 
@@ -127,10 +128,34 @@ def whole(job: dict):
     return json.loads(out.getvalue() or '{"results": {}}')['results']
 
 
+def program(job: dict) -> dict:
+    """The real command line, as a process of its own would see it."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        os.dup2(out.fileno(), 1)
+        os.dup2(err.fileno(), 2)
+        sys.argv = [job['program'], *job['argv']]
+        crash = {}
+        try:
+            status = (pre_commit_hook if job['program'].endswith('hook') else main).main(job['argv']) or 0
+        except SystemExit as error:
+            status = error.code or 0
+        except (Exception, RecursionError) as error:
+            status, crash = 1, {'crash': [c.__name__ for c in type(error).__mro__], 'text': str(error)[:300]}
+        sys.stdout.flush()
+        sys.stderr.flush()
+        said = []
+        for stream in (out, err):
+            stream.seek(0)
+            said.append(stream.read().decode('utf-8', 'replace'))
+        return {'status': status, 'stdout': said[0], 'stderr': said[1], **crash}
+
+
 def run(job: dict) -> dict:
     os.environ.clear()
     os.environ.update(job['env'])
     os.chdir(job['folder'])
+    if 'argv' in job:
+        return program(job)
     stop_clock(job['now'])
     try:
         return {'result': one_line(job) if job['mode'] == 'line' else whole(job)}

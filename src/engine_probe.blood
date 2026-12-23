@@ -21,7 +21,7 @@ namespace detect_secrets.engine_probe
 /// - `time CORES` times the stages of a scan of the working directory.
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let args = std.os.args()
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, detect_secrets.engine.Offline } {
         try {
             if args.len() >= 4 && args[0] == "list" { list(args)?; return 0 }
             if args.len() == 2 && args[0] == "index" { return index(args[1])? }
@@ -59,7 +59,7 @@ fails { std.sys.IoError, std.Malformed, std.Overflow } {
     std.sys.Stdio.write_out(out)?
 }
 
-fn scan(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+fn scan(args: Vec<str>) -> u8 needs { detect_secrets.engine.Checking, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let settings = detect_secrets.state.default_settings(.Plain)
     let words = std.text.split_views(args[1], "+")
@@ -84,9 +84,7 @@ fails { std.sys.IoError, std.Malformed, std.Overflow } {
     try {
         if mode == "string" {
             let work = detect_secrets.engine.Work.new(s)
-            let secrets: Vec<detect_secrets.model.Secret> = []
-            s.scan_line(files[0], mut work, mut secrets)?
-            for secret in secrets { put(mut out, "", secret) }
+            for secret in s.scan_line(files[0], mut work)?.secrets { put(mut out, "", secret) }
         } else if mode == "allowlisted" {
             let all = s.find_allowlisted(files, cores)?
             record(mut out, if all.reached { "1" } else { "0" })
@@ -184,7 +182,8 @@ fn paths(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError,
     std.sys.Stdio.write_out(out)?
 }
 
-fn time(cores: u64) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+fn time(cores: u64) -> u8
+needs { detect_secrets.engine.Checking, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 fails { std.sys.IoError } {
     let t0 = std.perf.now_ns()
     let files = detect_secrets.engine.list_files_with(["."], false, "", cores)?

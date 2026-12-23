@@ -39,3 +39,14 @@ jobs:
       - run: tools/parity.py --allow-missing --show
       - run: tools/parity.py --allow-missing --show --profile extras
       - run: tools/python_gate.py --quick --jobs 4 --show --programs build
+      # Never without the jail: it is what keeps test secrets from real services.
+      - name: Compare verification
+        run: |
+          if ! python3 tools/verify_jail.py --test; then
+            echo "::warning title=Verification not compared::This kernel can't confine the programs to one port, so the gate was skipped."
+            exit 0
+          fi
+          for profile in plain extras; do
+            .venv-$profile/bin/python tools/verify_gate.py --cases 300
+            .venv-$profile/bin/python tools/verify_gate.py --programs --cases 300
+          done

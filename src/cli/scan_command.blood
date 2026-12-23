@@ -105,19 +105,22 @@ priv fn line_from_stdin() -> str needs { std.sys.Stdio } fails { Stop, std.sys.I
 
 /// `scan_adhoc_string`, with the newline `print` adds.
 priv fn scan_string(p: Prepared, line: str) -> str
-needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } fails { Stop } {
+needs {
+    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio,
+} fails { Stop } {
     if p.python is .Some(python) { return string_custom(python, p, line)? }
     if p.settings.plugins.is_empty() { fail .Crash("ValueError: max() arg is an empty sequence") }
     // Keeps `is_line_allowlisted`, unlike `--only-allowlisted`: `scan_line` applies it.
     let scanner = scanner_for(p.settings, p.inputs)?
     scanner.log = log_for(p.options.verbose, p.settings, p.inputs)?
     let work = detect_secrets.engine.Work.new(scanner)
-    let secrets: Vec<detect_secrets.model.Secret> = []
-    try { scanner.scan_line(line, mut work, mut secrets)? } catch { failure => fail scan_failure(failure) }
+    let verifier = detect_secrets.verify.Verifier.new(p.settings)
+    scanner.asks = verifier.asks(p.settings.plugins)
+    let found = provide { detect_secrets.engine.Network(verifier) } { try scanner.scan_line(line, mut work) }
     let log = work.take_log()
     if log.ends_with("\n") { std.sys.Stdio.eprintln(log[0..log.len() - 1].clone()) }
+    let found = try { move found? } catch { failure => fail scan_failure(failure) }
 
-    let rule = policy(p.settings)
     let rows: Vec<(str, str)> = []
     let widest: u64 = 0
     for i in 0..p.settings.plugins.len() {
@@ -125,17 +128,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } fails { Stop }
         widest = std.num.max(widest, name.len())
         let kind = detect_secrets.detect.secret_type(name) ?? name
         let verdict: str = "False"
-        for secret in secrets {
-            if secret.kind != kind { continue }
-            require_unverifiable(rule, name)?
-            if rule == .DropUnverified { continue }
-            let entropy = name == "Base64HighEntropyString" || name == "HexHighEntropyString"
-            verdict = if rule == .Off || entropy {
-                scanner.detectors.describe(i.to_u32(), secret.value ?? "")
-            } else {
-                "True  (unverified)"
-            }
-        }
+        for k in 0..found.secrets.len() { if found.secrets[k].kind == kind { verdict = found.answers[k].clone() } }
         rows.push((name, verdict))
     }
     rows.sort_by { a, b => std.text.cmp(a.0, b.0) }

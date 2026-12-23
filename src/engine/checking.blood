@@ -1,0 +1,69 @@
+/// How a scan asks whether secrets still work. The scan itself does no I/O: it calls `Checking`, and the
+/// layer that the caller provides decides what that means.
+namespace detect_secrets.engine
+
+/// Asks about what one plugin found on one line. `work` belongs to the worker.
+pub shareable service Checking {
+    /// `Verifier.verify_line`.
+    fn line(
+        class_name: str, lines: detect_secrets.model.Lines, at: u64, use_policy: bool,
+        mut found: Vec<detect_secrets.verify.Finding>, mut work: detect_secrets.verify.Work,
+    ) fails { detect_secrets.verify.Stop };
+    /// `Verifier.verify_string`.
+    fn text(
+        class_name: str, text: str, mut found: Vec<detect_secrets.verify.Finding>, mut work: detect_secrets.verify.Work,
+    ) -> Vec<str> fails { detect_secrets.verify.Stop };
+}
+
+/// Asks the services themselves.
+pub layer Network(v: detect_secrets.verify.Verifier): Checking needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    fn line(
+        class_name: str, lines: detect_secrets.model.Lines, at: u64, use_policy: bool,
+        mut found: Vec<detect_secrets.verify.Finding>, mut work: detect_secrets.verify.Work,
+    ) fails { detect_secrets.verify.Stop } {
+        v.verify_line(class_name, lines, at, use_policy, mut found, mut work)?
+    }
+    fn text(
+        class_name: str, text: str, mut found: Vec<detect_secrets.verify.Finding>, mut work: detect_secrets.verify.Work,
+    ) -> Vec<str> fails { detect_secrets.verify.Stop } {
+        v.verify_string(class_name, text, mut found, mut work)?
+    }
+}
+
+priv const OFFLINE: str = "verifying secrets needs a scan with network access"
+
+/// Asks nobody. A scanner that `asks` fails with this rather than pass a secret off as unverified.
+pub layer Offline: Checking {
+    fn line(
+        _class_name: str, _lines: detect_secrets.model.Lines, _at: u64, _use_policy: bool,
+        mut _found: Vec<detect_secrets.verify.Finding>, mut _work: detect_secrets.verify.Work,
+    ) fails { detect_secrets.verify.Stop } {
+        fail .NotPorted(OFFLINE.clone())
+    }
+    fn text(
+        _class_name: str, _text: str, mut _found: Vec<detect_secrets.verify.Finding>, mut _work: detect_secrets.verify.Work,
+    ) -> Vec<str> fails { detect_secrets.verify.Stop } {
+        fail .NotPorted(OFFLINE.clone())
+    }
+}
+
+/// The original stops reading the file here but keeps what it has.
+priv struct FileEnds {}
+
+/// What `--string` found: the secrets that are left, and what to say about each.
+pub struct Answered {
+    pub secrets: Vec<detect_secrets.model.Secret>,
+    pub answers: Vec<str>,
+}
+
+/// The original never got to these.
+priv fn drop_undecided(mut found: Vec<detect_secrets.verify.Finding>) {
+    while !found.is_empty() && !found[found.len() - 1].decided { found.truncate(found.len() - 1) }
+}
+
+priv fn stopped_by(name: str, stop: detect_secrets.verify.Stop) -> ScanError {
+    match stop {
+        .EndFile { message } | .Crash { message } => crash(name, message),
+        .NotPorted { message } => unsupported(name, message),
+    }
+}
