@@ -1,0 +1,164 @@
+/// `audit --stats` and `audit --report`: `audit/analytics.py` and `audit/report.py`.
+namespace detect_secrets.audit
+
+/// The labels of one plugin's secrets.
+struct Tally {
+    kind: str,
+    real: u64 = 0,
+    false_alarms: u64 = 0,
+    unknown: u64 = 0,
+}
+
+/// Python's `round(part / whole, 4)`.
+fn ratio(part: u64, whole: u64) -> f64 {
+    let x = part.to_f64() / whole.to_f64()
+    // `x` is `m / 2^(shift + 4)` exactly, and `10000 = 625 * 2^4`, so no other rounding gets in.
+    let bits = x.to_bits()
+    if bits == 0 { return 0.0 }
+    let m = ((bits & 0xf_ffff_ffff_ffff) | 0x10_0000_0000_0000) * 625
+    let shift = 1071 - (bits >> 52)
+    if shift >= 64 { return 0.0 }
+    let digits = m >> shift
+    let rest = m - (digits << shift)
+    let half = 1u64 << (shift - 1)
+    if rest > half || (rest == half && digits % 2 == 1) { digits += 1 }
+    digits.to_f64() / 10000.0
+}
+
+fn Tally.precision(t: Tally) -> f64 {
+    // With only one kind of label the original says 0, even if every secret is real.
+    if t.real == 0 || t.false_alarms == 0 { 0.0 } else { ratio(t.real, t.real + t.false_alarms) }
+}
+
+fn Tally.recall(t: Tally) -> f64 {
+    if t.real + t.unknown == 0 { 0.0 } else { ratio(t.real, t.real + t.unknown) }
+}
+
+/// `calculate_statistics_for_baseline`, as text or JSON.
+fn statistics(secrets: detect_secrets.state.Collection, json: bool) -> str fails { Stop } {
+    let all: Vec<Tally> = []
+    for item in items_of(secrets) {
+        let i = all.find_index({ t => t.kind == item.secret.kind }) ?? all.len()
+        if i == all.len() { all.push(Tally { kind: item.secret.kind.clone() }) }
+        match item.secret.is_secret {
+            .Some(true) => all[i].real += 1,
+            .Some(false) => all[i].false_alarms += 1,
+            .None => all[i].unknown += 1,
+        }
+    }
+    let text = ""
+    let plugins: Vec<detect_secrets.pyjson.Pair> = []
+    for t in all {
+        let .Some(name) = detect_secrets.detect.class_name(t.kind) else { fail crash("KeyError: '${t.kind}'") }
+        if json {
+            plugins.push(pair(name, .Dict([pair("stats", .Dict([
+                pair("raw", .Dict([
+                    pair("true-positives", .Int("${t.real}")), pair("false-positives", .Int("${t.false_alarms}")),
+                    pair("unknown", .Int("${t.unknown}")),
+                ])),
+                pair("score", .Dict([
+                    pair("precision", .Float(t.precision())), pair("recall", .Float(t.recall())),
+                ])),
+            ]))])))
+        } else {
+            let precision = detect_secrets.pyjson.float_repr(t.precision())
+            let recall = detect_secrets.pyjson.float_repr(t.recall())
+            text.push("Plugin: $name\nStatistics: True Positives: ${t.real}, False Positives: ${t.false_alarms}, ")
+            text.push("Unknown: ${t.unknown}, Precision: $precision, Recall: $recall\n\n")
+        }
+    }
+    if json { detect_secrets.pyjson.dumps(.Dict(plugins), 2, false) } else { text }
+}
+
+fn pair(key: str, move value: detect_secrets.pyjson.Value) -> detect_secrets.pyjson.Pair {
+    detect_secrets.pyjson.Pair { key: key.clone(), value }
+}
+
+/// `VerifiedResult`, made from a label. The lines of a report show the highest one.
+fn category(rank: u64) -> str {
+    if rank == 3 { "VERIFIED_TRUE" } else if rank == 2 { "UNVERIFIED" } else { "VERIFIED_FALSE" }
+}
+
+/// Every place one secret is found in one file.
+struct Sighting {
+    file: str,
+    hash: str,
+    value: str,
+    kinds: Vec<str>,
+    rank: u64,
+    /// Line numbers with their text, in order.
+    lines: Vec<(u64, str)>,
+}
+
+/// `json.dumps(generate_report(..), indent=4, sort_keys=True)`.
+fn report(
+    secrets: detect_secrets.state.Collection, settings: detect_secrets.model.Settings, flags: Flags,
+) -> str needs { std.sys.Fs } fails { Stop } {
+    let all: Vec<Sighting> = []
+    let plugins = new_plugins(settings)
+    let open = new_open_file()
+    // Sightings of the current file start here; files come in order.
+    let from: u64 = 0
+    for item in items_of(secrets) {
+        let rank: u64 = match item.secret.is_secret { .Some(true) => 3, .None => 2, .Some(false) => 1 }
+        // Unlabelled secrets count as real.
+        if (flags.only_real && rank == 1) || (flags.only_false && rank != 1) { continue }
+        if from < all.len() && all[from].file != item.file { from = all.len() }
+        let secret = item.secret.clone()
+        secret.line_number = 0
+        let found = find_raw(mut open, mut plugins, secret)?
+        open.select(item.file)
+        if found.is_empty() { continue }
+        open.fill()?
+        let at = all.len()
+        for i in from..all.len() { if all[i].hash == secret.hash { at = i } }
+        if at == all.len() {
+            all.push(Sighting {
+                file: item.file.clone(), hash: secret.hash.clone(), value: found[0].value.clone(), kinds: [], rank, lines: [],
+            })
+        }
+        if !all[at].kinds.contains(secret.kind) { all[at].kinds.push(secret.kind.clone()) }
+        all[at].rank = std.num.max(all[at].rank, rank)
+        for f in found {
+            if f.line > open.lines().len() { fail crash("IndexError: list index out of range") }
+            put_line(mut all[at].lines, f.line, stored(open.lines().line(f.line - 1)))
+        }
+    }
+    let results: Vec<detect_secrets.pyjson.Value> = []
+    for s in all {
+        let lines: Vec<detect_secrets.pyjson.Pair> = []
+        for l in s.lines { lines.push(pair("${l.0}", .Text(l.1.clone()))) }
+        let types: Vec<detect_secrets.pyjson.Value> = []
+        for k in s.kinds { types.push(.Text(k.clone())) }
+        results.push(.Dict([
+            pair("category", .Text(category(s.rank))), pair("filename", .Text(s.file.clone())), pair("lines", .Dict(lines)),
+            pair("secrets", .Text(stored(s.value))), pair("types", .List(types)),
+        ]))
+    }
+    detect_secrets.pyjson.dumps(.Dict([pair("results", .List(results))]), 4, false)
+}
+
+/// `lines[number] = text`, keeping `lines` in order.
+fn put_line(mut lines: Vec<(u64, str)>, number: u64, move text: str) {
+    let at = lines.len()
+    while at > 0 && lines[at - 1].0 >= number { at -= 1 }
+    if at < lines.len() && lines[at].0 == number { lines[at].1 = text; return }
+    lines.push((number, text))
+    for i in 1..lines.len() - at { lines.swap(lines.len() - i, lines.len() - i - 1) }
+}
+
+/// Text from a file in the form `detect_secrets.pyjson` writes. YAML can make lone surrogates.
+fn stored(line: [u8]) -> str {
+    let out = detect_secrets.pystr.Text.new()
+    if std.bytes.is_valid_utf8(line) {
+        out.push_plain(line)
+        return out.to_str()
+    }
+    let at: u64 = 0
+    while at < line.len() {
+        let u = detect_secrets.pystr.decode(line, at)
+        out.push(u.c)
+        at += u.len
+    }
+    out.to_str()
+}

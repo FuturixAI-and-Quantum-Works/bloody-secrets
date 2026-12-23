@@ -1,0 +1,220 @@
+/// What the audit prints, and the answers it reads. Follows `audit/io.py`, `util/color.py`,
+/// `util/code_snippet.py` and what Python's `print` and `input` do underneath.
+namespace detect_secrets.audit
+
+/// Standard output as Python buffers it, and standard input.
+struct Screen {
+    out: std.bytes.Bytes,
+    colors: bool,
+    /// Whether standard output is a terminal. Python then writes at every line.
+    lines: bool,
+    /// Whether both ends are terminals. `input` then prompts on standard error.
+    talk: bool,
+    keys: Keys,
+}
+
+/// The color codes in use.
+const BOLD: str = "\x1b[1m"
+const RED: str = "\x1b[91m"
+const RED_BACKGROUND: str = "\x1b[41m"
+const LIGHT_GREEN: str = "\x1b[92m"
+const PURPLE: str = "\x1b[95m"
+const RESET: str = "\x1b[0m"
+
+const RULE: str = "----------"
+
+fn new_screen() -> Screen needs { std.sys.Env, std.sys.Stdio } {
+    let lines = std.sys.Stdio.is_tty(1)
+    Screen {
+        out: std.bytes.Bytes.new(), colors: colors_wanted(lines), lines, talk: lines && std.sys.Stdio.is_tty(0),
+        keys: new_keys(!lenient_locale()),
+    }
+}
+
+/// `supports_ansi_colors()`.
+fn colors_wanted(terminal: bool) -> bool needs { std.sys.Env } {
+    let refused = std.sys.Env.var_bytes("CLICOLOR") is .Some(v) && std.bytes.eq(v, "0")
+    if terminal && !refused { return true }
+    std.sys.Env.var_bytes("CLICOLOR_FORCE") is .Some(v) && !std.bytes.eq(v, "0")
+}
+
+/// Whether Python lets bytes that aren't UTF-8 through on the standard streams. It does so in the C
+/// locale and refuses them in others.
+fn lenient_locale() -> bool needs { std.sys.Env } {
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if std.sys.Env.var(name) is .Some(v) && v.len() > 0 {
+            return v == "C" || v == "POSIX" || v == "C.UTF-8" || v == "C.utf8" || v == "UTF-8"
+        }
+    }
+    true
+}
+
+fn Screen.flush(mut s: Screen) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if s.out.len() == 0 { return }
+    std.sys.Stdio.write_out(s.out)?
+    s.out.clear()
+}
+
+/// `print(text)`.
+fn Screen.print(mut s: Screen, text: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    s.out.push_bytes(text)
+    s.out.push_byte('\n')
+    if s.lines { s.flush()? }
+}
+
+/// `colorize(text, color)`.
+fn Screen.paint(s: Screen, text: str, color: str) -> str {
+    if s.colors { "$color$text$RESET" } else { text.clone() }
+}
+
+/// `os.system('clear')`. On a pipe, what Python still has buffered comes out after it.
+fn Screen.clear(s: Screen) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = std.sys.Process.run_status(std.sys.Command {
+        program: "/bin/sh", args: ["-c", "clear"], cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 0,
+    })?
+}
+
+/// A name from a baseline as Python prints it.
+fn Screen.printable(s: Screen, name: str) -> Vec<u8> fails { Stop } {
+    if s.keys.strict && detect_secrets.pystr.has_mark(name) && has_surrogate(name) {
+        fail crash("UnicodeEncodeError: surrogates not allowed")
+    }
+    detect_secrets.pystr.to_os(name) ?? { fail crash("UnicodeEncodeError: surrogates not allowed") }
+}
+
+fn has_surrogate(name: str) -> bool {
+    let s: [u8] = name
+    let at: u64 = 0
+    while at < s.len() {
+        let u = detect_secrets.pystr.unit(s, at)
+        if u.c >= 0xd800 && u.c < 0xe000 { return true }
+        at += u.len
+    }
+    false
+}
+
+/// The position of the current secret, counted from 1.
+@derive(Copy)
+struct Place {
+    index: u64,
+    total: u64,
+}
+
+/// `_print_header`.
+fn Screen.header(mut s: Screen, place: Place, secret: detect_secrets.model.Secret, status: Option<str>)
+needs { std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let title = s.paint("Secret:     ", BOLD)
+    s.print("$title ${s.paint("${place.index}", PURPLE)} ${s.paint("of", BOLD)} ${s.paint("${place.total}", PURPLE)}")?
+    let line = std.bytes.Bytes.new()
+    line.push_str(s.paint("Filename:   ", BOLD))
+    line.push_byte(' ')
+    if s.colors { line.push_str(PURPLE) }
+    line.push_bytes(s.printable(secret.filename)?)
+    if s.colors { line.push_str(RESET) }
+    s.print(line)?
+    s.print("${s.paint("Secret Type:", BOLD)} ${s.paint(secret.kind, PURPLE)}")?
+    s.print(RULE)?
+    if status is .Some(text) { s.print(text)? }
+}
+
+/// `print_context`: the secret in its lines. Returns the line number to complain about if the secret
+/// found in a transformed line isn't in the file's own line. The original means to give the line's
+/// number there, but gives its position in the snippet.
+fn Screen.show(
+    mut s: Screen, place: Place, secret: detect_secrets.model.Secret, status: Option<str>, mut file: OpenFile, value: str,
+) -> Option<u64> needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    file.fill_raw()?
+    s.header(place, secret, status)?
+    let target = secret.line_number - 1
+    let from = if target <= CONTEXT { 0 } else { target - CONTEXT }
+    let to = std.num.min(target + CONTEXT + 1, file.raw.len())
+    if target >= file.raw.len() { fail crash("IndexError: list index out of range") }
+    let text = std.bytes.Bytes.new()
+    for i in from..to {
+        if i > from { text.push_byte('\n') }
+        let line = std.bytes.Bytes.new()
+        line.push_str(s.paint("${i + 1}", LIGHT_GREEN))
+        line.push_byte(':')
+        line.push_bytes(file.raw.line(i))
+        if i != target {
+            text.push_bytes(line)
+        } else if value.is_empty() {
+            if s.colors { text.push_str(BOLD) }
+            text.push_bytes(line)
+            if s.colors { text.push_str(RESET) }
+        } else {
+            let .Some(at) = find_lower(line, value) else { return .Some(target - from) }
+            text.push_bytes(line.view_of()[0..at.lo])
+            if s.colors { text.push_str(RED_BACKGROUND) }
+            text.push_bytes(line.view_of()[at.lo..at.hi])
+            if s.colors { text.push_str(RESET) }
+            text.push_bytes(line.view_of()[at.hi..line.len()])
+        }
+    }
+    s.print(text)?
+    s.print(RULE)?
+    .None
+}
+
+/// Lines shown on each side of the secret's.
+const CONTEXT: u64 = 5
+
+/// `print_secret_not_found`.
+fn Screen.show_missing(mut s: Screen, place: Place, secret: detect_secrets.model.Secret, line: u64)
+needs { std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    s.header(place, secret, .None)?
+    s.print("ERROR: Secret not found on line $line!\nTry recreating your baseline to fix this issue.")?
+    s.print(RULE)?
+}
+
+/// What the user chose.
+@derive(Copy, Eq, Show)
+enum Answer { Yes, No, Skip, Back, Quit }
+
+/// What may be answered besides skipping and quitting.
+@derive(Copy)
+struct Offer {
+    label: bool = false,
+    back: bool,
+}
+
+/// `get_user_decision`: asks until the answer starts with a letter on offer. Pressing Enter alone
+/// asks again without a complaint.
+fn Screen.ask(mut s: Screen, offer: Offer) -> Answer
+needs { std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let prompt: str = if offer.label {
+        "Should this string be committed to the repository? (y)es, (n)o, (s)kip, "
+    } else {
+        "What would you like to do? (s)kip, "
+    }
+    if offer.back { prompt.push("(b)ack, ") }
+    prompt.push("(q)uit: ")
+    while true {
+        if s.talk {
+            s.flush()?
+            std.sys.Stdio.write_err_bytes(prompt)?
+        } else {
+            s.out.push_str(prompt)
+            s.flush()?
+        }
+        let line = if s.talk { s.keys.typed()? } else { s.keys.line()? }
+        if line.is_empty() { continue }
+        match first_letter(line) {
+            'Y' => if offer.label { return .Yes },
+            'N' => if offer.label { return .No },
+            'S' => return .Skip,
+            'B' => if offer.back { return .Back },
+            'Q' => return .Quit,
+            _ => {}
+        }
+        s.print("Invalid input.")?
+    }
+    .Quit
+}
+
+/// `line[0].upper()` as far as it matters: `ſ` is the only character beyond ASCII that turns into one
+/// of the letters above.
+fn first_letter(line: [u8]) -> u8 {
+    if line[0] >= 'a' && line[0] <= 'z' { return line[0] - 32 }
+    if line.len() > 1 && line[0] == 0xc5 && line[1] == 0xbf { 'S' } else { line[0] }
+}

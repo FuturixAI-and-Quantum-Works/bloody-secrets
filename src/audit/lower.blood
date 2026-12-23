@@ -1,0 +1,86 @@
+/// Python's case-insensitive search, to highlight a secret.
+namespace detect_secrets.audit
+
+/// `line.lower().index(value.lower())`, as the bytes of `line` it stands for. The original counts
+/// characters in the lowercase text and then cuts the original one, which slips after an `İ`.
+fn find_lower(line: [u8], value: [u8]) -> Option<detect_secrets.model.Span> {
+    let line_text = characters(line)
+    let value_text = characters(value)
+    let hay = lower(line_text)
+    let needle = lower(value_text)
+    let at: u64 = 0
+    while true {
+        if at + needle.len() > hay.len() { return .None }
+        if matches_at(hay, needle, at) { break }
+        at += 1
+    }
+    .Some(detect_secrets.model.Span {
+        lo: offset(line_text, at).to_u32(), hi: offset(line_text, at + value_text.len()).to_u32(),
+    })
+}
+
+fn matches_at(hay: Vec<u32>, needle: Vec<u32>, at: u64) -> bool {
+    for i in 0..needle.len() { if hay[at + i] != needle[i] { return false } }
+    true
+}
+
+fn characters(s: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    let at: u64 = 0
+    while at < s.len() {
+        let u = detect_secrets.pystr.decode(s, at)
+        out.push(u.c)
+        at += u.len
+    }
+    out
+}
+
+/// Bytes in the first `count` characters.
+fn offset(text: Vec<u32>, count: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(count, text.len()) {
+        let c = text[i]
+        n += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    n
+}
+
+/// `str.lower`.
+fn lower(text: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text[i]
+        if c < 0x80 {
+            out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        } else if c == 0x130 {
+            out.push('i')
+            out.push(0x307)
+        } else if c == 0x3a3 {
+            out.push(if ends_word(text, i) { 0x3c2 } else { 0x3c3 })
+        } else {
+            let small: u32 = std.text.lower_char(std.text.Char(c))
+            out.push(if small != c && holds(UNASSIGNED, c) { c } else { small })
+        }
+    }
+    out
+}
+
+/// Whether the capital sigma at `at` follows a letter and doesn't come before one.
+fn ends_word(text: Vec<u32>, at: u64) -> bool {
+    let i = at
+    while i > 0 && holds(IGNORABLE, text[i - 1]) { i -= 1 }
+    if i == 0 || !holds(CASED, text[i - 1]) { return false }
+    let j = at + 1
+    while j < text.len() && holds(IGNORABLE, text[j]) { j += 1 }
+    j == text.len() || !holds(CASED, text[j])
+}
+
+fn holds(ranges: [(u32, u32)], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = ranges.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ranges[mid].1 < c { lo = mid + 1 } else { hi = mid }
+    }
+    lo < ranges.len() && ranges[lo].0 <= c
+}
