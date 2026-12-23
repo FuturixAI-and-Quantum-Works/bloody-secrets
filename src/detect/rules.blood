@@ -1,0 +1,751 @@
+/// Exact matchers for the `RegexBasedDetector` plugins, except assignments and JWTs. Each function
+/// appends what `re.findall` yields for its plugin's `denylist`, pattern by pattern.
+namespace detect_secrets.detect
+
+/// A range of bytes in a line. `lo` is `NONE` when there is no match.
+@derive(Copy, Eq)
+priv struct At {
+    priv lo: u64,
+    priv hi: u64,
+}
+
+@inline(always)
+priv fn nowhere() -> At { At { lo: NONE, hi: NONE } }
+
+// Built-in plugins, numbered in the original's order. The numbers are also bits in a line's mask of
+// rules to run.
+priv const R_ARTIFACTORY: u32 = 0
+priv const R_AWS: u32 = 1
+priv const R_AZURE: u32 = 2
+priv const R_BASIC_AUTH: u32 = 3
+priv const R_CLOUDANT: u32 = 4
+priv const R_DISCORD: u32 = 5
+priv const R_GIT_HUB: u32 = 6
+priv const R_GIT_LAB: u32 = 7
+priv const R_BASE64: u32 = 8
+priv const R_HEX: u32 = 9
+priv const R_IBM_IAM: u32 = 10
+priv const R_IBM_COS: u32 = 11
+priv const R_PUBLIC_IP: u32 = 12
+priv const R_JWT: u32 = 13
+priv const R_KEYWORD: u32 = 14
+priv const R_MAILCHIMP: u32 = 15
+priv const R_NPM: u32 = 16
+priv const R_OPEN_AI: u32 = 17
+priv const R_PRIVATE_KEY: u32 = 18
+priv const R_PYPI: u32 = 19
+priv const R_SEND_GRID: u32 = 20
+priv const R_SLACK: u32 = 21
+priv const R_SOFTLAYER: u32 = 22
+priv const R_SQUARE: u32 = 23
+priv const R_STRIPE: u32 = 24
+priv const R_TELEGRAM: u32 = 25
+priv const R_TWILIO: u32 = 26
+
+priv fn artifactory(t: [u8], mut out: Vec<At>) {
+    delimited(t, "AKC", false, mut out)
+    delimited(t, "AP", true, mut out)
+}
+
+/// `(?:\s|=|:|"|^)PREFIX..(?:\s|"|$)`. A delimiter belongs to the match, so two matches can't share one.
+priv fn delimited(t: [u8], prefix: [u8], password: bool, mut out: Vec<At>) {
+    let from: u64 = 0
+    let i: u64 = 0
+    while true {
+        i = find(t, i, prefix)
+        if i >= t.len() { break }
+        let start = i
+        i += 1
+        if start > 0 {
+            if start == from { continue }
+            let p = before(t, start)
+            if space_at(t, p) == 0 && t[p] != '=' && t[p] != ':' && t[p] != '"' { continue }
+            start = p
+        }
+        let run = i - 1 + prefix.len()
+        let least: u64 = 10
+        if password {
+            let digit = digit_at(t, run)
+            if digit == 0 && !(run < t.len() && t[run] >= 'A' && t[run] <= 'F') { continue }
+            run += if digit > 0 { digit } else { 1 }
+            least = 8
+        }
+        let end = skip(t, run, ALNUM)
+        if end - run < least { continue }
+        if end < t.len() {
+            let n = space_at(t, end)
+            if n == 0 && t[end] != '"' { continue }
+            end += if n > 0 { n } else { 1 }
+        }
+        out.push(At { lo: start, hi: end })
+        from = end
+        i = end
+    }
+}
+
+priv fn aws(t: [u8], mut out: Vec<At>) {
+    let i: u64 = 0
+    while true {
+        i = next_start(t, i, AWS_STARTS)
+        if i + 20 > t.len() { break }
+        if t[i] == 'A' && aws_prefix(t, i) && holds(t, i + 4, 16, DIGIT | UPPER) {
+            out.push(At { lo: i, hi: i + 20 })
+            i += 20
+        } else {
+            i += 1
+        }
+    }
+    i = 0
+    while true {
+        i = next_start(t, i, AWS_STARTS)
+        if i + 45 >= t.len() { break }
+        let end = lit_ic(t, i, "aws")
+        if end != NONE {
+            let secret = aws_secret(t, end)
+            if secret.lo != NONE {
+                out.push(secret)
+                i = secret.hi + 1
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// `A3T[A-Z0-9]|ABIA|ACCA|AKIA|ASIA` at `at`, which has at least four bytes.
+@inline
+priv fn aws_prefix(t: [u8], at: u64) -> bool {
+    let b = t[at + 1]
+    let c = t[at + 2]
+    let d = t[at + 3]
+    if b == '3' { return c == 'T' && is(d, DIGIT | UPPER) }
+    if d != 'A' { return false }
+    if b == 'C' { c == 'C' } else { c == 'I' && (b == 'B' || b == 'K' || b == 'S') }
+}
+
+/// The rest of the secret key pattern after `aws`. Both gaps are lazy, so shorter ones win.
+priv fn aws_secret(t: [u8], at: u64) -> At {
+    let i = at
+    for _ in 0..21 {
+        if i >= t.len() { break }
+        for name in ["key", "pwd", "pw", "password", "pass", "token"] {
+            let end = lit_ic(t, i, name)
+            if end == NONE { continue }
+            for _ in 0..21 {
+                if end >= t.len() { break }
+                if t[end] == '"' || t[end] == '\'' {
+                    let stop = aws_run(t, end + 1)
+                    if stop != NONE { return At { lo: end + 1, hi: stop } }
+                }
+                if t[end] == '\n' { break }
+                end += width(t[end])
+            }
+        }
+        if t[i] == '\n' { break }
+        i += width(t[i])
+    }
+    nowhere()
+}
+
+/// `[0-9a-zA-Z/+]{40}['"]` ignoring case.
+priv fn aws_run(t: [u8], at: u64) -> u64 {
+    let i = at
+    for _ in 0..40 {
+        if has(t, i, '/') || has(t, i, '+') {
+            i += 1
+            continue
+        }
+        let n = one_ic(t, i, ALNUM, true)
+        if n == 0 { return NONE }
+        i += n
+    }
+    if has(t, i, '"') || has(t, i, '\'') { i } else { NONE }
+}
+
+priv fn azure(t: [u8], mut out: Vec<At>) {
+    let i: u64 = 0
+    while true {
+        i = find(t, i, "AccountKey=")
+        if i >= t.len() { break }
+        let run = i + 11
+        let ok = run + 88 <= t.len()
+        if ok {
+            for k in run..run + 88 {
+                if !is(t[k], ALNUM) && t[k] != '+' && t[k] != '/' && t[k] != '=' {
+                    ok = false
+                    break
+                }
+            }
+        }
+        if ok {
+            out.push(At { lo: i, hi: run + 88 })
+            i = run + 88
+        } else {
+            i = run
+        }
+    }
+}
+
+priv fn basic_auth(t: [u8], mut out: Vec<At>) {
+    let i: u64 = 0
+    while true {
+        i = find(t, i, "://")
+        if i >= t.len() { break }
+        let found = credentials(t, i + 3)
+        if found.lo == NONE {
+            i += 1
+        } else {
+            out.push(found)
+            i = found.hi + 1
+        }
+    }
+}
+
+/// The password in `user:password@` at `at`.
+priv fn credentials(t: [u8], at: u64) -> At {
+    let colon = skip_auth(t, at)
+    if colon == at || !has(t, colon, ':') { return nowhere() }
+    let end = skip_auth(t, colon + 1)
+    if end == colon + 1 || !has(t, end, '@') { return nowhere() }
+    At { lo: colon + 1, hi: end }
+}
+
+priv fn skip_auth(t: [u8], at: u64) -> u64 {
+    let i = at
+    while i < t.len() {
+        let c = t[i]
+        if is(c, AUTH_STOP) || c >= 0x80 && space_at(t, i) > 0 { break }
+        i += width(c)
+    }
+    i
+}
+
+priv fn discord(t: [u8], mut out: Vec<At>) {
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] == 'M' || t[i] == 'N' || t[i] == 'O' {
+            let end = discord_token(t, i)
+            if end != NONE {
+                out.push(At { lo: i, hi: end })
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn discord_token(t: [u8], at: u64) -> u64 {
+    let i = at + 1
+    let n: u64 = 0
+    while n < 26 {
+        let len = token_or_digit(t, i)
+        if len == 0 { break }
+        i += len
+        n += 1
+    }
+    if n < 23 || n > 25 || !has(t, i, '.') { return NONE }
+    i += 1
+    for _ in 0..6 {
+        let len = token_or_digit(t, i)
+        if len == 0 { return NONE }
+        i += len
+    }
+    if !has(t, i, '.') { return NONE }
+    i += 1
+    for _ in 0..27 {
+        let len = token_or_digit(t, i)
+        if len == 0 { return NONE }
+        i += len
+    }
+    i
+}
+
+/// The length of the `[a-zA-Z\d_-]` at `at`, or 0.
+@inline
+priv fn token_or_digit(t: [u8], at: u64) -> u64 {
+    if has_class(t, at, TOKEN) { 1 } else { digit_at(t, at) }
+}
+
+priv fn github(t: [u8], mut out: Vec<At>) {
+    let i: u64 = 0
+    while true {
+        i = find(t, i, "gh")
+        if i >= t.len() { break }
+        if github_token(t, i) {
+            out.push(At { lo: i, hi: i + 3 })
+            i += 40
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn github_token(t: [u8], at: u64) -> bool {
+    if !has(t, at + 3, '_') { return false }
+    let c = t[at + 2]
+    (c == 'p' || c == 'o' || c == 'u' || c == 's' || c == 'r') && holds(t, at + 4, 36, WORD)
+}
+
+priv fn gitlab(t: [u8], mut out: Vec<At>) {
+    let i: u64 = 0
+    while true {
+        i = find(t, i, "gl")
+        if i >= t.len() { break }
+        let next = i + 1
+        for name in ["glpat", "gldt", "glft", "glsoat", "glrt"] {
+            let dash = lit(t, i, name)
+            if dash == NONE || !has(t, dash, '-') { continue }
+            let end = gitlab_run(t, dash + 1, 20, 50)
+            if end != NONE {
+                out.push(At { lo: i, hi: dash })
+                next = end
+            }
+            break
+        }
+        i = next
+    }
+    gitlab_whole(t, "GR1348941", 20, 50, mut out)
+    i = 0
+    while true {
+        i = find(t, i, "glcbt-")
+        if i >= t.len() { break }
+        let run = i + 6
+        let partition = run + 3 <= t.len() && holds(t, run, 2, HEX) && t[run + 2] == '_'
+        let end = if partition { gitlab_run(t, run + 3, 20, 50) } else { NONE }
+        if end != NONE {
+            out.push(At { lo: run, hi: run + 3 })
+            i = end
+            continue
+        }
+        end = gitlab_run(t, run, 20, 50)
+        if end == NONE {
+            i += 1
+        } else {
+            // The unset group makes `findall` yield an empty secret.
+            out.push(At { lo: run, hi: run })
+            i = end
+        }
+    }
+    gitlab_whole(t, "glimt-", 25, 25, mut out)
+    gitlab_whole(t, "glptt-", 40, 40, mut out)
+    gitlab_whole(t, "glagent-", 50, 1024, mut out)
+    gitlab_whole(t, "gloas-", 64, 64, mut out)
+}
+
+priv fn gitlab_whole(t: [u8], prefix: [u8], least: u64, most: u64, mut out: Vec<At>) {
+    let i: u64 = 0
+    while true {
+        i = find(t, i, prefix)
+        if i >= t.len() { break }
+        let end = gitlab_run(t, i + prefix.len(), least, most)
+        if end == NONE {
+            i += 1
+        } else {
+            out.push(At { lo: i, hi: end })
+            i = end
+        }
+    }
+}
+
+/// `[A-Za-z0-9_\-]{least,most}(?!\w)`: gives characters back until a dash or a non-word follows.
+priv fn gitlab_run(t: [u8], at: u64, least: u64, most: u64) -> u64 {
+    let n: u64 = 0
+    while n < most && has_class(t, at + n, TOKEN) { n += 1 }
+    while n >= least {
+        if word_at(t, at + n) == 0 { return at + n }
+        if n == 0 { break }
+        n -= 1
+    }
+    NONE
+}
+
+priv fn public_ip(t: [u8], mut out: Vec<At>) {
+    let i: u64 = 0
+    while i + 7 <= t.len() {
+        if !is(t[i], DIGIT) {
+            i += 1
+            continue
+        }
+        if !(i > 0 && (t[i - 1] == '.' || word_before(t, i))) {
+            let end = address(t, i)
+            if end != NONE {
+                out.push(At { lo: i, hi: end })
+                i = end
+                continue
+            }
+        }
+        i = skip(t, i, DIGIT)
+    }
+}
+
+priv fn address(t: [u8], at: u64) -> u64 {
+    let i = at
+    let first: u64 = 0
+    for part in 0..4 {
+        let end = skip(t, i, DIGIT)
+        let n = end - i
+        if n == 0 || n > 3 || n > 1 && t[i] == '0' { return NONE }
+        let v: u64 = 0
+        for k in i..end { v = v * 10 + (t[k] - '0').to_u64() }
+        if v > 255 { return NONE }
+        if part == 0 {
+            if v == 127 || v == 10 { return NONE }
+            first = v
+        } else if part == 1 {
+            if (first == 192 && v == 168) || (first == 169 && v == 254) { return NONE }
+            // This exclusion has no dot after it, so it looks at two digits of the octet.
+            if first == 172 && n > 1 {
+                let two = (t[i] - '0').to_u64() * 10 + (t[i + 1] - '0').to_u64()
+                if two >= 16 && two <= 31 { return NONE }
+            }
+        }
+        i = end
+        if part < 3 {
+            if !has(t, i, '.') { return NONE }
+            i += 1
+        }
+    }
+    if has(t, i, ':') {
+        let port = i + 1
+        for _ in 0..5 {
+            let n = digit_at(t, port)
+            if n == 0 { break }
+            port += n
+        }
+        // Fewer digits would leave a digit next, so the choice is all of them or no port.
+        if port > i + 1 && !has(t, port, '.') && word_at(t, port) == 0 { return port }
+        return i
+    }
+    if has(t, i, '.') || word_at(t, i) > 0 { NONE } else { i }
+}
+
+priv fn mailchimp(t: [u8], mut out: Vec<At>) {
+    let from: u64 = 0
+    let i: u64 = 0
+    while true {
+        i = find(t, i, "-us")
+        if i >= t.len() { break }
+        if i >= from + 32 && has_class(t, i + 3, DIGIT) && holds(t, i - 32, 32, DIGIT | LOWER) {
+            let end = if has_class(t, i + 4, DIGIT) { i + 5 } else { i + 4 }
+            out.push(At { lo: i - 32, hi: end })
+            from = end
+            i = end
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn npm(t: [u8], mut out: Vec<At>) {
+    let from: u64 = 0
+    while from < t.len() {
+        let end = std.bytes.find_byte(t, from, t.len(), '\n')
+        let next = end + 1
+        let slashes = std.bytes.find(t, from, end, "//")
+        let i = slashes + 3
+        // `.+` is greedy: the last token that has a value wins.
+        let found = nowhere()
+        while i < end {
+            i = std.bytes.find(t, i, end, "/:_authToken=")
+            if i >= end { break }
+            let value = npm_value(t, skip_space(t, i + 13))
+            if value.lo != NONE { found = value }
+            i += 1
+        }
+        if found.lo != NONE {
+            out.push(found)
+            next = std.bytes.find_byte(t, found.hi, t.len(), '\n')
+        }
+        from = next
+    }
+}
+
+/// `(npm_.+)|([A-Fa-f0-9-]{36})` at `at`.
+priv fn npm_value(t: [u8], at: u64) -> At {
+    if lit(t, at, "npm_") != NONE {
+        let end = std.bytes.find_byte(t, at + 4, t.len(), '\n')
+        if end > at + 4 { return At { lo: at, hi: end } }
+    }
+    if at > t.len() || t.len() - at < 36 { return nowhere() }
+    for i in at..at + 36 {
+        if !is(t[i], HEX) && t[i] != '-' { return nowhere() }
+    }
+    At { lo: at, hi: at + 36 }
+}
+
+priv fn openai(t: [u8], mut out: Vec<At>) {
+    let i: u64 = 0
+    while true {
+        i = find(t, i, "sk-")
+        if i >= t.len() { break }
+        let run_end = skip(t, i + 3, TOKEN)
+        let next = run_end
+        // The greedy run prefers the last marker. A later `sk-` in the same run has no more to offer.
+        let k = run_end
+        while k >= i + 3 + 20 + 28 {
+            let mark = k - 28
+            if t[mark] == 'T' && lit(t, mark, "T3BlbkFJ") != NONE && holds(t, mark + 8, 20, ALNUM)
+                && holds(t, mark - 20, 20, ALNUM) {
+                out.push(At { lo: i, hi: k })
+                next = k
+                break
+            }
+            k -= 1
+        }
+        i = next
+    }
+}
+
+const PRIVATE_KEYS: [str; 8] = [
+    "BEGIN DSA PRIVATE KEY", "BEGIN EC PRIVATE KEY", "BEGIN OPENSSH PRIVATE KEY",
+    "BEGIN PGP PRIVATE KEY BLOCK", "BEGIN PRIVATE KEY", "BEGIN RSA PRIVATE KEY",
+    "BEGIN SSH2 ENCRYPTED PRIVATE KEY", "PuTTY-User-Key-File-2",
+]
+
+priv fn private_key(t: [u8], mut out: Vec<At>) {
+    for name in PRIVATE_KEYS {
+        // Every match of one pattern is the same text, and equal secrets on a line are one.
+        let i = find(t, 0, name)
+        if i < t.len() { out.push(At { lo: i, hi: i + name.len() }) }
+    }
+}
+
+priv fn pypi(t: [u8], mut out: Vec<At>) {
+    for prefix in ["pypi-AgEIcHlwaS5vcmc", "pypi-AgENdGVzdC5weXBpLm9yZw"] {
+        let i: u64 = 0
+        while true {
+            i = find(t, i, prefix)
+            if i >= t.len() { break }
+            let run = i + prefix.len()
+            let end = skip(t, run, TOKEN)
+            if end - run >= 70 { out.push(At { lo: i, hi: end }) }
+            i = end
+        }
+    }
+}
+
+priv fn sendgrid(t: [u8], mut out: Vec<At>) {
+    let i: u64 = 0
+    while true {
+        i = find(t, i, "SG.")
+        if i >= t.len() { break }
+        if holds(t, i + 3, 22, TOKEN) && has(t, i + 25, '.') && holds(t, i + 26, 43, TOKEN) {
+            out.push(At { lo: i, hi: i + 69 })
+            i += 69
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn slack(t: [u8], mut out: Vec<At>) {
+    let i: u64 = 0
+    while true {
+        i = next_start(t, i, XOX)
+        if i + 8 > t.len() { break }
+        let end = if lower(t[i]) == 'x' { slack_token(t, i) } else { NONE }
+        if end != NONE {
+            out.push(At { lo: i, hi: end })
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    let from: u64 = 0
+    i = 0
+    while true {
+        i = find(t, i, "://")
+        if i >= t.len() { break }
+        let end = slack_hook(t, i)
+        let start = if end == NONE { NONE } else { scheme(t, i, from, true) }
+        if start == NONE {
+            i += 1
+        } else {
+            out.push(At { lo: start, hi: end })
+            from = end
+            i = end
+        }
+    }
+}
+
+/// `xox(?:a|b|p|o|s|r)-(?:\d+-)+[a-z0-9]+` at `at`.
+priv fn slack_token(t: [u8], at: u64) -> u64 {
+    let i = lit_ic(t, at, "xox")
+    if i == NONE || i >= t.len() { return NONE }
+    let c = lower(t[i])
+    if c == 'a' || c == 'b' || c == 'p' || c == 'o' || c == 's' || c == 'r' {
+        i += 1
+    } else if c == 0xc5 && has(t, i + 1, 0xbf) {
+        i += 2
+    } else {
+        return NONE
+    }
+    if !has(t, i, '-') { return NONE }
+    i += 1
+    // Numbers are greedy, but the last one is the tail when nothing follows it.
+    let end = NONE
+    while true {
+        let digits = i
+        while true {
+            let n = digit_at(t, digits)
+            if n == 0 { break }
+            digits += n
+        }
+        if digits == i || !has(t, digits, '-') { break }
+        let after = skip_alnum_ic(t, digits + 1)
+        if after > digits + 1 { end = after }
+        i = digits + 1
+    }
+    end
+}
+
+/// The end of `[a-z0-9]*` ignoring case.
+priv fn skip_alnum_ic(t: [u8], at: u64) -> u64 {
+    let i = at
+    while true {
+        let n = one_ic(t, i, ALNUM, true)
+        if n == 0 { break }
+        i += n
+    }
+    i
+}
+
+/// The end of the Slack webhook whose `://` is at `at`.
+priv fn slack_hook(t: [u8], at: u64) -> u64 {
+    let i = lit_ic(t, at + 3, "hooks.slack.com/services/t")
+    if i == NONE { return NONE }
+    let end = skip_word_ic(t, i)
+    if end == i { return NONE }
+    i = lit_ic(t, end, "/b")
+    if i == NONE { return NONE }
+    end = skip_word_ic(t, i)
+    if end == i || !has(t, end, '/') { return NONE }
+    i = end + 1
+    end = skip_word_ic(t, i)
+    if end == i { NONE } else { end }
+}
+
+/// The end of `[a-zA-Z0-9_]*` ignoring case.
+priv fn skip_word_ic(t: [u8], at: u64) -> u64 {
+    let i = at
+    while true {
+        let n = one_ic(t, i, WORD, true)
+        if n == 0 { break }
+        i += n
+    }
+    i
+}
+
+/// Where `http` or `https` ignoring case starts, if one ends at `at` and starts at `from` or later.
+priv fn scheme(t: [u8], at: u64, from: u64, secure: bool) -> u64 {
+    for back in [5u64, 6, 4] {
+        if at >= from + back && lit_ic(t, at - back, if back == 4 { "http" } else { "https" }) == at {
+            if back == 4 && secure { return NONE }
+            return at - back
+        }
+    }
+    NONE
+}
+
+priv fn softlayer_url(t: [u8], mut out: Vec<At>) {
+    let from: u64 = 0
+    let i: u64 = 0
+    while true {
+        i = find(t, i, "://")
+        if i >= t.len() { break }
+        let secret = softlayer_secret(t, i + 3)
+        if secret.lo != NONE && scheme(t, i, from, false) != NONE {
+            out.push(secret)
+            from = secret.hi
+            i = secret.hi
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// `api.softlayer.com/soap/(?:v3|v3.1)/([a-z0-9]{64})`, where each dot is any character.
+priv fn softlayer_secret(t: [u8], at: u64) -> At {
+    let i = dot_then(t, lit_ic(t, at, "api"), "softlayer")
+    i = dot_then(t, i, "com/soap/v3")
+    if i == NONE { return nowhere() }
+    let from = i
+    let end = if has(t, i, '/') { many_ic(t, i + 1, 64, ALNUM, true) } else { NONE }
+    if end == NONE {
+        // The dot in `v3.1` also takes a slash.
+        from = dot_then(t, i, "1")
+        if from == NONE || !has(t, from, '/') { return nowhere() }
+        end = many_ic(t, from + 1, 64, ALNUM, true)
+    }
+    if end == NONE { nowhere() } else { At { lo: from + 1, hi: end } }
+}
+
+/// `.` and `literal` ignoring case at `at`, which may be `NONE`.
+priv fn dot_then(t: [u8], at: u64, literal: [u8]) -> u64 {
+    if at >= t.len() || t[at] == '\n' { return NONE }
+    lit_ic(t, at + width(t[at]), literal)
+}
+
+priv fn square(t: [u8], mut out: Vec<At>) {
+    let i: u64 = 0
+    while true {
+        i = find(t, i, "sq0csp-")
+        if i >= t.len() { break }
+        let k = i + 7
+        while k < i + 50 && k < t.len() && (is(t[k], TOKEN) || t[k] == '\\') { k += 1 }
+        if k == i + 50 {
+            out.push(At { lo: i, hi: k })
+            i = k
+        } else {
+            i += 7
+        }
+    }
+}
+
+priv fn stripe(t: [u8], mut out: Vec<At>) {
+    let from: u64 = 0
+    let i: u64 = 0
+    while true {
+        i = find(t, i, "k_live_")
+        if i >= t.len() { break }
+        if i > from && (t[i - 1] == 'r' || t[i - 1] == 's') && holds(t, i + 7, 24, ALNUM) {
+            out.push(At { lo: i - 1, hi: i + 31 })
+            from = i + 31
+            i = from
+        } else {
+            i += 7
+        }
+    }
+}
+
+priv fn telegram(t: [u8], mut out: Vec<At>) {
+    let i: u64 = 0
+    let n: u64 = 0
+    while n < 11 {
+        let len = digit_at(t, i)
+        if len == 0 { break }
+        i += len
+        n += 1
+    }
+    if n < 8 || n > 10 || !has(t, i, ':') || !holds(t, i + 1, 35, TOKEN) { return }
+    let end = i + 36
+    // `$` also matches before a final newline.
+    if end == t.len() || end + 1 == t.len() && t[end] == '\n' { out.push(At { lo: 0, hi: end }) }
+}
+
+priv fn twilio(t: [u8], mut out: Vec<At>) {
+    for prefix in ["AC", "SK"] {
+        let i: u64 = 0
+        while true {
+            i = find(t, i, prefix)
+            if i >= t.len() { break }
+            if holds(t, i + 2, 32, DIGIT | LOWER) {
+                out.push(At { lo: i, hi: i + 34 })
+                i += 34
+            } else {
+                i += 1
+            }
+        }
+    }
+}

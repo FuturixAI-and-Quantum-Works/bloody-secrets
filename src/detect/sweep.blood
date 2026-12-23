@@ -1,0 +1,448 @@
+/// The first pass. It reads the whole buffer once, 64 bytes at a time, and finds the lines each rule
+/// could match. It may name too many lines and never too few: the exact matchers decide.
+///
+/// Three kinds of evidence are enough for all rules: a three-byte sequence the rule needs, a long
+/// run of one class of characters next to a quote, dot or colon, or the shape of an IP address.
+/// Lines sit back to back in the buffer, so evidence may span two lines. The checks on the line itself
+/// then refuse it.
+namespace detect_secrets.detect
+
+/// What one block of 64 bytes holds. Bit n is about byte n.
+@derive(Copy)
+priv struct Block {
+    /// Starts of three-byte sequences.
+    priv trigrams: u64,
+    /// The base64 charset, and anything above ASCII.
+    priv words: u64,
+    /// Hex digits, and anything above ASCII.
+    priv hex: u64,
+    priv digits: u64,
+    priv quotes: u64,
+    priv dots: u64,
+    priv colons: u64,
+    /// Starts of a long s or a Kelvin sign.
+    priv folds: u64,
+}
+
+/// What the previous block leaves for the next one.
+priv struct Carry {
+    priv words1: u64 = 0,
+    priv words2: u64 = 0,
+    priv words4: u64 = 0,
+    priv words8: u64 = 0,
+    priv words16: u64 = 0,
+    priv words24: u64 = 0,
+    priv hex1: u64 = 0,
+    priv hex2: u64 = 0,
+    priv hex4: u64 = 0,
+    priv hex8: u64 = 0,
+    priv words_near: u64 = 0,
+    priv hex_near: u64 = 0,
+    priv digits: u64 = 0,
+    priv point: u64 = 0,
+    priv octet2: u64 = 0,
+    priv octet3: u64 = 0,
+}
+
+/// Bytes of a block worth a look, by reason.
+@derive(Copy)
+priv struct Leads {
+    priv trigrams: u64,
+    priv closing: u64,
+    priv discord: u64,
+    priv telegram: u64,
+    priv address: u64,
+    priv folds: u64,
+}
+
+/// For each length 1, 2, 4, 8 and 16, all ones if closing quotes after runs that long matter.
+priv struct Runs {
+    priv words: [u64; 5],
+    priv hex: [u64; 4],
+}
+
+// Classes for `block`: bit 0 digits, 1 a-f, 2 and 3 other letters, 4 `+-/`, 5 `\_`, 6 `=`, 7 quotes.
+priv const CLASS_LOW: [u8; 16] = [9, 11, 139, 11, 11, 11, 11, 141, 13, 13, 12, 20, 36, 84, 4, 52]
+priv const CLASS_HIGH: [u8; 16] = [0, 0, 144, 65, 6, 40, 6, 8, 0, 0, 0, 0, 0, 0, 0, 0]
+
+@inline(always)
+priv fn twice(t: [u8; 16]) -> simd<u8, 32> {
+    std.simd.u8x32.from_array([
+        t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15],
+        t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15],
+    ])
+}
+
+@inline(always)
+priv fn row_of(row: u64) -> simd<u8, 32> { std.simd.u8x32.load(TRIGRAMS[row], 0) }
+
+/// Which bytes of `low`/`high` nibbles are in some bucket of the tables at `row`.
+@inline(always)
+priv fn buckets(row: u64, low: simd<u8, 32>, high: simd<u8, 32>) -> simd<u8, 32> {
+    row_of(row).swizzle(low) & row_of(row + 1).swizzle(high)
+}
+
+/// Where the next name from the set at `row` may start, at `from` or later. It can stop too early, and
+/// does near the end of `t`, but never skips one.
+priv fn next_start(t: [u8], from: u64, row: u64) -> u64 {
+    let nibble = std.simd.u8x32.splat(15)
+    let four = std.simd.u8x32.splat(4)
+    let low0 = row_of(row)
+    let high0 = row_of(row + 1)
+    let low1 = row_of(row + 2)
+    let high1 = row_of(row + 3)
+    let low2 = row_of(row + 4)
+    let high2 = row_of(row + 5)
+    let i = from
+    while i + 34 <= t.len() {
+        let v0 = std.simd.u8x32.load(t, i)
+        let v1 = std.simd.u8x32.load(t, i + 1)
+        let v2 = std.simd.u8x32.load(t, i + 2)
+        let found = low0.swizzle(v0 & nibble) & high0.swizzle(v0 >> four) & low1.swizzle(v1 & nibble)
+            & high1.swizzle(v1 >> four) & low2.swizzle(v2 & nibble) & high2.swizzle(v2 >> four)
+        let mask = (found != std.simd.u8x32.splat(0)).bitmask()
+        if mask != 0 { return i + mask.to_u64().trailing_zeros() }
+        i += 32
+    }
+    i
+}
+
+/// Half a block. `d` must hold two bytes more than the 32 at `at`.
+@inline(always)
+priv fn half(d: [u8], at: u64) -> Block {
+    let zero = std.simd.u8x32.splat(0)
+    let nibble = std.simd.u8x32.splat(15)
+    let four = std.simd.u8x32.splat(4)
+    let v0 = std.simd.u8x32.load(d, at)
+    let v1 = std.simd.u8x32.load(d, at + 1)
+    let v2 = std.simd.u8x32.load(d, at + 2)
+    let l0 = v0 & nibble
+    let l1 = v1 & nibble
+    let l2 = v2 & nibble
+    let h0 = v0 >> four
+    let h1 = v1 >> four
+    let h2 = v2 >> four
+    let first = buckets(0, l0, h0) & buckets(2, l1, h1) & buckets(4, l2, h2)
+    let second = buckets(6, l0, h0) & buckets(8, l1, h1) & buckets(10, l2, h2)
+    let class = twice(CLASS_LOW).swizzle(l0) & twice(CLASS_HIGH).swizzle(h0)
+    let high = v0 & std.simd.u8x32.splat(0x80)
+    let folds: u64 = 0
+    if (high != zero).bitmask() != 0 {
+        let long_s = (v0 == std.simd.u8x32.splat(0xc5)) & (v1 == std.simd.u8x32.splat(0xbf))
+        let kelvin = (v0 == std.simd.u8x32.splat(0xe2)) & (v1 == std.simd.u8x32.splat(0x84))
+            & (v2 == std.simd.u8x32.splat(0xaa))
+        folds = (long_s | kelvin).bitmask().to_u64()
+    }
+    Block {
+        trigrams: ((first | second) != zero).bitmask().to_u64(),
+        words: (((class & std.simd.u8x32.splat(0x7f)) | high) != zero).bitmask().to_u64(),
+        hex: (((class & std.simd.u8x32.splat(3)) | high) != zero).bitmask().to_u64(),
+        digits: ((class & std.simd.u8x32.splat(1)) != zero).bitmask().to_u64(),
+        quotes: ((class & std.simd.u8x32.splat(0x80)) != zero).bitmask().to_u64(),
+        dots: (v0 == std.simd.u8x32.splat('.')).bitmask().to_u64(),
+        colons: (v0 == std.simd.u8x32.splat(':')).bitmask().to_u64(),
+        folds,
+    }
+}
+
+@inline(always)
+priv fn block(d: [u8], at: u64) -> Block {
+    let a = half(d, at)
+    let b = half(d, at + 32)
+    Block {
+        trigrams: a.trigrams | (b.trigrams << 32),
+        words: a.words | (b.words << 32),
+        hex: a.hex | (b.hex << 32),
+        digits: a.digits | (b.digits << 32),
+        quotes: a.quotes | (b.quotes << 32),
+        dots: a.dots | (b.dots << 32),
+        colons: a.colons | (b.colons << 32),
+        folds: a.folds | (b.folds << 32),
+    }
+}
+
+/// `now` moved `n` bytes on, with the end of the block before it.
+@inline(always)
+priv fn moved(now: u64, last: u64, n: u64) -> u64 { (now << n) | (last >> (64 - n)) }
+
+/// Combines a block with what came before it.
+@inline(always)
+priv fn leads(b: Block, mut c: Carry, r: Runs) -> Leads {
+    // Bit n of `wordsN`: the N bytes up to and including byte n are all in the class.
+    let words2 = b.words & moved(b.words, c.words1, 1)
+    let words4 = words2 & moved(words2, c.words2, 2)
+    let words8 = words4 & moved(words4, c.words4, 4)
+    let words16 = words8 & moved(words8, c.words8, 8)
+    let words24 = words16 & moved(words8, c.words8, 16)
+    let hex2 = b.hex & moved(b.hex, c.hex1, 1)
+    let hex4 = hex2 & moved(hex2, c.hex2, 2)
+    let hex8 = hex4 & moved(hex4, c.hex4, 4)
+    let words_near = (b.words & r.words[0]) | (words2 & r.words[1]) | (words4 & r.words[2])
+        | (words8 & r.words[3]) | (words16 & r.words[4])
+    let hex_near = (b.hex & r.hex[0]) | (hex2 & r.hex[1]) | (hex4 & r.hex[2]) | (hex8 & r.hex[3])
+    // `octetN`: the first digit after the (N-1)th dot of an address.
+    let point = b.dots & moved(b.digits, c.digits, 1)
+    let octet = b.digits & moved(point, c.point, 1)
+    let octet3 = octet & (moved(octet, c.octet2, 2) | moved(octet, c.octet2, 3) | moved(octet, c.octet2, 4))
+    let octet4 = octet & (moved(octet3, c.octet3, 2) | moved(octet3, c.octet3, 3) | moved(octet3, c.octet3, 4))
+    let out = Leads {
+        trigrams: b.trigrams,
+        closing: b.quotes & (moved(words_near, c.words_near, 1) | moved(hex_near, c.hex_near, 1)),
+        discord: b.dots & moved(words24, c.words24, 1),
+        telegram: b.colons & moved(hex8, c.hex8, 1),
+        address: octet4,
+        folds: b.folds,
+    }
+    c = Carry {
+        words1: b.words, words2, words4, words8, words16, words24,
+        hex1: b.hex, hex2, hex4, hex8, words_near, hex_near,
+        digits: b.digits, point, octet2: octet, octet3,
+    }
+    out
+}
+
+/// The line the pass is in.
+@derive(Copy)
+priv struct Place {
+    priv line: u64,
+    /// The line's first byte and the one after its last, in the buffer.
+    priv lo: u64,
+    priv hi: u64,
+    /// Rules to run on it.
+    priv rules: u32,
+    /// The end of the last word tried by `keyword_near`, in the line.
+    priv word_end: u64,
+}
+
+priv fn sweep(
+    d: Detectors, lines: detect_secrets.model.Lines, kind: detect_secrets.model.FileType,
+    mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
+) {
+    if lines.len() == 0 || d.on == 0 { return }
+    let text = lines.bytes()
+    let place = Place { line: 0, lo: 0, hi: lines.line(0).len(), rules: 0, word_end: NONE }
+    let carry = Carry {}
+    let at: u64 = 0
+    let n = text.len()
+    while n - at >= 66 {
+        let found = leads(block(text, at), mut carry, d.runs)
+        if (found.trigrams | found.closing | found.discord | found.telegram | found.address | found.folds) != 0 {
+            follow(d, lines, kind, at, found, mut place, mut work, mut hits)
+        }
+        at += 64
+    }
+    if at < n {
+        let tail: [u8; 130] = [0; 130]
+        for i in at..n { tail[i - at] = text[i] }
+        for from in [0u64, 64] {
+            let found = leads(block(tail, from), mut carry, d.runs)
+            follow(d, lines, kind, at + from, found, mut place, mut work, mut hits)
+        }
+    }
+    run_rules(d, lines, kind, place, mut work, mut hits)
+}
+
+/// Looks at every lead of one block, in order.
+@inline(never)
+priv fn follow(
+    d: Detectors, lines: detect_secrets.model.Lines, kind: detect_secrets.model.FileType,
+    base: u64, found: Leads, mut place: Place, mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
+) {
+    let rest = found.trigrams | found.closing | found.discord | found.telegram | found.address | found.folds
+    while rest != 0 {
+        let bit = rest & (0u64.wrapping_sub(rest))
+        let at = base + rest.trailing_zeros()
+        rest = rest ^ bit
+        if at >= place.hi {
+            run_rules(d, lines, kind, place, mut work, mut hits)
+            place.rules = 0
+            place.word_end = NONE
+            while at >= place.hi {
+                place.line += 1
+                place.lo = place.hi
+                place.hi += lines.line(place.line).len()
+            }
+        }
+        let t = lines.line(place.line)
+        let i = at - place.lo
+        let open = d.on & ~place.rules
+        if open == 0 { continue }
+        let rules: u32 = 0
+        if found.trigrams & bit != 0 { rules |= trigram(t, i, kind, open, mut place.word_end) }
+        if found.closing & bit != 0 { rules |= closing_quote(d, t, i) }
+        if found.address & bit != 0 { rules |= 1 << R_PUBLIC_IP }
+        if found.discord & bit != 0 && discord_dot(t, i) { rules |= 1 << R_DISCORD }
+        if found.telegram & bit != 0 && i <= 40 { rules |= 1 << R_TELEGRAM }
+        if found.folds & bit != 0 { rules |= FOLDING }
+        place.rules |= rules & open
+    }
+}
+
+/// Rules that ignore case and need a letter that may be written as a long s or a Kelvin sign.
+priv const FOLDING: u32 = (1 << R_AWS) | (1 << R_CLOUDANT) | (1 << R_IBM_IAM) | (1 << R_IBM_COS)
+    | (1 << R_SLACK) | (1 << R_SOFTLAYER) | (1 << R_KEYWORD)
+priv const ASSIGNED: u32 = (1 << R_CLOUDANT) | (1 << R_IBM_IAM) | (1 << R_IBM_COS) | (1 << R_SOFTLAYER)
+
+@inline(always)
+priv fn when(yes: bool, rule: u32) -> u32 { if yes { 1 << rule } else { 0 } }
+
+/// The rules that the sequence at `i` may belong to.
+priv fn trigram(t: [u8], i: u64, kind: detect_secrets.model.FileType, open: u32, mut word_end: u64) -> u32 {
+    if t.len() - i < 3 { return 0 }
+    let a = t[i]
+    let b = t[i + 1]
+    if a == ':' {
+        return if b == '/' { url(t, i) } else { when(lit(t, i, ":_authToken=") != NONE, R_NPM) }
+    }
+    if a == 'A' {
+        return when(b == 'P' && (t[i + 2] >= 0x80 || holds(t, i + 3, 8, ALNUM)), R_ARTIFACTORY)
+            | when(b == 'K' && holds(t, i + 3, 10, ALNUM), R_ARTIFACTORY)
+            | when(b == 'C' && holds(t, i + 2, 32, DIGIT | LOWER), R_TWILIO)
+            | when(i + 20 <= t.len() && aws_prefix(t, i) && holds(t, i + 4, 16, DIGIT | UPPER), R_AWS)
+    }
+    if a == 'g' || a == 'G' {
+        if b == 'h' { return when(github_token(t, i), R_GIT_HUB) }
+        if b == 'R' { return when(lit(t, i, "GR1348941") != NONE, R_GIT_LAB) }
+        for dash in i + 4..i + 8 {
+            if has(t, dash, '-') { return when(holds(t, dash + 1, 20, TOKEN), R_GIT_LAB) }
+        }
+        return 0
+    }
+    if a == 'B' { return when(lit(t, i, "BEGIN ") != NONE, R_PRIVATE_KEY) }
+    if a == 'u' {
+        if b == 'T' { return when(lit(t, i, "uTTY-User-Key-File-2") != NONE, R_PRIVATE_KEY) }
+        return when(i >= 33 && t[i - 1] == '-' && holds(t, i - 33, 32, DIGIT | LOWER), R_MAILCHIMP)
+    }
+    if a == 'n' { return when(i >= 5 && lit(t, i - 5, "AccountKey=") != NONE, R_AZURE) }
+    if a == 'T' && b == '3' { return when(lit(t, i, "T3BlbkFJ") != NONE, R_OPEN_AI) }
+    if a == 'S' && b == 'G' { return when(holds(t, i + 3, 22, TOKEN), R_SEND_GRID) }
+    if a == 'S' && b == 'K' { return when(holds(t, i + 2, 32, DIGIT | LOWER), R_TWILIO) }
+    if a == 's' && b == 'q' { return when(lit(t, i, "sq0csp-") != NONE, R_SQUARE) }
+    if a == 'k' && b == '_' { return when(lit(t, i, "k_live_") != NONE, R_STRIPE) }
+    if a == 'p' && b == 'i' { return when(i >= 2 && lit(t, i - 2, "pypi-Ag") != NONE, R_PYPI) }
+    let x = lower(a)
+    let y = lower(b)
+    let z = lower(t[i + 2])
+    if x == 'k' && y == 'e' && z == 'y' {
+        return assignment(t, i + 3) | if after_any(t, i, "ihetbv") { named(t, i, i + 3, kind, open, mut word_end) } else { 0 }
+    }
+    if x == 'p' && y == 'a' {
+        if z != 's' || i + 3 >= t.len() || lower(t[i + 3]) != 's' { return 0 }
+        let end = i + 4
+        if has_ic(t, end, 'w') {
+            if has_ic(t, end + 1, 'd') { return named(t, i, end + 2, kind, open, mut word_end) }
+            if lit_ic(t, end, "word") == NONE { return 0 }
+            return assignment(t, end + 4) | named(t, i, end + 4, kind, open, mut word_end)
+        }
+        return assignment(t, end) | if after_any(t, i, "bey") { named(t, i, end, kind, open, mut word_end) } else { 0 }
+    }
+    if x == 'p' && y == 'w' {
+        return if z == 'd' {
+            assignment(t, i + 3) | named(t, i, i + 3, kind, open, mut word_end)
+        } else {
+            assignment(t, i + 2) & (1 << R_CLOUDANT)
+        }
+    }
+    if x == 's' && y == 'e' {
+        return if lit_ic(t, i, "secret") != NONE { named(t, i, i + 6, kind, open, mut word_end) } else { 0 }
+    }
+    if x == 'r' {
+        let end = if i >= 4 && lower(t[i - 4]) == 'c' { stem(t, i - 4, true) } else { NONE }
+        return if end != NONE { named(t, i, end, kind, open, mut word_end) } else { 0 }
+    }
+    if x == 't' { return if lit_ic(t, i, "token") != NONE { assignment(t, i + 5) } else { 0 } }
+    if x == 'e' { return when(b == 'y' && t[i + 2] == 'J', R_JWT) }
+    if x == 'x' { return when(slack_token(t, i) != NONE, R_SLACK) }
+    0
+}
+
+@inline
+priv fn has_ic(t: [u8], at: u64, c: u8) -> bool { at < t.len() && lower(t[at]) == c }
+
+/// Whether the text before `i`, less one `_`, ends in one of `ends` or outside ASCII.
+priv fn after_any(t: [u8], i: u64, ends: [u8]) -> bool {
+    let p = if i > 0 && t[i - 1] == '_' { i - 1 } else { i }
+    if p == 0 { return false }
+    let c = lower(t[p - 1])
+    if c >= 0x80 { return true }
+    for e in ends {
+        if c == e { return true }
+    }
+    false
+}
+
+/// A possible keyword that ends at `end`.
+priv fn named(t: [u8], i: u64, end: u64, kind: detect_secrets.model.FileType, open: u32, mut word_end: u64) -> u32 {
+    // A word with several keywords is tried once.
+    if open & (1 << R_KEYWORD) == 0 || word_end != NONE && i < word_end { return 0 }
+    word_end = skip_word(t, end)
+    when(keyword_near(t, i, word_end, kind), R_KEYWORD)
+}
+
+/// The name of an assigned secret may end at `end`.
+priv fn assignment(t: [u8], end: u64) -> u32 {
+    let lo = secret_start(t, end)
+    if lo == NONE || t.len() - lo < 24 { return 0 }
+    for k in lo..lo + 24 {
+        if !is(t[k], TOKEN) && t[k] < 0x80 { return 0 }
+    }
+    ASSIGNED
+}
+
+/// `://` at `i`.
+priv fn url(t: [u8], i: u64) -> u32 {
+    let rules = when(credentials(t, i + 3).lo != NONE, R_BASIC_AUTH)
+    if rules != 0 { rules |= 1 << R_CLOUDANT }
+    if has_ic(t, i + 3, 'h') { rules |= when(slack_hook(t, i) != NONE, R_SLACK) }
+    if has_ic(t, i + 3, 'a') { rules |= when(softlayer_secret(t, i + 3).lo != NONE, R_SOFTLAYER) }
+    rules
+}
+
+/// A quote at `i` after a run that may be a secret.
+priv fn closing_quote(d: Detectors, t: [u8], i: u64) -> u32 {
+    let lo = i
+    let folded = false
+    while lo > 0 {
+        let c = t[lo - 1]
+        if is(c, B64) {
+            lo -= 1
+        } else if c >= 0x80 {
+            let p = before(t, lo)
+            if fold_at(t, p) == 0 { return 0 }
+            folded = true
+            lo = p
+        } else {
+            break
+        }
+    }
+    if lo == 0 || lo == i || t[lo - 1] != '"' && t[lo - 1] != '\'' { return 0 }
+    let n = i - lo
+    let rules = when(n >= 40 && n <= 120, R_AWS)
+    if folded || t[lo - 1] != t[i] { return rules }
+    let b64 = n >= d.b64.least
+    let hex = n >= d.hex.least
+    if !b64 && !hex { return rules }
+    let s = t[lo..i]
+    let kinds = distinct(s)
+    if b64 && kinds >= d.b64.least { rules |= 1 << R_BASE64 }
+    if hex && kinds >= d.hex.least && skip(t, lo, HEX) == i { rules |= 1 << R_HEX }
+    rules
+}
+
+/// Whether the dot at `i` may be the first in a Discord token.
+priv fn discord_dot(t: [u8], i: u64) -> bool {
+    if has(t, i + 7, '.') { return true }
+    for k in i + 1..i + 7 {
+        if k >= t.len() { return false }
+        if t[k] >= 0x80 { return true }
+    }
+    false
+}
+
+@inline
+priv fn run_rules(
+    d: Detectors, lines: detect_secrets.model.Lines, kind: detect_secrets.model.FileType,
+    place: Place, mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
+) {
+    if place.rules != 0 { exact(d, lines.line(place.line), place.line, kind, place.rules, mut work, mut hits) }
+}

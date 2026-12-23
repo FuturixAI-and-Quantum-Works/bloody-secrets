@@ -1,0 +1,139 @@
+namespace detect_secrets.detect
+
+fn all_plugins() -> detect_secrets.model.Settings {
+    let plugins: Vec<detect_secrets.model.Entry> = []
+    for name in class_names() { plugins.push(detect_secrets.model.Entry { name: name.clone(), options: [] }) }
+    detect_secrets.model.Settings { profile: .Plain, plugins: move plugins }
+}
+
+fn one_plugin(name: str, key: str, move value: detect_secrets.pyjson.Value) -> detect_secrets.model.Settings {
+    let entry = detect_secrets.model.Entry { name: name.clone(), options: [] }
+    entry.options.push(detect_secrets.pyjson.Pair { key: key.clone(), value: move value })
+    detect_secrets.model.Settings { profile: .Plain, plugins: [move entry] }
+}
+
+/// `CLASS=SECRET` for each hit, one per line.
+fn shown(d: Detectors, lines: detect_secrets.model.Lines, every: bool) -> str {
+    let work = Work.new(d)
+    let hits: Vec<detect_secrets.model.Hit> = []
+    if every {
+        d.scan_every_line(lines, .Python, mut work, mut hits)
+    } else {
+        d.scan(lines, .Python, mut work, mut hits)
+    }
+    let out = std.bytes.Bytes.new()
+    for hit in hits {
+        let line = lines.line(hit.line.to_u64())
+        out.push_u64(hit.line.to_u64())
+        out.push_byte(' ')
+        out.push_str(names_of(d.rules[hit.plugin.to_u64()]).0)
+        out.push_byte('=')
+        out.push_bytes(line[hit.secret.lo.to_u64()..hit.secret.hi.to_u64()])
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// One line per rule that must fire, built here so that no scanner takes this file for a leak.
+fn samples() -> Vec<str> {
+    let a = "a1b2c3d4e5f6g7h8i9j0"
+    let hex = "0123456789abcdef"
+    let upper = "ABCDEFGHIJKLMNOP"
+    let dot = "."
+    let key = " KEY"
+    [
+        "x AKC${a} y", "\"AKIA${upper}\"", "AccountKey=${a}${a}${a}${a}a1b2c3d4",
+        "http://user:hunter2@host", "cloudant_key = \"${hex}${hex}${hex}${hex}\"",
+        "M${a}abc.abcdef.${a}abcdefg", "ghp_${a}a1b2c3d4e5f6g7h8", "glpat-${a}",
+        "q = 'c3VwZXIgbG9uZyBzdHJpbmcgc2hvdWxkIGNhdXNlIGVub3VnaCBlbnRyb3B5'",
+        "h = '2b00042f7481c7b056c4b410d28f33cf'", "ibm_iam_key: ${a}${a}abcd",
+        "cos_hmac_secret_key=${hex}${hex}${hex}", "at 133.133.133.133:80",
+        "eyJhbGciOiJIUzI1NiJ9${dot}e30.x", "password = \"hunter2\"",
+        "${hex}${hex}-us9", "//r.org/:_authToken=npm_x", "sk-${a}T3BlbkFJ${a}",
+        "BEGIN RSA PRIVATE${key}", "pypi-AgEIcHlwaS5vcmc${a}${a}${a}${a}",
+        "SG.${a}ab.${a}${a}abc", "xoxb-12-34-ab", "sl_api_key = ${hex}${hex}${hex}${hex}",
+        "sq0csp-${a}${a}abc", "rk_live_${a}abcd", "123456789:${a}abcdefghijklmno", "AC${hex}${hex}",
+    ]
+}
+
+test "every rule fires, wherever its secret falls in a block" {
+    let d = Detectors.new(all_plugins())?
+    let texts = samples()
+    for pad in 0..140u64 {
+        let lines = detect_secrets.model.Lines.new()
+        let filler = std.bytes.Bytes.new()
+        for _ in 0..pad { filler.push_byte('.') }
+        for text in texts {
+            lines.push(text)
+            lines.push(filler)
+        }
+        let found = shown(d, lines, false)
+        assert found == shown(d, lines, true)
+        for i in 0..texts.len() {
+            assert found.contains("${i * 2} ${names_of(i.to_u32()).0}=")
+        }
+    }
+}
+
+test "evidence that spans two lines is no evidence" {
+    let d = Detectors.new(all_plugins())?
+    let lines = detect_secrets.model.Lines.new()
+    for part in ["http:", "//a:b@c", "1.2.", "3.4", "pass", "word = 'x'", ""] { lines.push(part) }
+    assert shown(d, lines, false) == ""
+}
+
+test "equal secrets on a line count once" {
+    let d = Detectors.new(all_plugins())?
+    let lines = detect_secrets.model.Lines.new()
+    let line = std.bytes.Bytes.new()
+    for _ in 0..40 { line.push_str("9.9.9.9 8.8.8.8 ") }
+    lines.push(line)
+    lines.push("9.9.9.9 9.9.9.9")
+    assert shown(d, lines, false) == "0 IPPublicDetector=9.9.9.9\n0 IPPublicDetector=8.8.8.8\n1 IPPublicDetector=9.9.9.9\n"
+}
+
+test "bad options are refused as in Python" {
+    let high = try Detectors.new(one_plugin("HexHighEntropyString", "limit", .Float(8.5)))
+    assert high is .Err(e) && e.message == "ValueError: The limit set for HighEntropyStrings must be between 0.0 and 8.0\n"
+    let unknown = try Detectors.new(one_plugin("Nope", "limit", .Null))
+    assert unknown is .Err(e) && e.message.contains("No such `Nope` plugin to initialize.")
+    let extra = try Detectors.new(one_plugin("AWSKeyDetector", "limit", .Null))
+    assert extra is .Err(e) && e.message.ends_with("TypeError: AWSKeyDetector() takes no arguments\n")
+}
+
+test "plugins from files keep their place and find nothing here" {
+    let settings = one_plugin("Custom", "path", .Text("file://x.py"))
+    settings.plugins.push(detect_secrets.model.Entry { name: "KeywordDetector", options: [] })
+    let d = Detectors.new(settings)?
+    let work = Work.new(d)
+    let hits: Vec<detect_secrets.model.Hit> = []
+    let lines = detect_secrets.model.Lines.new()
+    lines.push("password = 'x'")
+    d.scan(lines, .Python, mut work, mut hits)
+    assert hits.len() == 1 && hits[0].plugin == 1
+}
+
+test "eager search falls back to bare words of any entropy" {
+    let d = Detectors.new(all_plugins())?
+    let work = Work.new(d)
+    let hits: Vec<detect_secrets.model.Hit> = []
+    d.scan_eager(R_HEX, "aa bb", .Other, mut work, mut hits)
+    assert hits.len() == 2
+    hits.clear()
+    d.scan_eager(R_HEX, "'aa' bb", .Other, mut work, mut hits)
+    assert hits.len() == 0
+}
+
+test "descriptions round as Python does" {
+    let d = Detectors.new(all_plugins())?
+    assert d.describe(R_HEX, "2b00042f7481c7b056c4b410d28f33cf") == "True  (3.543)"
+    assert d.describe(R_BASE64, "aaaa") == "False (0.0)"
+    assert d.describe(R_KEYWORD, "x") == "True"
+}
+
+test "file types follow splitext" {
+    assert file_type("a/b.py") is .Python
+    assert file_type("a.PY") is .Other
+    assert file_type(".py") is .Other
+    assert file_type("x.py/a") is .Other
+}

@@ -1,51 +1,414 @@
 /// Finds secrets in lines. Owner: detectors.
+///
+/// `sweep` finds candidate lines for the whole buffer, and `exact` runs hand-written matchers on
+/// them. No regex is involved, except for the user's own `keyword_exclude`.
 namespace detect_secrets.detect
 
 /// What the configured plugins look for. Read-only, so every worker can share one.
 pub struct Detectors {
-    priv plugins: u64,
+    /// The rule of each of `Settings.plugins`, or `CUSTOM`.
+    priv rules: Vec<u32>,
+    /// A bit for each configured rule that can match at all.
+    priv on: u32,
+    priv b64: Entropy,
+    priv hex: Entropy,
+    priv runs: Runs,
+    priv keyword_exclude: Option<detect_secrets.pyre.Regex>,
 }
 
-/// One worker's reusable memory, including the regexes it has compiled so far.
+/// A plugin from the user's own Python file, which this module skips.
+priv const CUSTOM: u32 = 99
+
+/// One worker's reusable memory.
 pub struct Work {
-    priv unused: u64,
+    priv found: Vec<At>,
+    /// Open-addressing table for lines with many secrets: a position in `found` plus 1, or 0.
+    priv table: Vec<u32>,
+    priv decoded: std.bytes.Bytes,
+    priv nest: Vec<bool>,
+    priv trouble: Option<str>,
 }
 
 /// Why the configured plugins can't be used.
+///
+/// `message` is what the original leaves on stderr apart from the traceback: its log lines, if any,
+/// then `ExceptionType: text`, each on its own line.
 @derive(Show)
 pub struct Error { pub message: str }
 
+/// How many built-in plugins there are. Rules are numbered from 0 in the original's order.
+priv const RULES: u32 = 27
+
 /// Reads the plugins and their options from `settings`.
 pub fn Detectors.new(settings: detect_secrets.model.Settings) -> Detectors fails { Error } {
-    Detectors { plugins: settings.plugins.len() }
+    let rules: Vec<u32> = []
+    let on: u32 = 0
+    let b64_limit: f64 = 4.5
+    let hex_limit: f64 = 3.0
+    let exclude: Option<detect_secrets.pyre.Regex> = .None
+    for entry in settings.plugins {
+        if option(entry, "path") is .Some(_) {
+            rules.push(CUSTOM)
+            continue
+        }
+        let rule = rule_of(entry.name)
+        if rule == CUSTOM { fail Error { message: no_such_plugin(entry.name) } }
+        if rule == R_BASE64 {
+            b64_limit = limit(entry, b64_limit)?
+        } else if rule == R_HEX {
+            hex_limit = limit(entry, hex_limit)?
+        } else if rule == R_KEYWORD {
+            exclude = keyword_exclude(entry)?
+        } else if entry.options.len() > 0 {
+            fail type_error("${entry.name}() takes no arguments")
+        }
+        rules.push(rule)
+        on |= 1 << rule
+    }
+    let b64 = new_entropy(false, b64_limit)
+    let hex = new_entropy(true, hex_limit)
+    if !can_match(b64) { on = on & ~(1 << R_BASE64) }
+    if !can_match(hex) { on = on & ~(1 << R_HEX) }
+    let runs = Runs { words: [0; 5], hex: [0; 4] }
+    // The AWS rule wants quotes after 40 characters.
+    if on & (1 << R_AWS) != 0 { runs.words[4] = 0xffff_ffff_ffff_ffff }
+    if on & (1 << R_BASE64) != 0 { runs.words[level(b64.least, 4)] = 0xffff_ffff_ffff_ffff }
+    if on & (1 << R_HEX) != 0 { runs.hex[level(hex.least, 3)] = 0xffff_ffff_ffff_ffff }
+    Detectors { rules: move rules, on, b64, hex, runs, keyword_exclude: move exclude }
+}
+
+/// The largest k up to `most` with 2^k <= n.
+priv fn level(n: u64, most: u64) -> u64 {
+    let k: u64 = 0
+    while k < most && (2u64 << k) <= n { k += 1 }
+    k
+}
+
+priv fn option(entry: detect_secrets.model.Entry, key: str) -> Option<view detect_secrets.pyjson.Value> {
+    let i = entry.options.find_index({ p => p.key == key }) ?? return .None
+    .Some(entry.options[i].value)
+}
+
+priv fn rule_of(class_name: str) -> u32 {
+    for rule in 0..RULES {
+        if names_of(rule).0 == class_name { return rule }
+    }
+    CUSTOM
+}
+
+/// A rule's class name and `secret_type`.
+priv fn names_of(rule: u32) -> (view str, view str) {
+    match rule {
+        0 => ("ArtifactoryDetector", "Artifactory Credentials"),
+        1 => ("AWSKeyDetector", "AWS Access Key"),
+        2 => ("AzureStorageKeyDetector", "Azure Storage Account access key"),
+        3 => ("BasicAuthDetector", "Basic Auth Credentials"),
+        4 => ("CloudantDetector", "Cloudant Credentials"),
+        5 => ("DiscordBotTokenDetector", "Discord Bot Token"),
+        6 => ("GitHubTokenDetector", "GitHub Token"),
+        7 => ("GitLabTokenDetector", "GitLab Token"),
+        8 => ("Base64HighEntropyString", "Base64 High Entropy String"),
+        9 => ("HexHighEntropyString", "Hex High Entropy String"),
+        10 => ("IbmCloudIamDetector", "IBM Cloud IAM Key"),
+        11 => ("IbmCosHmacDetector", "IBM COS HMAC Credentials"),
+        12 => ("IPPublicDetector", "Public IP (ipv4)"),
+        13 => ("JwtTokenDetector", "JSON Web Token"),
+        14 => ("KeywordDetector", "Secret Keyword"),
+        15 => ("MailchimpDetector", "Mailchimp Access Key"),
+        16 => ("NpmDetector", "NPM tokens"),
+        17 => ("OpenAIDetector", "OpenAI Token"),
+        18 => ("PrivateKeyDetector", "Private Key"),
+        19 => ("PypiTokenDetector", "PyPI Token"),
+        20 => ("SendGridDetector", "SendGrid API Key"),
+        21 => ("SlackDetector", "Slack Token"),
+        22 => ("SoftlayerDetector", "SoftLayer Credentials"),
+        23 => ("SquareOAuthDetector", "Square OAuth Secret"),
+        24 => ("StripeDetector", "Stripe Access Key"),
+        25 => ("TelegramBotTokenDetector", "Telegram Bot Token"),
+        _ => ("TwilioKeyDetector", "Twilio API Key"),
+    }
+}
+
+priv const LOG: str = "[initialize]\tERROR\t"
+
+priv fn no_such_plugin(name: str) -> str {
+    let out = "${LOG}Error: No such `$name` plugin to initialize.\n"
+    out.push("${LOG}Chances are you should run `pre-commit autoupdate`.\n")
+    out.push("${LOG}This error can occur when using a baseline that was made by a newer detect-secrets version than the one running.\n")
+    out.push("TypeError\n")
+    out
+}
+
+priv fn type_error(text: str) -> Error { Error { message: "${LOG}Unable to initialize plugin!\nTypeError: $text\n" } }
+
+/// Refuses any option but `known`, as calling the class would.
+priv fn only(entry: detect_secrets.model.Entry, known: str) fails { Error } {
+    for pair in entry.options {
+        if pair.key != known {
+            fail type_error("${entry.name}.__init__() got an unexpected keyword argument '${pair.key}'")
+        }
+    }
+}
+
+priv fn limit(entry: detect_secrets.model.Entry, default: f64) -> f64 fails { Error } {
+    only(entry, "limit")?
+    let .Some(value) = option(entry, "limit") else { return default }
+    let limit = match value {
+        .Float { value } => value,
+        .Bool { value } => if value { 1.0 } else { 0.0 },
+        // No integer above 8 is allowed, so one too long to convert is as good as infinite.
+        .Int { digits } => std.num.parse_f64(digits) ?? if digits.starts_with("-") { 0.0 - 1.0 } else { 9.0 },
+        .Null => { fail unordered("NoneType") }
+        .Text { .. } => { fail unordered("str") }
+        .List { .. } => { fail unordered("list") }
+        .Dict { .. } => { fail unordered("dict") }
+    }
+    if limit < 0.0 || limit > 8.0 {
+        fail Error { message: "ValueError: The limit set for HighEntropyStrings must be between 0.0 and 8.0\n" }
+    }
+    limit
+}
+
+priv fn unordered(kind: str) -> Error {
+    type_error("'<' not supported between instances of '$kind' and 'int'")
+}
+
+priv fn keyword_exclude(entry: detect_secrets.model.Entry) -> Option<detect_secrets.pyre.Regex> fails { Error } {
+    only(entry, "keyword_exclude")?
+    let .Some(value) = option(entry, "keyword_exclude") else { return .None }
+    let not_text = "first argument must be string or compiled pattern"
+    match value {
+        .Text { value } => {
+            if value.len() == 0 { return .None }
+            let compiled = detect_secrets.pyre.Regex.compile(value.clone(), true) catch {
+                detect_secrets.pyre.Refused { why } => { fail Error { message: "re.error: $why\n" } }
+            }
+            .Some(move compiled)
+        }
+        .Null => .None,
+        .Bool { value } => { if value { fail type_error(not_text) } else { .None } }
+        .Int { digits } => { if digits != "0" && digits != "-0" { fail type_error(not_text) } else { .None } }
+        .Float { value } => { if value != 0.0 { fail type_error(not_text) } else { .None } }
+        .List { items } => { if items.len() > 0 { fail type_error("unhashable type: 'list'") } else { .None } }
+        .Dict { pairs } => { if pairs.len() > 0 { fail type_error("unhashable type: 'dict'") } else { .None } }
+    }
 }
 
 /// Empty scratch memory for `d`.
-pub fn Work.new(d: Detectors) -> Work { Work { unused: d.plugins } }
+pub fn Work.new(d: Detectors) -> Work {
+    Work { found: [], table: [], decoded: std.bytes.Bytes.new(), nest: [], trouble: .None }
+}
+
+/// Why the hits so far can't be trusted, if they can't: the original would have crashed, or a
+/// user's `keyword_exclude` ran out of steps. Callers must check this once per file.
+pub fn Work.trouble(work: Work) -> Option<str> { work.trouble.clone() }
 
 /// Appends every hit in `lines` to `hits`, ordered by line, then plugin. Runs no filters.
+///
+/// The original keeps a line's hits for one plugin in a set, whose order changes from run to run.
+/// Here they are in the order the plugin finds them, and equal secrets count once, where first found.
 pub fn Detectors.scan(
     d: Detectors, lines: detect_secrets.model.Lines, kind: detect_secrets.model.FileType,
     mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
-) {}
+) { sweep(d, lines, kind, mut work, mut hits) }
+
+/// `scan` without the first pass, to check that pass against.
+pub fn Detectors.scan_every_line(
+    d: Detectors, lines: detect_secrets.model.Lines, kind: detect_secrets.model.FileType,
+    mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
+) {
+    for i in 0..lines.len() { exact(d, lines.line(i), i, kind, d.on, mut work, mut hits) }
+}
 
 /// Like `scan` for one line and one plugin, with `enable_eager_search=True`.
 pub fn Detectors.scan_eager(
     d: Detectors, plugin: u32, line: [u8], kind: detect_secrets.model.FileType,
     mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
-) {}
+) {
+    let rule = d.rules[plugin.to_u64()]
+    if rule == CUSTOM { return }
+    work.found.clear()
+    if rule == R_BASE64 || rule == R_HEX {
+        let e = if rule == R_HEX { d.hex } else { d.b64 }
+        quoted(line, e, false, mut work.found)
+        if work.found.len() > 0 {
+            work.found.clear()
+            quoted(line, e, true, mut work.found)
+        } else {
+            unquoted(line, e, mut work.found)
+        }
+    } else {
+        find_rule(d, line, kind, rule, mut work)
+    }
+    report(line, 0, plugin, mut work, mut hits)
+}
+
+/// Runs the matchers of `rules` on one line.
+@inline(never)
+priv fn exact(
+    d: Detectors, t: [u8], line: u64, kind: detect_secrets.model.FileType, rules: u32,
+    mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
+) {
+    for plugin in 0..d.rules.len() {
+        let rule = d.rules[plugin]
+        if rule == CUSTOM || rules & (1 << rule) == 0 { continue }
+        work.found.clear()
+        find_rule(d, t, kind, rule, mut work)
+        report(t, line, plugin.to_u32(), mut work, mut hits)
+    }
+}
+
+/// Fills `work.found` with what the rule's `analyze_line` finds, duplicates included.
+priv fn find_rule(d: Detectors, t: [u8], kind: detect_secrets.model.FileType, rule: u32, mut work: Work) {
+    match rule {
+        R_ARTIFACTORY => artifactory(t, mut work.found),
+        R_AWS => aws(t, mut work.found),
+        R_AZURE => azure(t, mut work.found),
+        R_BASIC_AUTH => basic_auth(t, mut work.found),
+        R_CLOUDANT => cloudant(t, mut work.found),
+        R_DISCORD => discord(t, mut work.found),
+        R_GIT_HUB => github(t, mut work.found),
+        R_GIT_LAB => gitlab(t, mut work.found),
+        R_BASE64 => quoted(t, d.b64, true, mut work.found),
+        R_HEX => quoted(t, d.hex, true, mut work.found),
+        R_IBM_IAM => assigned(t, R_IBM_IAM, .Token44, mut work.found),
+        R_IBM_COS => assigned(t, R_IBM_COS, .Hex48, mut work.found),
+        R_PUBLIC_IP => public_ip(t, mut work.found),
+        R_JWT => {
+            if !jwt(t, mut work.decoded, mut work.nest, mut work.found) {
+                work.trouble = .Some("RecursionError: maximum recursion depth exceeded while decoding a JSON object from a unicode string")
+            }
+        }
+        R_KEYWORD => {
+            keyword(t, kind, mut work.found)
+            if work.found.len() > 0 && excluded(d, t, mut work) { work.found.clear() }
+        }
+        R_MAILCHIMP => mailchimp(t, mut work.found),
+        R_NPM => npm(t, mut work.found),
+        R_OPEN_AI => openai(t, mut work.found),
+        R_PRIVATE_KEY => private_key(t, mut work.found),
+        R_PYPI => pypi(t, mut work.found),
+        R_SEND_GRID => sendgrid(t, mut work.found),
+        R_SLACK => slack(t, mut work.found),
+        R_SOFTLAYER => softlayer(t, mut work.found),
+        R_SQUARE => square(t, mut work.found),
+        R_STRIPE => stripe(t, mut work.found),
+        R_TELEGRAM => telegram(t, mut work.found),
+        R_TWILIO => twilio(t, mut work.found),
+        _ => {}
+    }
+}
+
+/// Whether the user's `keyword_exclude` matches somewhere in `t`.
+priv fn excluded(d: Detectors, t: [u8], mut work: Work) -> bool {
+    let .Some(pattern) = d.keyword_exclude else { return false }
+    try { pattern.matcher.try_is_match(t)? } catch {
+        regex.MatchLimitExceeded {} => {
+            work.trouble = .Some("keyword_exclude took too many steps on one line")
+            false
+        }
+    }
+}
+
+/// Moves `work.found` to `hits`, dropping secrets equal to an earlier one.
+priv fn report(t: [u8], line: u64, plugin: u32, mut work: Work, mut hits: Vec<detect_secrets.model.Hit>) {
+    let n = work.found.len()
+    let many = n > 16
+    let size: u64 = 64
+    if many {
+        while size < n * 2 { size *= 2 }
+        work.table.clear()
+        for _ in 0..size { work.table.push(0) }
+    }
+    for i in 0..n {
+        let at = work.found[i]
+        let s = t[at.lo..at.hi]
+        let seen = false
+        if many {
+            let slot = std.hash.xxh64(s, 0) & (size - 1)
+            while work.table[slot] != 0 {
+                let other = work.found[(work.table[slot] - 1).to_u64()]
+                if std.bytes.eq(t[other.lo..other.hi], s) {
+                    seen = true
+                    break
+                }
+                slot = (slot + 1) & (size - 1)
+            }
+            if !seen { work.table[slot] = (i + 1).to_u32() }
+        } else {
+            for k in 0..i {
+                let other = work.found[k]
+                if std.bytes.eq(t[other.lo..other.hi], s) {
+                    seen = true
+                    break
+                }
+            }
+        }
+        if seen { continue }
+        let secret = detect_secrets.model.Span { lo: at.lo.to_u32(), hi: at.hi.to_u32() }
+        hits.push(detect_secrets.model.Hit { line: line.to_u32(), plugin, secret })
+    }
+}
 
 /// `format_scan_result` when verification is off, such as `True  (4.5)`.
-pub fn Detectors.describe(d: Detectors, plugin: u32, secret: str) -> str { "True" }
+pub fn Detectors.describe(d: Detectors, plugin: u32, secret: str) -> str {
+    let rule = d.rules[plugin.to_u64()]
+    if rule != R_BASE64 && rule != R_HEX || secret.len() == 0 { return "True" }
+    let e = if rule == R_HEX { d.hex } else { d.b64 }
+    let (text, below) = rounded(entropy(e, secret), e.limit)
+    if below { "False ($text)" } else { "True  ($text)" }
+}
 
 /// The `secret_type` of a built-in plugin class, or `.None` for a name that isn't built in.
-pub fn secret_type(class_name: str) -> Option<view str> { .None }
+pub fn secret_type(class_name: str) -> Option<view str> {
+    let rule = rule_of(class_name)
+    if rule == CUSTOM { .None } else { .Some(names_of(rule).1) }
+}
 
 /// The class name for a built-in `secret_type`.
-pub fn class_name(secret_type: str) -> Option<view str> { .None }
+pub fn class_name(secret_type: str) -> Option<view str> {
+    for rule in 0..RULES {
+        let (class, kind) = names_of(rule)
+        if kind == secret_type { return .Some(class) }
+    }
+    .None
+}
 
 /// Built-in class names in the original's order (`--list-all-plugins`).
-pub fn class_names() -> Vec<str> { [] }
+pub fn class_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for rule in 0..RULES { out.push(names_of(rule).0.to_owned()) }
+    out
+}
 
 /// `determine_file_type`.
-pub fn file_type(filename: str) -> detect_secrets.model.FileType { .Other }
+pub fn file_type(filename: str) -> detect_secrets.model.FileType {
+    let name: [u8] = filename
+    let dot = std.bytes.rfind_byte(name, '.') ?? return .Other
+    let start = if std.bytes.rfind_byte(name, '/') is .Some(slash) { slash + 1 } else { 0 }
+    // `os.path.splitext` sees no extension in a name whose only dots come first.
+    while start < dot && name[start] == '.' { start += 1 }
+    if dot <= start { return .Other }
+    let extension: view str = filename[dot + 1..]
+    match extension {
+        "cls" => .Cls,
+        "example" => .Example,
+        "go" => .Go,
+        "java" => .Java,
+        "js" => .JavaScript,
+        "m" => .ObjectiveC,
+        "php" => .Php,
+        "py" | "pyi" => .Python,
+        "swift" => .Swift,
+        "tf" => .Terraform,
+        "yaml" | "yml" | "eyaml" => .Yaml,
+        "cs" => .CSharp,
+        "c" => .C,
+        "cpp" => .CPlusPlus,
+        "cnf" | "conf" | "cfg" | "cf" => .Config,
+        "ini" => .Ini,
+        "properties" => .Properties,
+        "toml" => .Toml,
+        _ => .Other,
+    }
+}
