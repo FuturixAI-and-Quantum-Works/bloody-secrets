@@ -57,6 +57,7 @@ priv fn keyword(t: [u8], kind: detect_secrets.model.FileType, mut out: Vec<At>) 
 priv fn value_after(t: [u8], p: After) -> At {
     // Only the C++ call pattern is case-sensitive.
     let fold = p != After.Assign
+    let tick = last_tick(t, p is .Semicolon)
     let i: u64 = 0
     while true {
         i = next_start(t, i, STEMS)
@@ -65,7 +66,7 @@ priv fn value_after(t: [u8], p: After) -> At {
             let end = stem(t, i, fold)
             if end != NONE {
                 let word_end = skip_word(t, end)
-                let found = after_word(t, word_end, p)
+                let found = after_word(t, word_end, p, tick)
                 if found.lo != NONE { return found }
                 i = word_end
                 continue
@@ -131,29 +132,43 @@ priv fn joined(t: [u8], at: u64, literal: [u8], fold: bool) -> u64 {
     word(t, if has(t, at, '_') { at + 1 } else { at }, literal, fold)
 }
 
-/// What pattern `p` captures when the word holding the keyword ends at `at`.
-priv fn after_word(t: [u8], at: u64, p: After) -> At {
+/// Instead of the last closing backtick: accept a value in backticks without looking for its end.
+priv const ANY_TICK: u64 = NONE
+
+/// Where the last backtick that can close a value is, or 0. Values in backticks may hold backticks, so
+/// without this each one with no end would search the rest of the line.
+priv fn last_tick(t: [u8], semicolon: bool) -> u64 {
+    let i = t.len()
+    while true {
+        i = std.bytes.rfind_byte(t[0..i], '`') ?? return 0
+        if i == 0 || closes(t, i, '`', semicolon) { return i }
+    }
+    0
+}
+
+/// What pattern `p` captures when the word holding the keyword ends at `at`. `tick` is `last_tick`.
+priv fn after_word(t: [u8], at: u64, p: After, tick: u64) -> At {
     match p {
         .ColonEqual => {
             let i = skip_space(t, closing(t, at))
-            if has(t, i, ':') && has(t, i + 1, '=') { value(t, skip_space(t, i + 2), false) } else { nowhere() }
+            if has(t, i, ':') && has(t, i + 1, '=') { value(t, skip_space(t, i + 2), false, tick) } else { nowhere() }
         }
         .Colon => {
             let i = closing(t, at)
-            if has(t, i, ':') { value(t, skip_space(t, i + 1), false) } else { nowhere() }
+            if has(t, i, ':') { value(t, skip_space(t, i + 1), false, tick) } else { nowhere() }
         }
         .ColonQuoted => {
             let i = closing(t, at)
-            if has(t, i, ':') { value(t, skip_space(t, i + 1), true) } else { nowhere() }
+            if has(t, i, ':') { value(t, skip_space(t, i + 1), true, tick) } else { nowhere() }
         }
-        .Equal => value(t, equals(t, skip_space(t, closing(t, at))), false),
-        .EqualQuoted => value(t, equals(t, skip_space(t, closing(t, at))), true),
+        .Equal => value(t, equals(t, skip_space(t, closing(t, at))), false, tick),
+        .EqualQuoted => value(t, equals(t, skip_space(t, closing(t, at))), true, tick),
         .Arrow => {
             let i = skip_space(t, closing(t, at))
             if !has(t, i, '=') { return nowhere() }
             i += 1
             if has(t, i, '>') { i += 1 }
-            value(t, skip_space(t, i), true)
+            value(t, skip_space(t, i), true, tick)
         }
         .EqualBrackets => {
             let i = at
@@ -167,7 +182,7 @@ priv fn after_word(t: [u8], at: u64, p: After) -> At {
             if signs == i || signs - i > 2 { return nowhere() }
             i = skip_space(t, signs)
             if has(t, i, '@') { i += 1 }
-            if has(t, i, '"') { value(t, i, true) } else { nowhere() }
+            if has(t, i, '"') { value(t, i, true, tick) } else { nowhere() }
         }
         .Assign => {
             let i = at
@@ -176,9 +191,9 @@ priv fn after_word(t: [u8], at: u64, p: After) -> At {
                 i = lit(t, i + width(t[i]), "assign")
                 if i == NONE || !has(t, i, '(') { return nowhere() }
             }
-            if has(t, i + 1, '"') { value(t, i + 1, true) } else { nowhere() }
+            if has(t, i + 1, '"') { value(t, i + 1, true, tick) } else { nowhere() }
         }
-        .Semicolon => before_semicolon(t, at),
+        .Semicolon => before_semicolon(t, at, tick),
         .Before => nowhere(),
     }
 }
@@ -215,10 +230,10 @@ priv fn equals(t: [u8], at: u64) -> u64 {
 }
 
 /// `QUOTE SECRET QUOTE` at `at`, or a bare `SECRET` unless `quoted`.
-priv fn value(t: [u8], at: u64, quoted: bool) -> At {
+priv fn value(t: [u8], at: u64, quoted: bool, tick: u64) -> At {
     if at >= t.len() { return nowhere() }
     if is(t[at], QUOTE) {
-        let end = secret_end(t, at + 1, t[at], false)
+        let end = secret_end(t, at + 1, t[at], false, tick)
         return if end == NONE { nowhere() } else { At { lo: at + 1, hi: end } }
     }
     if quoted || word_at(t, at) == 0 { return nowhere() }
@@ -231,8 +246,12 @@ priv fn value(t: [u8], at: u64, quoted: bool) -> At {
 priv fn quote_or_vtab(t: [u8], at: u64) -> u64 { std.bytes.find_byte3(t, at, t.len(), '"', '\'', 0x0b) }
 
 /// The end of the `SECRET` at `at` that `quote` closes, or `NONE`. A backtick may also be inside.
-priv fn secret_end(t: [u8], at: u64, quote: u8, semicolon: bool) -> u64 {
+priv fn secret_end(t: [u8], at: u64, quote: u8, semicolon: bool, tick: u64) -> u64 {
     if word_at(t, at) == 0 { return NONE }
+    if quote == '`' {
+        if tick == ANY_TICK { return at + 1 }
+        if tick <= at { return NONE }
+    }
     let stop = quote_or_vtab(t, at)
     if quote != '`' {
         return if closes(t, stop, quote, semicolon) { stop } else { NONE }
@@ -251,14 +270,14 @@ priv fn closes(t: [u8], at: u64, quote: u8, semicolon: bool) -> bool {
 }
 
 /// `[^\s]{0,50}?\s*` and a quoted `SECRET` with a semicolon.
-priv fn before_semicolon(t: [u8], at: u64) -> At {
+priv fn before_semicolon(t: [u8], at: u64, tick: u64) -> At {
     let i = at
     for _ in 0..51 {
         if i >= t.len() { break }
         let space = space_at(t, i)
         let q = if space > 0 { skip_space(t, i + space) } else { i }
         if has_class(t, q, QUOTE) {
-            let end = secret_end(t, q + 1, t[q], true)
+            let end = secret_end(t, q + 1, t[q], true, tick)
             if end != NONE { return At { lo: q + 1, hi: end } }
         }
         if space > 0 { break }
@@ -271,17 +290,21 @@ priv fn before_semicolon(t: [u8], at: u64) -> At {
 priv fn value_before(t: [u8]) -> At {
     // The last place its tail can match. Quotes after it are no use.
     let last = last_comparison(t)
+    // Likewise for values in backticks.
+    let tick = last
+    while tick > 0 && !(closes(t, tick, '`', false) && compared(t, tick + 1)) { tick -= 1 }
     let i: u64 = 0
     while i < last {
         let quote = t[i]
         i += 1
         if !is(quote, QUOTE) || word_at(t, i) == 0 { continue }
+        if quote == '`' && i >= tick { continue }
         let stop = quote_or_vtab(t, i)
         if quote != '`' {
             if closes(t, stop, quote, false) && compared(t, stop + 1) { return At { lo: i, hi: stop } }
             continue
         }
-        let end = if stop < last { stop } else { last }
+        let end = if stop < tick { stop } else { tick }
         while end > i {
             if closes(t, end, quote, false) && compared(t, end + 1) { return At { lo: i, hi: end } }
             end -= 1
@@ -323,9 +346,12 @@ priv fn keyword_near(t: [u8], at: u64, word_end: u64, kind: detect_secrets.model
         let p = all.list[n]
         if p is .Before {
             let i = at
-            while i > 0 && (is(t[i - 1], WORD | SPACE) || t[i - 1] >= 0x80) { i -= 1 }
+            // A long way back, stop looking and leave it to the exact pattern.
+            let least = if at > 200 { at - 200 } else { 0 }
+            while i > least && (is(t[i - 1], WORD | SPACE) || t[i - 1] >= 0x80) { i -= 1 }
+            if i == least && i > 0 { return true }
             if i >= 2 && (t[i - 1] == '=' || t[i - 1] == '!') && (t[i - 2] == '=' || t[i - 2] == '!') { return true }
-        } else if after_word(t, word_end, p).lo != NONE {
+        } else if after_word(t, word_end, p, ANY_TICK).lo != NONE {
             return true
         }
     }
