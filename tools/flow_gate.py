@@ -34,6 +34,7 @@ OLD = EDIT % (
     "b['exclude'] = {'files': 'nothing', 'lines': None}\ndel b['filters_used']\n"
     "b['plugins_used'] = [{'name': 'AWSKeyDetector'}, {'name': 'GitHubTokenDetector'}]")
 NEW = EDIT % "b['version'] = '9.0.0'"
+UNKNOWN = EDIT % "b['plugins_used'].append({'name': 'NopeDetector'})"
 MOVED = "sed -i '1i # first' a.py"
 GONE = 'echo nothing > a.py'
 # Repositories for `-C`: one is the root itself, the other is above it.
@@ -113,6 +114,9 @@ CASES = [
     scan('empty-baseline-file', '-n', *B, setup=(*START, ': > b.json')),
     scan('bad-exclude-lines', '-n', '--exclude-lines', '('),
     scan('keyword-runs-on', '-n', 'k.py', setup=(*START, "printf '%s\\n' \"dbPassW='4Z'\" \"passw='4Z'\" > k.py")),
+    scan('unknown-plugin', '-n', *B, 'clean.py', setup=(*BASE, UNKNOWN)),
+    scan('unknown-plugin-nothing-to-scan', '-n', *B, 'nope', setup=(*BASE, UNKNOWN)),
+    scan('unknown-plugin-allowlisted', '-n', '--only-allowlisted', *B, 'nope', setup=(*BASE, UNKNOWN)),
     scan('no-plugins-in-baseline', '-n', *B, setup=(*BASE, EDIT % "b['plugins_used'] = []")),
     scan('unverifiable', 'sub/b.py'),
     scan('unverifiable-clean', 'clean.py'),
