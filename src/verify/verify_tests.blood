@@ -61,11 +61,38 @@ test "values can't break out of curl's configuration" {
 
 test "a chunked body ends where Python's does" {
     let r = reply(200, "3;x=1\r\nabc\r\n2\r\nde\r\n0\r\n")
-    r.join_chunks()
+    r.join_chunks()?
     assert r.whole && std.bytes.eq(r.body, "abcde")
     let cut = reply(200, "3\r\nabc\r\n5\r\nde")
-    cut.join_chunks()
+    cut.join_chunks()?
     assert !cut.whole && std.bytes.eq(cut.body, "abc")
+    let bad = reply(200, "3\r\nabc\r\nzz\r\n\r\n")
+    bad.join_chunks()?
+    assert !bad.whole
+    // curl stops in each of these, and Python may find the end later.
+    for body in ["0x3\r\nabc\r\n0\r\n\r\n", "+3\r\nabc", " 3\r\nab", "3\r\nabcXY"] {
+        let odd = reply(200, body)
+        assert (try odd.join_chunks()) is .Err(_)
+    }
+}
+
+fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    add(mut out, s)
+    out
+}
+
+test "a body that curl and Python would end in different places is refused" {
+    for value in ["chunked\r\n folded", "chunked\r\n ", "\r\n chunked", "gzip, chunked", "chunkedx"] {
+        let r = reply(200, "")
+        r.headers = [Header { name: "Transfer-Encoding", value: bytes_of(value) }]
+        assert (try r.check_framing()) is .Err(_)
+    }
+    for value in ["Chunked", "identity", "x\r\n y", ""] {
+        let r = reply(200, "")
+        r.headers = [Header { name: "transfer-encoding", value: bytes_of(value) }]
+        r.check_framing()?
+    }
 }
 
 test ".netrc entries are found by host, or by default" {

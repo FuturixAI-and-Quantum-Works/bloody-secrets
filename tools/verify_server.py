@@ -8,6 +8,7 @@ import socket
 import ssl
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 HOSTS = [
@@ -40,13 +41,14 @@ def make_certificates(folder: Path) -> None:
 
 
 class Reply:
-    """What to do with one request. `fault` strikes before the request can arrive."""
+    """What to do with one request. `fault` strikes before the request can arrive. The bytes from `pause` on
+    come a little later, unless it is 0."""
 
-    def __init__(self, raw=b'', keep=False, fault='', polite=True):
-        self.raw, self.keep, self.fault, self.polite = raw, keep, fault, polite
+    def __init__(self, raw=b'', keep=False, fault='', polite=True, pause=0):
+        self.raw, self.keep, self.fault, self.polite, self.pause = raw, keep, fault, polite, pause
 
     def __repr__(self):
-        return f'Reply({self.raw[:300]!r}, keep={self.keep}, fault={self.fault!r}, polite={self.polite})'
+        return f'Reply({self.raw[:300]!r}, keep={self.keep}, fault={self.fault!r}, polite={self.polite}, pause={self.pause})'
 
 
 class Run:
@@ -183,7 +185,10 @@ class Server:
             })
             if reply.fault:
                 return
-            s.sendall(reply.raw)
+            if reply.pause:
+                s.sendall(reply.raw[:reply.pause])
+                time.sleep(0.03)
+            s.sendall(reply.raw[reply.pause:])
             if not reply.keep:
                 if secure and reply.polite:
                     s.unwrap()
