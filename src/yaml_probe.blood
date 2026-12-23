@@ -1,0 +1,67 @@
+/// Development tool for `tools/yaml_gate.py`: runs the YAML transformer over many documents.
+namespace detect_secrets.yaml_probe
+
+/// Args: INPUT [REPEAT]. INPUT is a sequence of `<length>\n<that many bytes of UTF-8>`. Prints one
+/// `<outcome> <line count>\n` per document and each line as `<length>\n<bytes>\n`. With REPEAT it
+/// prints nothing else but the time all documents took, that many times over.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try { run()? } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("yaml-probe: cannot read or write $path"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("yaml-probe: malformed input"); 1 }
+        std.Overflow { .. } => { std.sys.Stdio.eprintln("yaml-probe: malformed input"); 1 }
+    }
+}
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: yaml-probe INPUT [REPEAT]")
+        return 2
+    }
+    let data = std.sys.Fs.read(args[0])?
+    let docs: Vec<str> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        let size = std.num.parse_u64(std.text.from_utf8_slice(data[at..end])?)?
+        docs.push(std.text.from_utf8_slice(data[end + 1..end + 1 + size])?)
+        at = end + 1 + size
+    }
+    let lines = detect_secrets.model.Lines.new()
+    let out = std.bytes.Bytes.new()
+    if args.len() > 1 {
+        let start = std.perf.now_ns()
+        let total: u64 = 0
+        for _ in 0..std.num.parse_u64(args[1])? {
+            for doc in docs {
+                lines.clear()
+                let _ = detect_secrets.transform.yaml.parse_file(doc, mut lines)
+                total += lines.len()
+            }
+        }
+        out.push_str("${std.perf.now_ns() - start} ns, $total lines\n")
+    } else {
+        for doc in docs { report(doc, mut lines, mut out) }
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+fn report(doc: str, mut lines: detect_secrets.model.Lines, mut out: std.bytes.Bytes) {
+    lines.clear()
+    let name = match detect_secrets.transform.yaml.parse_file(doc, mut lines) {
+        .Lines(true) => "surrogates",
+        .Lines(_) => "lines",
+        .Refused => "refused",
+        .Crash => "crash",
+        .Endless => "endless",
+        .Unsupported => "unsupported",
+    }
+    out.push_str("$name ${lines.len()}\n")
+    for i in 0..lines.len() {
+        out.push_u64(lines.line(i).len())
+        out.push_byte('\n')
+        out.push_bytes(lines.line(i))
+        out.push_byte('\n')
+    }
+}
