@@ -3,7 +3,8 @@
 ///
 /// Three kinds of evidence are enough for all rules: a three-byte sequence the rule needs, a long
 /// run of one class of characters next to a quote, dot or colon, or the shape of an IP address.
-/// Lines sit back to back in the buffer, so evidence may span two lines. The checks on the line itself
+/// The buffer may hold line endings and trailing space that belong to no line, or lines may touch, so
+/// evidence may span two lines or lie between them. It is only ever extra: the checks on the line itself
 /// then refuse it.
 namespace detect_secrets.detect
 
@@ -220,7 +221,8 @@ priv fn sweep(
 ) {
     if lines.len() == 0 || d.on == 0 { return }
     let text = lines.bytes()
-    let place = Place { line: 0, lo: 0, hi: lines.line(0).len(), rules: 0, word_end: NONE }
+    let start = lines.start(0)
+    let place = Place { line: 0, lo: start, hi: start + lines.line(0).len(), rules: 0, word_end: NONE }
     let carry = Carry {}
     let at: u64 = 0
     let n = text.len()
@@ -254,14 +256,14 @@ priv fn follow(
         let at = base + rest.trailing_zeros()
         rest = rest ^ bit
         if at >= place.hi {
-            run_rules(d, lines, kind, place, mut work, mut hits)
-            place.rules = 0
-            place.word_end = NONE
-            while at >= place.hi {
-                place.line += 1
-                place.lo = place.hi
-                place.hi += lines.line(place.line).len()
+            let line = lines.line_at(at, place.line)
+            if line != place.line {
+                run_rules(d, lines, kind, place, mut work, mut hits)
+                let lo = lines.start(line)
+                place = Place { line, lo, hi: lo + lines.line(line).len(), rules: 0, word_end: NONE }
             }
+            // Between two lines, or after the last.
+            if at >= place.hi { continue }
         }
         let t = lines.line(place.line)
         let i = at - place.lo
