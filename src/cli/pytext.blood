@@ -28,13 +28,6 @@ priv fn digit_value(c: u32) -> Option<u8> {
     .None
 }
 
-/// `str.isspace` for one character.
-priv fn is_space(c: u32) -> bool {
-    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 0x85 || c == 0xa0 || c == 0x1680
-        || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f
-        || c == 0x3000
-}
-
 /// `repr(str)`.
 pub fn py_repr(text: str) -> str {
     let quote: str = if text.contains("'") && !text.contains("\"") { "\"" } else { "'" }
@@ -74,7 +67,7 @@ priv fn number_text(text: str) -> str {
     for c in text.chars() {
         if c < 127 {
             std.text.push_scalar(mut out, c)
-        } else if is_space(c) {
+        } else if detect_secrets.pytext.is_space(c) {
             out.push(" ")
         } else if digit_value(c) is .Some(d) {
             out.push_u64(d.to_u64())
@@ -155,10 +148,5 @@ pub fn py_float(text: str) -> Option<f64> {
 /// `text.splitlines()[0]`, or `.None` for empty text.
 pub fn first_line(text: str) -> Option<str> {
     if text.is_empty() { return .None }
-    for (at, c) in std.text.char_indices(text) {
-        if (c >= 10 && c <= 13) || (c >= 28 && c <= 30) || c == 0x85 || c == 0x2028 || c == 0x2029 {
-            return .Some(text[0..at].clone())
-        }
-    }
-    .Some(text.clone())
+    .Some(text[0..detect_secrets.pytext.next_line(text, 0).hi].clone())
 }

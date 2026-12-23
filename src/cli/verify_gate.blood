@@ -18,7 +18,7 @@ priv enum Policy {
 }
 
 priv fn policy(settings: detect_secrets.model.Settings) -> Policy {
-    let .Some(at) = position(settings.filters, VERIFICATION) else { return .Off }
+    let .Some(at) = detect_secrets.state.find_entry(settings.filters, detect_secrets.state.FILTER_VERIFICATION) else { return .Off }
     if option(settings.filters[at], "min_level") is .Some(.Int { digits }) && digits == "3" {
         .DropUnverified
     } else {
