@@ -126,6 +126,27 @@ def make_tree(rng: random.Random, base: Path) -> None:
             git(top, 'add', '.')
 
 
+def make_loops(rng: random.Random, base: Path) -> None:
+    """A small tree full of links to each other. Where they form a loop, the spelling of a path matters."""
+    top, outside = base / 'top', base / 'outside'
+    for folder in (top / 'a/b', outside / 'a'):
+        folder.mkdir(parents=True)
+        (folder / 'c.py').write_text('x')
+    folders = [top, top / 'a', top / 'a/b', outside]
+    links = [rng.choice(folders) / f'l{i}' for i in range(rng.randint(2, 6))]
+    for link in links:
+        target = rng.choice([*links, *links, *links, rng.choice(folders), top / 'a/b/c.py'])
+        if rng.random() < 0.2:
+            target = target / rng.choice(['..', 'b', 'l1', 'l2', '../l0', 'c.py'])
+        text = str(target)
+        if rng.random() < 0.6:
+            text = os.path.relpath(target.parent, link.parent) + '/' + target.name
+        link.symlink_to(rng.choice([text, text, './' + text if text[0] != '/' else text]))
+    if rng.random() < 0.7:
+        git(top, 'init', '-q')
+        git(top, 'add', '.')
+
+
 def places(base: Path):
     top = base / 'top'
     inner = [p for p in everything(top) if os.path.isdir(p) and os.access(p, os.X_OK | os.R_OK)]
@@ -176,7 +197,7 @@ def reference_list(cwd: Path, root: str, paths, all_files: bool):
         return names, log.read()
 
 
-def check_listing(probe: Path, trees: int, rng: random.Random, only: Path = None) -> bool:
+def check_listing(probe: Path, trees: int, rng: random.Random, only: Path = None, make=make_tree) -> bool:
     counts, bad = Counter(), 0
 
     def compare(cwd, root, paths, all_files):
@@ -227,7 +248,7 @@ def check_listing(probe: Path, trees: int, rng: random.Random, only: Path = None
         box = Path(tempfile.mkdtemp(prefix='engine-gate-')).resolve()
         base = box / 'x/y/z'
         base.mkdir(parents=True)
-        make_tree(rng, base)
+        make(rng, base)
         before = bad
         for _ in range(12):
             compare(*pick_case(rng, base))
@@ -238,7 +259,7 @@ def check_listing(probe: Path, trees: int, rng: random.Random, only: Path = None
         subprocess.run(['chmod', '-R', 'u+rwx', str(box)], check=True)
         shutil.rmtree(box)
     os.chdir(home)
-    print(f'listing: {bad} wrong; ' + ', '.join(f'{n} {k}' for k, n in counts.items()))
+    print(f'listing ({make.__name__}): {bad} wrong; ' + ', '.join(f'{n} {k}' for k, n in counts.items()))
     return not bad
 
 
@@ -449,6 +470,7 @@ def main() -> int:
         ok = check_scan(probe, [troubles, REF], f'hook+{broken}') and ok
     shutil.rmtree(troubles)
     ok = check_listing(probe, args.trees, rng, django) and ok
+    ok = check_listing(probe, args.trees * 2, rng, make=make_loops) and ok
     return 0 if ok else 1
 
 
