@@ -123,3 +123,19 @@ test "cookies keep the order of Python's tables, and a secure one stays off http
     assert std.bytes.eq(cookie_header(jar, "a.test", parse_url("https://a.test/x/")?, 0), "c=3; b=2")
     assert std.bytes.eq(cookie_header(jar, "a.test", parse_url("http://a.test/x/")?, 0), "b=2")
 }
+
+test "a redirect is prepared before the limit applies" {
+    let env = Environment { proxies: [], no_proxy: "", bypass: "", ca: "", logins: [] }
+    for (place, crashes) in [("/next", false), ("http://[::1", true)] {
+        let x = begin(Request { url: "https://a.test/" }, env, 0)?
+        x.redirects = MAX_REDIRECTS
+        let r = reply(302, "")
+        r.headers = [Header { name: "Location", value: bytes_of(place) }]
+        let end = try x.take(env, .Some(r))
+        if crashes { assert end is .Err(_) } else { assert end is .Ok(.Some(.Broken)) }
+    }
+}
+
+test "a proxy in brackets needs both of them" {
+    assert parse_proxy("http://[::1") is .None && parse_proxy("http://[::1]:3128") is .Some(_)
+}
