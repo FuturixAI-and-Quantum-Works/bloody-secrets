@@ -270,19 +270,24 @@ priv fn keep_tracked(
     all_links: bool, workers: u64,
 ) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let direct = place.base == top && !names.broken
+    let untracked: Vec<u64> = []
+    if direct {
+        let runs = if listed.len() < 512 { 1 } else { workers }
+        let parts = std.tasks.run_workers(runs) { i =>
+            find_untracked(listed, names, listed.len() * i / runs, listed.len() * (i + 1) / runs)
+        }
+        for part in parts { for i in part { untracked.push(i) } }
+        if untracked.is_empty() { return listed }
+    } else {
+        for i in 0..listed.len() { untracked.push(i) }
+    }
     let kept: Vec<str> = []
     let others: Vec<str> = []
-    let near: u64 = 0
+    let i: u64 = 0
     for name in move listed {
-        let at = if direct { names.find(name, near) } else { Option<u64>.None }
-        if at is .Some(i) {
-            near = i + 1
-            kept.push(name)
-        } else {
-            others.push(name)
-        }
+        if others.len() < untracked.len() && untracked[others.len()] == i { others.push(name) } else { kept.push(name) }
+        i += 1
     }
-    if others.len() == 0 { return kept }
     let named: Set<str> = Set.new()
     if direct && all_links {
         for link in links {
@@ -311,6 +316,16 @@ priv fn keep_tracked(
         }
     }
     kept
+}
+
+/// Which of `listed[from..to]` git doesn't track by the same name.
+priv fn find_untracked(listed: Vec<str>, names: detect_secrets.git.Tracked, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let near: u64 = 0
+    for i in from..to {
+        if names.find(listed[i], near) is .Some(at) { near = at + 1 } else { out.push(i) }
+    }
+    out
 }
 
 /// The `realpath` of every tracked path.
