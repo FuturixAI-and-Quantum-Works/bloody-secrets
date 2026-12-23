@@ -1,0 +1,19 @@
+namespace detect_secrets.pystr
+
+test "file names that aren't UTF-8 round-trip" {
+    let name = b"a\xff\xe9.py"
+    let text = from_os(name)
+    assert unit(text, 1).c == 0xdcff
+    assert std.bytes.eq(to_os(text) ?? [], name)
+    let lone = Text.new()
+    lone.push(0xd800)
+    assert to_os(lone.to_str()).is_none()
+}
+
+test "surrogates sort below U+E000" {
+    let lone = Text.new()
+    lone.push(0xdfff)
+    assert cmp(lone.to_str(), "\u{e000}") == .Less
+    assert cmp(lone.to_str(), "\u{d7ff}") == .Greater
+    assert cmp("a", "ab") == .Less && cmp("\u{ffff}", "\u{10000}") == .Less
+}

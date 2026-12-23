@@ -175,14 +175,18 @@ pub fn format(
 
 /// What the hook saves over a baseline whose version isn't the current one: `old_text` with new
 /// `results`, upgraded. Every other key stays, `generated_at` included. The settings in effect are
-/// not written.
+/// not written. The original empties the file before a `RecursionError` here.
 pub fn update_old(old_text: str, secrets: Collection) -> detect_secrets.pyjson.Value fails { Error } {
     let .Dict(pairs) = read_json(old_text)? else { fail crash("TypeError: the baseline is not a mapping") }
     detect_secrets.pyjson.set_key(mut pairs, "results", secrets.json())
     let baseline: detect_secrets.pyjson.Value = .Dict(pairs)
     upgrade(mut baseline)?
+    if baseline.depth() > MAX_SAVED_DEPTH { fail crash("RecursionError: maximum recursion depth exceeded") }
     baseline
 }
+
+/// `json.dumps` raises `RecursionError` in the hook when a baseline nests deeper than this.
+const MAX_SAVED_DEPTH: u64 = 994
 
 /// `json.dumps(baseline, indent=2) + '\n'`: the bytes of a baseline file.
 pub fn to_file(baseline: detect_secrets.pyjson.Value) -> str {

@@ -48,7 +48,7 @@ pub fn parse(text: str) -> Value fails { Bad } {
     if s.starts_with("\u{feff}") { fail Bad { at: 0 } }
     let at = skip_space(s, 0)
     let scratch = detect_secrets.pystr.Text.new()
-    let value = parse_value(text, s, mut at, 0, mut scratch)?
+    let value = parse_value(text, s, mut at, mut scratch)?
     at = skip_space(s, at)
     if at < s.len() { fail Bad { at } }
     value
@@ -61,15 +61,65 @@ fn skip_space(s: [u8], from: u64) -> u64 {
     at
 }
 
-fn parse_value(text: str, s: [u8], mut at: u64, depth: u64, mut scratch: detect_secrets.pystr.Text) -> Value fails { Bad } {
-    if at >= s.len() { fail Bad { at } }
-    let c = s[at]
+/// A list or dict whose end hasn't been read yet.
+priv struct Open {
+    is_dict: bool,
+    items: Vec<Value> = [],
+    pairs: Vec<Pair> = [],
+    seen: Slots,
+    /// The key that the next value belongs to.
+    key: str = "",
+}
+
+/// Keeps open lists and dicts in a `Vec`, because input may nest them deeper than the stack allows.
+fn parse_value(text: str, s: [u8], mut at: u64, mut scratch: detect_secrets.pystr.Text) -> Value fails { Bad } {
+    let stack: Vec<Open> = []
+    while true {
+        if at >= s.len() { fail Bad { at } }
+        let c = s[at]
+        let value: Value = .Null
+        if c == '{' || c == '[' {
+            if stack.len() >= MAX_DEPTH { fail Bad { at, kind: .TooDeep } }
+            let is_dict = c == '{'
+            at = skip_space(s, at + 1)
+            if at >= s.len() || s[at] != c + 2 {
+                let open = Open { is_dict, seen: Slots.new() }
+                if is_dict { open.key = parse_key(text, s, mut at, mut scratch)? }
+                stack.push(open)
+                continue
+            }
+            at += 1
+            value = if is_dict { .Dict([]) } else { .List([]) }
+        } else {
+            value = parse_scalar(text, s, mut at, c, mut scratch)?
+        }
+        // Hand the value to what it is in, closing everything that ends here.
+        while true {
+            if stack.len() == 0 { return value }
+            let top = stack.len() - 1
+            let is_dict = stack[top].is_dict
+            if is_dict { put_pair(mut stack[top], value) } else { stack[top].items.push(value) }
+            at = skip_space(s, at)
+            let c = if at < s.len() { s[at] } else { 0 }
+            if c == ',' {
+                at = skip_space(s, at + 1)
+                if is_dict { stack[top].key = parse_key(text, s, mut at, mut scratch)? }
+                break
+            }
+            if c != (if is_dict { '}' } else { ']' }) { fail Bad { at } }
+            at += 1
+            value = if is_dict { .Dict(std.mem.take(mut stack[top].pairs)) } else { .List(std.mem.take(mut stack[top].items)) }
+            stack.truncate(top)
+        }
+    }
+    fail Bad { at }
+}
+
+fn parse_scalar(text: str, s: [u8], mut at: u64, c: u8, mut scratch: detect_secrets.pystr.Text) -> Value fails { Bad } {
     if c == '"' {
         at += 1
         return .Text(parse_text(text, s, mut at, mut scratch)?)
     }
-    if c == '{' { return parse_dict(text, s, mut at, depth, mut scratch)? }
-    if c == '[' { return parse_list(text, s, mut at, depth, mut scratch)? }
     if c == '-' || (c >= '0' && c <= '9') { return parse_number(text, s, mut at)? }
     if c == 'n' && word(s, mut at, "null") { return .Null }
     if c == 't' && word(s, mut at, "true") { return .Bool(true) }
@@ -79,63 +129,33 @@ fn parse_value(text: str, s: [u8], mut at: u64, depth: u64, mut scratch: detect_
     fail Bad { at }
 }
 
+/// Reads a key and its colon, and stops at the value.
+fn parse_key(text: str, s: [u8], mut at: u64, mut scratch: detect_secrets.pystr.Text) -> str fails { Bad } {
+    if at >= s.len() || s[at] != '"' { fail Bad { at } }
+    at += 1
+    let key = parse_text(text, s, mut at, mut scratch)?
+    at = skip_space(s, at)
+    if at >= s.len() || s[at] != ':' { fail Bad { at } }
+    at = skip_space(s, at + 1)
+    key
+}
+
+/// A repeated key keeps its first place and takes the last value.
+fn put_pair(mut open: Open, move value: Value) {
+    let key = std.mem.take(mut open.key)
+    let hash = hash_of(key)
+    if open.seen.find(hash, { i => open.pairs[i].key == key }) is .Some(i) {
+        open.pairs[i].value = value
+    } else {
+        open.seen.push(hash)
+        open.pairs.push(Pair { key, value })
+    }
+}
+
 fn word(s: [u8], mut at: u64, want: str) -> bool {
     if !s[at..s.len()].starts_with(want) { return false }
     at += want.len()
     true
-}
-
-fn parse_dict(text: str, s: [u8], mut at: u64, depth: u64, mut scratch: detect_secrets.pystr.Text) -> Value fails { Bad } {
-    if depth >= MAX_DEPTH { fail Bad { at, kind: .TooDeep } }
-    let pairs: Vec<Pair> = []
-    let seen = Slots.new()
-    at = skip_space(s, at + 1)
-    if at < s.len() && s[at] == '}' {
-        at += 1
-        return .Dict(pairs)
-    }
-    while true {
-        if at >= s.len() || s[at] != '"' { fail Bad { at } }
-        at += 1
-        let key = parse_text(text, s, mut at, mut scratch)?
-        at = skip_space(s, at)
-        if at >= s.len() || s[at] != ':' { fail Bad { at } }
-        at = skip_space(s, at + 1)
-        let value = parse_value(text, s, mut at, depth + 1, mut scratch)?
-        // A repeated key keeps its first place and takes the last value.
-        let hash = hash_of(key)
-        if seen.find(hash, { i => pairs[i].key == key }) is .Some(i) {
-            pairs[i].value = value
-        } else {
-            seen.push(hash)
-            pairs.push(Pair { key, value })
-        }
-        at = skip_space(s, at)
-        if at < s.len() && s[at] == '}' { break }
-        if at >= s.len() || s[at] != ',' { fail Bad { at } }
-        at = skip_space(s, at + 1)
-    }
-    at += 1
-    .Dict(pairs)
-}
-
-fn parse_list(text: str, s: [u8], mut at: u64, depth: u64, mut scratch: detect_secrets.pystr.Text) -> Value fails { Bad } {
-    if depth >= MAX_DEPTH { fail Bad { at, kind: .TooDeep } }
-    let items: Vec<Value> = []
-    at = skip_space(s, at + 1)
-    if at < s.len() && s[at] == ']' {
-        at += 1
-        return .List(items)
-    }
-    while true {
-        items.push(parse_value(text, s, mut at, depth + 1, mut scratch)?)
-        at = skip_space(s, at)
-        if at < s.len() && s[at] == ']' { break }
-        if at >= s.len() || s[at] != ',' { fail Bad { at } }
-        at = skip_space(s, at + 1)
-    }
-    at += 1
-    .List(items)
 }
 
 fn digits_end(s: [u8], from: u64) -> u64 {

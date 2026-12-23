@@ -130,8 +130,13 @@ pub fn configure_plugins(mut s: detect_secrets.model.Settings, config: detect_se
     }
 }
 
+/// The original copies `filters_used` with `deepcopy`, which raises `RecursionError` when it nests
+/// deeper than this.
+const MAX_FILTER_DEPTH: u64 = 496
+
 /// `Settings.configure_filters`: replaces all filters except `DEFAULT_FILTERS`.
 pub fn configure_filters(mut s: detect_secrets.model.Settings, config: detect_secrets.pyjson.Value) fails { Error } {
+    if config.depth() > MAX_FILTER_DEPTH { fail crash("RecursionError: maximum recursion depth exceeded") }
     s.filters.clear()
     for path in DEFAULT_FILTERS { s.filters.push(detect_secrets.model.Entry { name: path.clone() }) }
     let .Some(items) = iterate(config)? else { return }

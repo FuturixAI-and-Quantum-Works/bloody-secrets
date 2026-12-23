@@ -1,0 +1,35 @@
+namespace detect_secrets.pyjson
+
+fn round_trip(text: str) -> str {
+    let parsed = try parse(text)
+    match parsed {
+        .Ok(v) => dumps(v, 2, false),
+        .Err(e) => "${e.kind} ${e.at}",
+    }
+}
+
+test "a repeated key keeps its place and takes the last value" {
+    assert round_trip("{\"a\":1,\"b\":2,\"a\":3.0}") == "{\n  \"a\": 3.0,\n  \"b\": 2\n}"
+    assert round_trip("[[],{},[-0]]") == "[\n  [],\n  {},\n  [\n    0\n  ]\n]"
+}
+
+test "text is written as ASCII and lone surrogates survive" {
+    assert round_trip("\"\u{1f511}\u{7f}\\ud800\\u0041\"") == "\"\\ud83d\\udd11\\u007f\\ud800A\""
+    assert round_trip("\"\u{10ffff}\u{10ffff}\u{100001}\"") == "\"\\udbff\\udfff\\udbff\\udfff\\udbc0\\udc01\""
+}
+
+test "refusals name the exception and its position" {
+    assert round_trip("[1,]") == "BadKind.Syntax 3"
+    assert round_trip("\"\\u+123\"") == "BadKind.Syntax 2"
+    assert round_trip("\"\t\"") == "BadKind.Syntax 1"
+    assert round_trip("\u{feff}1") == "BadKind.Syntax 0"
+    assert round_trip("9".repeat(4301)) == "BadKind.TooManyDigits 0"
+    assert round_trip("[".repeat(20000)) == "BadKind.TooDeep 9997"
+}
+
+test "floats look like repr" {
+    assert float_repr(4.5) == "4.5" && float_repr(3.0) == "3.0"
+    assert float_repr(1e16) == "1e+16" && float_repr(1e15) == "1000000000000000.0"
+    assert float_repr(0.00001) == "1e-05" && float_repr(0.0001) == "0.0001"
+    assert round_trip("[1e999,-1e999,NaN]") == "[\n  Infinity,\n  -Infinity,\n  NaN\n]"
+}
