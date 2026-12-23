@@ -3,7 +3,7 @@ namespace detect_secrets.state_probe
 
 /// Args: MODE FILE. FILE has one case per line, with fields as hex separated by tabs. Prints one
 /// line per case, or for `format` the bytes themselves.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, detect_secrets.state.Error } {
     let args = std.os.args()
     let text = std.sys.Fs.read_text(args[1])?
     let out = std.bytes.Bytes.new()
@@ -17,7 +17,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
             options(unhex(row)?, mut out)
         } else if args[0] == "sets" {
             let f = row.split("\t")
-            sets(unhex(f[0])?, unhex(f[1])?, names(unhex(f[2])?), names(unhex(f[3])?), mut out)
+            sets(unhex(f[0])?, unhex(f[1])?, names(unhex(f[2])?), names(unhex(f[3])?), mut out)?
         } else if args[0] == "float" {
             let bits: u64 = 0
             for c in std.enc.hex_decode_vec(row)? { bits = (bits << 8) | c.to_u64() }
@@ -72,6 +72,7 @@ fn push_json(v: detect_secrets.pyjson.Value, sort_keys: bool, mut out: std.bytes
 }
 
 /// A name no file can have, where Python raises `UnicodeEncodeError`.
+@derive(Copy)
 struct NoSuchName { at: u64 }
 
 fn read_named(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, NoSuchName } {
@@ -166,11 +167,8 @@ fn names(json: str) -> Vec<str> {
     out
 }
 
-fn collection(json: str) -> detect_secrets.state.Collection {
-    try { detect_secrets.state.load_results(detect_secrets.pyjson.parse(json)?)? } catch {
-        detect_secrets.pyjson.Bad { .. } => detect_secrets.state.Collection.new()
-        _ => detect_secrets.state.Collection.new()
-    }
+fn collection(json: str) -> detect_secrets.state.Collection fails { detect_secrets.state.Error } {
+    detect_secrets.state.load_results(detect_secrets.state.read_json(json)?)?
 }
 
 /// Results, every file name, and the counts.
@@ -182,22 +180,22 @@ fn push_collection(c: detect_secrets.state.Collection, mut out: std.bytes.Bytes)
     out.push_str("${c.len()} ${c.is_empty()} ")
 }
 
-fn sets(a: str, b: str, filelist: Vec<str>, existing: Vec<str>, mut out: std.bytes.Bytes) {
-    let left = collection(a)
-    let right = collection(b)
+fn sets(a: str, b: str, filelist: Vec<str>, existing: Vec<str>, mut out: std.bytes.Bytes) fails { detect_secrets.state.Error } {
+    let left = collection(a)?
+    let right = collection(b)?
     push_collection(left, mut out)
     push_collection(left.minus(right), mut out)
     out.push_str("${left.exactly_equals(right)} ${right.exactly_equals(left)} ")
 
-    let merged = collection(a)
+    let merged = collection(a)?
     merged.merge(right)
     push_collection(merged, mut out)
 
-    let bare = collection(a)
+    let bare = collection(a)?
     bare.trim(.None, filelist, { name => existing.contains(name) })
     push_collection(bare, mut out)
 
-    let trimmed = collection(a)
+    let trimmed = collection(a)?
     trimmed.trim(.Some(right), filelist, { _ => false })
     push_collection(trimmed, mut out)
     out.push_str("${trimmed.exactly_equals(left)}")

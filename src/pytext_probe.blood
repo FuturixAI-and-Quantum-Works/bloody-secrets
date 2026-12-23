@@ -22,7 +22,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
         }
         out.push_byte('\n')
     }
-    let spaces: u64 = 0
     for c in 0..0x110000 {
         if detect_secrets.pytext.is_space(c.to_u32()) { out.push_str("$c ") }
     }

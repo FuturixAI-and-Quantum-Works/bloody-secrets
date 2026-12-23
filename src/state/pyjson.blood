@@ -140,14 +140,28 @@ fn parse_key(text: str, s: [u8], mut at: u64, mut scratch: detect_secrets.pystr.
     key
 }
 
+/// Up to this many pairs, comparing keys one by one beats hashing them.
+const FEW_PAIRS: u64 = 8
+
 /// A repeated key keeps its first place and takes the last value.
 fn put_pair(mut open: Open, move value: Value) {
     let key = std.mem.take(mut open.key)
-    let hash = hash_of(key)
-    if open.seen.find(hash, { i => open.pairs[i].key == key }) is .Some(i) {
+    let n = open.pairs.len()
+    let found: Option<u64> = .None
+    if n <= FEW_PAIRS {
+        found = find_key(open.pairs, key)
+        if n == FEW_PAIRS && found.is_none() {
+            for p in open.pairs { open.seen.push(hash_of(p.key)) }
+            open.seen.push(hash_of(key))
+        }
+    } else {
+        let hash = hash_of(key)
+        found = open.seen.find(hash, { i => open.pairs[i].key == key })
+        if found.is_none() { open.seen.push(hash) }
+    }
+    if found is .Some(i) {
         open.pairs[i].value = value
     } else {
-        open.seen.push(hash)
         open.pairs.push(Pair { key, value })
     }
 }
