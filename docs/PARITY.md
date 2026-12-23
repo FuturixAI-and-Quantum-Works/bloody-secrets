@@ -60,6 +60,17 @@ Each of these was measured, not guessed.
 - An invalid `!!binary` value or an unknown tag is an ordinary parsing error, so the raw lines are
   scanned.
 
+### Detectors
+
+- **A finding isn't always the whole token.** GitHub and main GitLab tokens give only the prefix
+  (`ghp`, `glpat`), `glcbt-` tokens without a partition give an empty secret, and JWTs never include
+  the signature. Hashes in baselines depend on this.
+- `172.16x` and `172.2xx` addresses count as private, although they aren't.
+- Long s and the Kelvin sign match `s` and `k` in rules that ignore case.
+- Entropy needs glibc's exact `log`. Blood's `ln` can differ in the last bit, so `src/detect` has its own.
+- `int()` refuses more than 4,300 digits, which affects hex entropy and numbers in JWTs.
+- A JWT whose JSON nests 9,988 levels crashes the original.
+
 ### Settings and baselines
 
 - `--force-use-all-plugins` also puts the filters back to their defaults.
