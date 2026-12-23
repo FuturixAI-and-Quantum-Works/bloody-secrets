@@ -135,6 +135,18 @@ test "a line may hold line breaks" {
     assert shown(d, lines, false) == "1 IPPublicDetector=9.9.9.9\n2 IPPublicDetector=8.8.8.8\n3 IPPublicDetector=7.7.7.7\n"
 }
 
+test "a keyword may run into the start of another" {
+    let d = Detectors.new(all_plugins())?
+    for name in ["dbpassw", "db_passwo", "keypassworld", "database_passW", "key_passwdx", "db_pass_key"] {
+        let lines = detect_secrets.model.Lines.new()
+        lines.push("$name = 'x'")
+        assert shown(d, lines, false) == "0 KeywordDetector=x\n"
+    }
+    let lines = detect_secrets.model.Lines.new()
+    lines.push("passw = 'x'")
+    assert shown(d, lines, false) == ""
+}
+
 test "equal secrets on a line count once" {
     let d = Detectors.new(all_plugins())?
     let lines = detect_secrets.model.Lines.new()

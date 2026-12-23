@@ -352,8 +352,10 @@ priv fn trigram(t: [u8], i: u64, kind: detect_secrets.model.FileType, open: u32,
         let end = i + 4
         if has_ic(t, end, 'w') {
             if has_ic(t, end + 1, 'd') { return named(t, i, end + 2, kind, open, mut word_end) }
-            if lit_ic(t, end, "word") == NONE { return 0 }
-            return assignment(t, end + 4) | named(t, i, end + 4, kind, open, mut word_end)
+            if lit_ic(t, end, "word") != NONE {
+                return assignment(t, end + 4) | named(t, i, end + 4, kind, open, mut word_end)
+            }
+            // `db_passw` still holds `db_pass`.
         }
         return assignment(t, end) | if after_any(t, i, "bey") { named(t, i, end, kind, open, mut word_end) } else { 0 }
     }

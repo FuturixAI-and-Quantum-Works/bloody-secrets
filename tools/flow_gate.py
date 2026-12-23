@@ -111,6 +111,7 @@ CASES = [
     scan('update-labelled', '-n', *B, setup=(*BASE, EDIT % "b['results']['sub/b.py'][0]['is_secret'] = False")),
     scan('empty-baseline-file', '-n', *B, setup=(*START, ': > b.json')),
     scan('bad-exclude-lines', '-n', '--exclude-lines', '('),
+    scan('keyword-runs-on', '-n', 'k.py', setup=(*START, "printf '%s\\n' \"dbPassW='4Z'\" \"passw='4Z'\" > k.py")),
     scan('no-plugins-in-baseline', '-n', *B, setup=(*BASE, EDIT % "b['plugins_used'] = []")),
     scan('unverifiable', 'sub/b.py'),
     scan('unverifiable-clean', 'clean.py'),
