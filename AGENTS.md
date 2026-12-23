@@ -14,3 +14,4 @@
   Commit in small steps. Stay inside the folders you own; ask before changing a shared type.
 - Test tokens must be ones upstream already publishes, or be built at run time, so that GitHub's own
   secret scanning stays quiet.
+- Run one `blood build` at a time in a worktree. A newer build cancels an older one.

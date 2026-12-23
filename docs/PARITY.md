@@ -47,6 +47,38 @@ Each of these was measured, not guessed.
 - **`-n` matters.** Without it, upstream sends what it finds to AWS, Slack, Stripe and others to
   check it. The harness points both programs at a closed proxy port.
 
+### INI
+
+- **One key that can't be found drops every later line of the file**, for example after a tab before
+  `=`. A successful but empty result is common, and then the raw lines are scanned.
+
+### YAML
+
+- **Ordinary YAML can crash the original**, and the whole scan with it: `a: 2001-02-30`, `!!int x`,
+  `!!bool x`, `!!str [a]`, or a list item containing the text `__line__`. The port stops too.
+- **`&a [*a]` never finishes** in the original. The port fails with a message that names the file.
+- An invalid `!!binary` value or an unknown tag is an ordinary parsing error, so the raw lines are
+  scanned.
+
+### Settings and baselines
+
+- `--force-use-all-plugins` also puts the filters back to their defaults.
+- A value of `0` for `--gibberish-limit`, `--base64-limit` or `--hex-limit` is ignored.
+- Worker processes turn `is_invalid_file` and `is_non_text_file` back on, even if they are disabled,
+  unless exactly one file is scanned.
+- When a baseline has another version, the hook saves the old file with new results. Unknown keys and
+  `generated_at` stay.
+
+## Known gaps
+
+The port reports each of these. It never passes them off as "no secrets", except where noted.
+
+- Baselines with secret fields of unusual types, or plugin and filter names that aren't text.
+- Non-empty `custom_plugin_paths` in baselines older than 1.0.
+- YAML mappings that set their own `__line__`, `__value__` and `__original_key__` to unusual values.
+- **Not reported:** in YAML nested 321 to 323 levels deep, Python's recursion limit depends on the
+  exact call path, so the port may crash where the original doesn't, or the other way round.
+
 ## Not covered yet
 
 - Successful verification, which needs a fake server
