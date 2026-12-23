@@ -61,6 +61,8 @@ pub enum Stop {
     Rejected { message: str },
     /// The original ends with a traceback. `message` starts with the exception's class.
     Crash { message: str },
+    /// Custom Python code ended the program with this status.
+    Exit { status: u8 },
     /// Something this port can't do yet.
     NotPorted { message: str },
 }

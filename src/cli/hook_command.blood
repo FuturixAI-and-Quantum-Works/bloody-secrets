@@ -8,7 +8,8 @@ priv const UPDATED: u8 = 3
 
 priv fn hook_command(p: Prepared) -> u8
 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
+    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio,
+    std.tasks.Tasks,
 } fails { Stop, std.sys.IoError } {
     // A baseline without secrets counts as no baseline.
     let known: Option<Known> = if p.baseline is .Some(b) && b.secrets.len() > 0 { .Some(b.clone()) } else { .None }
@@ -17,7 +18,7 @@ needs {
     let Found { secrets: found, .. } = scan(p, Job { how: .OneByOne, files: p.options.paths.clone() })?
     let fresh = if known is .Some(b) { found.minus(b.secrets) } else { found.clone() }
     if fresh.len() > 0 {
-        let out = if p.options.json { report(fresh, p.settings, false) } else { diagnostics(fresh)? }
+        let out = if p.options.json { report(fresh, recorded(p, p.settings)?, false) } else { diagnostics(fresh)? }
         std.sys.Stdio.write_out(out)?
         return REFUSED
     }
@@ -27,7 +28,7 @@ needs {
     kept.trim(.Some(found), p.options.paths, { path => path_exists(path) })
     let outdated = old.version != detect_secrets.VERSION
     if !outdated && kept.exactly_equals(old.secrets) { return 0 }
-    let text = if outdated { upgraded(old.filename, kept)? } else { report(kept, p.settings, false) }
+    let text = if outdated { upgraded(old.filename, kept)? } else { report(kept, recorded(p, p.settings)?, false) }
     overwrite(old.filename, text)?
     std.sys.Stdio.write_out(
         "The baseline file was updated.\nProbably to keep line numbers of secrets up-to-date.\nPlease `git add ${old.filename}`, thank you.\n\n\n",

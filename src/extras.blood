@@ -3,7 +3,8 @@ namespace detect_secrets.extras
 
 /// Runs `detect-secrets`.
 pub fn main() -> u8
-needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty }
-fails { std.sys.IoError } {
+needs {
+    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Tty,
+} fails { std.sys.IoError } {
     provide { std.tasks.PoolTasks } { detect_secrets.start(.Main, .Extras)? }
 }

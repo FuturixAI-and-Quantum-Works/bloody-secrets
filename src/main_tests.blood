@@ -2,8 +2,8 @@ namespace detect_secrets.cli
 
 test "--version prints the upstream version" {
     provide {
-        std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
-        std.sys.Tty.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks,
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Tty.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys,
     } {
         assert run(.Main, .Plain, ["--version"])? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "1.5.0\n"
@@ -12,8 +12,9 @@ test "--version prints the upstream version" {
 
 test "an unported command line is reported, not guessed at" {
     provide {
-        std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
-        std.sys.Tty.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks,
+        std.sys.SystemEnv, std.sys.Env.Overlay(std.sys.EnvPatch.new().set(detect_secrets.python.INTERPRETER_VARIABLE, "/none")?),
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Tty.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys,
     } {
         assert run(.Main, .Plain, ["scan", "-n", "-f", "a.b"])? == NOT_PORTED
         assert std.sys.Stdio.Capture.stdout_text()? == ""

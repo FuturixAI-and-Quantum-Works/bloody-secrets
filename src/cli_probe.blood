@@ -8,7 +8,9 @@ namespace detect_secrets.cli_probe
 /// `fill WIDTH TEXT FIRST REST`, `int TEXT`, `float TEXT`, `repr TEXT` and `line TEXT`.
 /// Prints one JSON value per case.
 pub fn main() -> u8
-needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, std.Malformed } {
+needs {
+    std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Tty,
+} fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     if args.len() != 1 {
         std.sys.Stdio.eprintln("usage: cli-probe CASES")
@@ -32,7 +34,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { std.sys.Io
         let words = fields.slice(4, fields.len())
         // `run` makes the same choice before it reads anything.
         if program == .Main && words.is_empty() { words.push("--help") }
-        provide { std.sys.Env.Overlay(move patch), std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Overlay(move patch), std.sys.Stdio.Capture, std.tasks.PoolTasks } {
             let start = detect_secrets.cli.ready(program, profile, words)?
             let status: u8 = if start is .Ended(code) { code } else { 0 }
             out.push_str("[$status,")
@@ -40,7 +42,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { std.sys.Io
             out.push_byte(',')
             std.json.push_str(mut out, std.sys.Stdio.Capture.stderr_text()?)
             out.push_byte(',')
-            if start is .Ready(p) { prepared(p, mut out) } else { out.push_str("null") }
+            if start is .Ready(p) { prepared(p, mut out); p.end() } else { out.push_str("null") }
             out.push_str("]\n")
         }
     }

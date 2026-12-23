@@ -29,9 +29,11 @@ priv struct Found {
 
 /// Scans, then applies the verification policy.
 priv fn scan(p: Prepared, job: Job) -> Found
-needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
+needs {
+    std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio, std.tasks.Tasks,
+} fails { Stop, std.sys.IoError } {
     // Python loads the plugins and compiles the patterns when the first file needs them.
-    if job.files.is_empty() { return Found { secrets: detect_secrets.state.Collection.new() } }
+    if job.files.is_empty() && p.python.is_none() { return Found { secrets: detect_secrets.state.Collection.new() } }
     let settings = p.settings.clone()
     let inputs = p.inputs.clone()
     if job.how == .Together && job.files.len() != 1 {
@@ -43,6 +45,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stop, 
         }
     }
     if job.how == .Allowlisted { let _ = detect_secrets.state.remove_entry(mut settings.filters, ALLOWLIST) }
+    if p.python is .Some(python) { return scan_custom(python, p, settings, inputs, job)? }
     let scanner = scanner_for(settings, inputs)?
     scanner.log = log_for(p.options.verbose, settings, inputs)?
     let Found { secrets, reached } = look(scanner, job)?
