@@ -2,7 +2,8 @@
 
 The reference is Yelp/detect-secrets at `5e141933` (1.5.0 plus 50 commits) on Python 3.12.3, the
 version Ubuntu 24.04 ships. The exact release matters: newer ones print `(choose from scan, audit)`
-where 3.12.3 prints `(choose from 'scan', 'audit')`. It lives in `../detect-secrets` and must stay unmodified; the tools check that.
+where 3.12.3 prints `(choose from 'scan', 'audit')`. The reference lives in `../detect-secrets` and
+must stay unmodified; the tools check both.
 
 `tools/cases.py` lists the command lines. For each one, `tools/parity.py` compares exit status,
 stdout, stderr and every changed file. To claim a behaviour works, add a case for it.
@@ -72,6 +73,24 @@ Each of these was measured, not guessed.
 - `int()` refuses more than 4,300 digits, which affects hex entropy and numbers in JWTs.
 - A JWT whose JSON nests 9,988 levels crashes the original.
 
+### Filters and regular expressions
+
+- **Merging the gibberish model again changes its scores.** The original does that once per
+  configuration and once more in every worker, so a file can score differently alone than in a scan of
+  several files. `tools/gibberish_rounds.py` checks every flow.
+- Gibberish scores need Python 3.12's corrected `sum` and glibc's exact `log`.
+- An empty word list crashes the original the first time the filter runs.
+- With IGNORECASE, a class such as `[𐐀x]` doesn't match `𐐀` itself, and `(?a:\W)` at the start of a
+  pattern can't match a letter outside ASCII. `\B` never matches an empty string.
+
+### Files
+
+- One file and several files follow different rules for the names in the output, and with `-C` for
+  `is_invalid_file` too.
+- `--string` ignores `--exclude-lines` and the indirect-reference filter.
+- Names that git prints in quotes never match a file, so those files are skipped without
+  `--all-files`.
+
 ### Settings and baselines
 
 - `--force-use-all-plugins` also puts the filters back to their defaults.
@@ -88,6 +107,9 @@ The port reports each of these. It never passes them off as "no secrets", except
 - Baselines with secret fields of unusual types, or plugin and filter names that aren't text.
 - Non-empty `custom_plugin_paths` in baselines older than 1.0.
 - YAML mappings that set their own `__line__`, `__value__` and `__original_key__` to unusual values.
+- User patterns with `\N{...}`, repeat counts above 65,535 or a few unusual back references and
+  conditions.
+- **Not reported:** Python's `FutureWarning` text for some user patterns.
 - **Not reported:** in YAML nested 321 to 323 levels deep, Python's recursion limit depends on the
   exact call path, so the port may crash where the original doesn't, or the other way round.
 
