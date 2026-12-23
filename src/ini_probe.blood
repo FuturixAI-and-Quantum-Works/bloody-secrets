@@ -1,0 +1,62 @@
+/// Development tool for `tools/ini_gate.py`: runs the INI transformer over many texts at once.
+namespace detect_secrets.ini_probe
+
+/// Args: `run CASES ANSWERS` or `bench CASES ROUNDS`. CASES holds, for each text, a byte that is 1 for
+/// `add_header`, the length as a little-endian u32, and the text. ANSWERS gets, for each text, a byte
+/// that is 1 for success, the number of lines, and each line after its length.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try { run()? } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("ini-probe: cannot read or write $path"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("ini-probe: malformed input"); 1 }
+        std.Overflow { .. } => { std.sys.Stdio.eprintln("ini-probe: malformed input"); 1 }
+    }
+}
+
+struct Case {
+    add_header: bool,
+    text: str,
+}
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() != 3 || (args[0] != "run" && args[0] != "bench") {
+        std.sys.Stdio.eprintln("usage: ini-probe run CASES ANSWERS | bench CASES ROUNDS")
+        return 2
+    }
+    let data = std.sys.Fs.read(args[1])?
+    let reader = std.bytes.Reader.new(data)
+    let cases: Vec<Case> = []
+    while reader.remaining() > 0 {
+        let add_header = (reader.u8() ?? 0) == 1
+        let size = reader.u32_le() ?? 0
+        let .Some(text) = reader.take(size.to_u64()) else { fail std.Malformed { at: reader.pos() } }
+        cases.push(Case { add_header, text: std.text.from_utf8_slice(text)? })
+    }
+    let lines = detect_secrets.model.Lines.new()
+    if args[0] == "bench" {
+        for round in 0..std.num.parse_u64(args[2])? {
+            let accepted: u64 = 0
+            let start = std.perf.now_ns()
+            for case in cases {
+                lines.clear()
+                if detect_secrets.transform.ini.transform(case.text, case.add_header, mut lines) { accepted += 1 }
+            }
+            let spent = std.perf.now_ns() - start
+            std.sys.Stdio.eprintln("$round $accepted $spent")
+        }
+        return 0
+    }
+    let out = std.bytes.Bytes.new()
+    for case in cases {
+        lines.clear()
+        let ok = detect_secrets.transform.ini.transform(case.text, case.add_header, mut lines)
+        out.push_byte(if ok { 1 } else { 0 })
+        out.push_u32_le(lines.len().to_u32())
+        for i in 0..lines.len() {
+            out.push_u32_le(lines.line(i).len().to_u32())
+            out.push_bytes(lines.line(i))
+        }
+    }
+    std.sys.Fs.write(args[2], out.into_vec())?
+    0
+}
