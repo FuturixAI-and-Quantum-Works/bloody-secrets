@@ -1,0 +1,243 @@
+/// Answers what the helper asks while it scans.
+namespace detect_secrets.python
+
+/// One connection's scanner and memory.
+struct Desk {
+    scanner: detect_secrets.engine.Scanner,
+    inputs: detect_secrets.filters.Inputs,
+    detect: detect_secrets.detect.Work,
+    filters: detect_secrets.filters.Work,
+    /// The file's own lines.
+    raw: detect_secrets.model.Lines,
+    /// The lines a transformer made.
+    made: detect_secrets.model.Lines,
+    hits: Vec<detect_secrets.model.Hit>,
+    /// The question about the current file.
+    ask: Ask,
+    /// Filters that answer for one secret by themselves, made when first asked for.
+    solo: Vec<Solo>,
+}
+
+priv struct Solo {
+    path: str,
+    filters: detect_secrets.filters.Filters,
+}
+
+/// `lines_of` in helper.py.
+priv struct Ask {
+    file: str = "",
+    /// No built-in filter comes after a custom one, so built-in ones may be applied here.
+    prefilter: bool = false,
+    allowlisted: bool = false,
+    /// Something custom looks at every line, so say which ones the filters skip.
+    skips: bool = false,
+}
+
+fn Desk.new(scanner: detect_secrets.engine.Scanner, inputs: detect_secrets.filters.Inputs) -> Desk {
+    Desk {
+        scanner: scanner.clone(),
+        inputs: inputs.clone(),
+        detect: detect_secrets.detect.Work.new(scanner.detectors),
+        filters: detect_secrets.filters.Work.new(scanner.filters),
+        raw: detect_secrets.model.Lines.new(),
+        made: detect_secrets.model.Lines.new(),
+        hits: [],
+        ask: Ask {},
+        solo: [],
+    }
+}
+
+/// Sends an operation, answers questions until its reply comes, and returns that. `.None` if the other
+/// side is gone.
+fn Desk.serve(mut d: Desk, link: Link, message: std.bytes.Bytes) -> Option<detect_secrets.pyjson.Value>
+needs { std.os.Libc, std.sys.Fs } {
+    try {
+        link.send(message, "")?
+        while true {
+            let .Some(m) = link.receive()? else { return .None }
+            let .Some(.Text { value: ask }) = m.get("ask") else { return .Some(m) }
+            if ask == "lines" {
+                d.ask = Ask {
+                    file: text(m, "file"), prefilter: flag(m, "prefilter"), allowlisted: flag(m, "allowlisted"),
+                    skips: flag(m, "skips"),
+                }
+                d.answer_lines(link)?
+            } else if ask == "eager" {
+                d.answer_eager(link)?
+            } else {
+                d.answer_filter(link, text(m, "path"), text(m, "secret"))?
+            }
+        }
+        .None
+    } catch { std.os.Errno { .. } => .None }
+}
+
+priv fn send_kind(link: Link, kind: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let m = std.bytes.Bytes.new()
+    m.push_str("{\"kind\": \"$kind\"}")
+    link.send(m, "")?
+}
+
+/// Tells the helper to stop the program here, where the original gets into trouble.
+priv fn send_stop(link: Link, crash: bool, message: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let m = std.bytes.Bytes.new()
+    m.push_str("{\"kind\": \"stop\", \"stop\": \"${if crash { "crash" } else { "unsupported" }}\", \"message\": ")
+    detect_secrets.pyjson.dump_text(message, mut m)
+    m.push_str("}")
+    link.send(m, "")?
+}
+
+/// The first lines `_get_lines_from_file` yields, with what the port knows about them.
+priv fn Desk.answer_lines(mut d: Desk, link: Link) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+    let .Some(data) = detect_secrets.engine.read_file(d.ask.file, false) else { return send_kind(link, "missing")? }
+    let .Some(text) = detect_secrets.engine.decode(move data) else { return send_kind(link, "binary")? }
+    d.made.clear()
+    let made = false
+    if detect_secrets.transform.ini.transform(text, false, mut d.made) {
+        made = d.made.len() > 0
+    } else if detect_secrets.detect.file_type(d.ask.file) is .Yaml {
+        d.made.clear()
+        match detect_secrets.transform.yaml.parse_file(text, mut d.made) {
+            .Lines { .. } => { made = d.made.len() > 0 },
+            .Refused => {},
+            .Crash => return send_stop(link, true, "Exception: the original fails on this YAML")?,
+            .Endless => return send_stop(link, false, "the original never finishes, because a YAML list contains itself")?,
+            .Unsupported => return send_stop(link, false, "a YAML mapping sets __original_key__ to a value this port can't write")?,
+        }
+    }
+    d.raw.adopt(move text)
+    d.send_lines(link, made)?
+}
+
+/// The lines of the second attempt, for a file of no known type in which nothing was found.
+priv fn Desk.answer_eager(mut d: Desk, link: Link) needs { std.os.Libc } fails { std.os.Errno } {
+    if !(detect_secrets.detect.file_type(d.ask.file) is .Other) { return send_kind(link, "none")? }
+    d.made.clear()
+    if !detect_secrets.transform.ini.transform(d.raw.file_text(), true, mut d.made) || d.made.len() == 0 {
+        return send_kind(link, "none")?
+    }
+    d.send_lines(link, true)?
+}
+
+priv fn Desk.send_lines(mut d: Desk, link: Link, made: bool) needs { std.os.Libc } fails { std.os.Errno } {
+    if made { d.made.rstrip() }
+    let m = std.bytes.Bytes.new()
+    m.push_str("{\"kind\": \"lines\"")
+    if made {
+        m.push_str(", \"ends\": [")
+        for i in 1..d.made.len() {
+            m.push_u64(d.made.start(i))
+            m.push_str(", ")
+        }
+        m.push_u64(d.made.bytes().len())
+        m.push_str("]")
+    }
+    let known = m.len()
+    if d.push_search(made, mut m) {
+        m.push_str(", \"trouble\": false}")
+    } else {
+        // Python does it all, and fails where the original would. Both of these remember trouble.
+        d.detect = detect_secrets.detect.Work.new(d.scanner.detectors)
+        d.filters = detect_secrets.filters.Work.new(d.scanner.filters)
+        m.truncate(known)
+        m.push_str(", \"trouble\": true}")
+    }
+    link.send(m, if made { d.made.bytes() } else { d.raw.file_text() })?
+}
+
+/// Adds the built-in plugins' findings and the lines to skip. False if anything went wrong.
+priv fn Desk.push_search(mut d: Desk, made: bool, mut out: std.bytes.Bytes) -> bool {
+    let kind = detect_secrets.detect.file_type(d.ask.file)
+    if made { search(d.scanner, d.ask, kind, d.made, mut d.detect, mut d.filters, mut d.hits, mut out) }
+    else { search(d.scanner, d.ask, kind, d.raw, mut d.detect, mut d.filters, mut d.hits, mut out) }
+}
+
+priv fn search(
+    scanner: detect_secrets.engine.Scanner, ask: Ask, kind: detect_secrets.model.FileType,
+    lines: detect_secrets.model.Lines, mut detect: detect_secrets.detect.Work,
+    mut filters: detect_secrets.filters.Work, mut hits: Vec<detect_secrets.model.Hit>, mut out: std.bytes.Bytes,
+) -> bool {
+    if scanner.filters.needs_every_line() { return false }
+    hits.clear()
+    scanner.detectors.scan(lines, kind, mut detect, mut hits)
+    if detect.trouble().is_some() { return false }
+
+    let skipped = std.bytes.Bytes.new()
+    out.push_str(", \"hits\": [")
+    let first = true
+    let i: u64 = 0
+    let at: u64 = 0
+    while at < lines.len() {
+        if !(ask.prefilter && ask.skips) {
+            // Only lines with a hit matter.
+            if i >= hits.len() { break }
+            at = hits[i].line.to_u64()
+        }
+        let line = lines.line(at)
+        let previous = line_before(lines, at, ask.allowlisted)
+        let skip = ask.prefilter && (
+            (ask.allowlisted && !detect_secrets.filters.is_allowlisted(ask.file, line, previous, mut filters))
+                || scanner.filters.skips_line(ask.file, line, previous, mut filters)
+        )
+        if skip {
+            if skipped.len() > 0 { skipped.push_str(", ") }
+            skipped.push_u64(at + 1)
+        }
+        while i < hits.len() && hits[i].line.to_u64() == at {
+            let hit = hits[i]
+            i += 1
+            if skip { continue }
+            let secret = line[hit.secret.lo.to_u64()..hit.secret.hi.to_u64()]
+            if !std.bytes.is_valid_utf8(secret) { return false }
+            let plugin: view str = scanner.settings.plugins[hit.plugin.to_u64()].name
+            if ask.prefilter {
+                let subject = detect_secrets.filters.Subject {
+                    filename: ask.file, line, previous_line: previous, plugin, secret: hit.secret,
+                }
+                if scanner.filters.skips_secret(subject, mut filters) { continue }
+            }
+            out.push_str(if first { "[" } else { ", [" })
+            first = false
+            out.push_u64(at + 1)
+            out.push_str(", \"$plugin\", ")
+            push_text(mut out, secret)
+            out.push_str("]")
+        }
+        at += 1
+    }
+    out.push_str("], \"skip\": [")
+    out.push_bytes(skipped.view_of())
+    out.push_str("]")
+    filters.stopped().is_none()
+}
+
+/// The line before line `at` as filters see it. Only the allowlisted scan strips it.
+priv fn line_before(lines: detect_secrets.model.Lines, at: u64, allowlisted: bool) -> [u8] {
+    if at == 0 { return lines.line(at)[0..0] }
+    if allowlisted { lines.line(at - 1) } else { lines.unstripped(at - 1) }
+}
+
+/// Whether the word list or gibberish filter, whose files only the port reads, ignores `secret`.
+priv fn Desk.answer_filter(mut d: Desk, link: Link, path: str, secret: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let at = d.solo.find_index({ s => s.path == path })
+    if at.is_none() {
+        let settings = detect_secrets.model.Settings { profile: d.scanner.settings.profile }
+        for f in d.scanner.settings.filters { if f.name == path { settings.filters.push(f.clone()) } }
+        let filters = try { detect_secrets.filters.Filters.new(settings, d.inputs)? } catch {
+            detect_secrets.filters.Error { message } => return send_stop(link, true, message)?
+        }
+        at = .Some(d.solo.len())
+        d.solo.push(Solo { path: path.clone(), filters })
+    }
+    let filters = d.solo[at ?? 0].filters
+    let memory = detect_secrets.filters.Work.new(filters)
+    let bytes: [u8] = secret
+    let skip = filters.skips_secret(detect_secrets.filters.Subject {
+        filename: "", line: bytes, previous_line: bytes[0..0], plugin: "KeywordDetector",
+        secret: detect_secrets.model.Span { lo: 0, hi: bytes.len().to_u32() },
+    }, mut memory)
+    if memory.stopped() is .Some(why) { return send_stop(link, false, why.to_owned())? }
+    let m = std.bytes.Bytes.new()
+    m.push_str("{\"skip\": $skip}")
+    link.send(m, "")?
+}

@@ -1,0 +1,48 @@
+namespace detect_secrets.python
+
+fn entry(move name: str) -> detect_secrets.model.Entry { detect_secrets.model.Entry { name, options: [] } }
+
+test "built-in settings need no Python" {
+    let s = detect_secrets.state.default_settings(.Extras)
+    detect_secrets.state.set_patterns(mut s, detect_secrets.state.FILTER_EXCLUDE_LINE, ["a"])
+    detect_secrets.state.set_verification(mut s, true)
+    assert !needed(s)
+    assert without_custom(s).filters.len() == s.filters.len()
+}
+
+test "a filter or plugin that isn't built in needs Python" {
+    let s = detect_secrets.state.default_settings(.Plain)
+    let count = s.filters.len()
+    s.filters.push(entry("os.path.exists"))
+    assert needed(s)
+    assert without_custom(s).filters.len() == count
+
+    let t = detect_secrets.state.default_settings(.Plain)
+    let custom = entry("Mine")
+    detect_secrets.pyjson.set_key(mut custom.options, "path", .Text("file://mine.py"))
+    t.plugins.push(custom)
+    assert needed(t)
+    assert !needed(without_custom(t))
+}
+
+test "failures keep their kind" {
+    let reply = detect_secrets.pyjson.parse("{\"error\": \"exit\", \"status\": 7}")?
+    assert failure(reply) == .Some(.Exit(7))
+    let other = detect_secrets.pyjson.parse("{\"error\": \"something new\", \"message\": \"m\"}")?
+    assert failure(other) == .Some(.Unsupported("m"))
+    assert failure(detect_secrets.pyjson.parse("{\"files\": []}")?) is .None
+}
+
+test "a missing interpreter is reported" {
+    provide {
+        std.sys.SystemEnv, std.sys.Env.Overlay(std.sys.EnvPatch.new().set(INTERPRETER_VARIABLE, "/nonexistent/python")?),
+        std.sys.SystemProcess, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys,
+    } {
+        let error: Option<Error> = .None
+        try {
+            let s = start(["x"], false, 1)?
+            s.close()
+        } catch { e => { error = .Some(e) } }
+        assert error is .Some(.Unsupported { message }) && message.contains("/nonexistent/python")
+    }
+}
