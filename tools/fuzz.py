@@ -233,6 +233,8 @@ class Box:
     def make(self, side: str, step: list, profile: str) -> None:
         made = self.execute('ref', profile, MAIN, step[2], '')['stdout']
         for each in SIDES if side == 'both' else (side,):
+            # Running the reference fixed the times in its tree, so the other tree needs that too.
+            self.snapshot(each)
             self.prepare(each, ['write', step[1], made.replace('{cwd}', str(self.root(each)))], profile)
 
     def save(self, side: str, step: list, got: dict) -> None:
