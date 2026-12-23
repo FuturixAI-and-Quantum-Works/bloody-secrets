@@ -46,7 +46,13 @@ priv fn settle(mut p: Prepared, program: Parser, args: Vec<str>, profile: detect
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks } fails { Stop } {
     if p.options.baseline is .Some(filename) {
         load_baseline(mut p, filename.clone())?
-        if p.options.force_use_all_plugins { p.settings = detect_secrets.state.default_settings(profile) }
+        if p.options.force_use_all_plugins {
+            if p.settings.filters.any({ f => !detect_secrets.python.is_known(f.name) }) {
+                let python = need_python(mut p, program, args)?
+                python.forget(p.settings) catch { e => fail python_failure(e) }
+            }
+            p.settings = detect_secrets.state.default_settings(profile)
+        }
     } else {
         p.settings = detect_secrets.state.default_settings(profile)
     }

@@ -299,7 +299,10 @@ CASES = [
     case for name, setup in (
         ('missing-plugin', (PLUGIN,)), ('missing-filter', (FILTER,)), ('missing-module', (MODULE,)),
         ('plugin', (CUSTOM, PLUGIN)), ('filter', (CUSTOM, FILTER)),
+        ('plugin-with-error', ("echo 'raise ValueError(1)' > plugin.py", PLUGIN)), ('filter-with-error', ("echo 'raise ValueError(1)' > filter.py", FILTER)),
+        ('filter-prints', ("echo 'print(5)' > filter.py", FILTER)),
     ) for case in (
+        scan(f'custom-force/{name}', '-n', *B, '--force-use-all-plugins', 'a.py', setup=(*BASE, *setup)),
         scan(f'custom/{name}', '-n', *B, 'hippo.py', 'clean.py', setup=(*BASE, *setup)),
         scan(f'custom-string/{name}', '-n', *B, '--string', 'hippopotamus', setup=(*BASE, *setup)),
         scan(f'custom-nothing-to-scan/{name}', '-n', *B, 'nope', setup=(*BASE, *setup)),
