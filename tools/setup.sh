@@ -16,6 +16,10 @@ if [ ! -d "$REF" ]; then
     git -C "$REF" checkout -q "$REF_SHA"
 fi
 
+if [ ! -d .venv-extras ] || [ ! -d .venv-plain ]; then
+    python3 -c 'import sys; sys.exit(sys.version_info[:3] != (3, 12, 3))' || { echo "python3 must be 3.12.3, as in Ubuntu 24.04: messages differ between 3.12 releases" >&2; exit 1; }
+fi
+
 # `extras` has every optional dependency plus upstream's test suite.
 if [ ! -x .venv-extras/bin/detect-secrets ]; then
     python3 -m venv .venv-extras

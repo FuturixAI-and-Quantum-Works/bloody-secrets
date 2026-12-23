@@ -6,6 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 REF_SHA = '5e141933554a0b74e7341841f318be21e895339c'
+PYTHON = '3.12.3'
 REF = Path(os.environ.get('DS_REF', ROOT.parent / 'detect-secrets')).resolve()
 CACHE = ROOT / '.cache'
 BUILD = ROOT / 'build'
@@ -22,6 +23,10 @@ def check_reference() -> None:
         sys.exit(f'{REF} is not at the pinned commit {REF_SHA}')
     if git('status', '--porcelain', '--untracked-files=no'):
         sys.exit(f'{REF} has local changes; the reference must stay pristine')
+    for profile in ('plain', 'extras'):
+        config = (ROOT / f'.venv-{profile}' / 'pyvenv.cfg').read_text()
+        if f'version = {PYTHON}\n' not in config:
+            sys.exit(f'.venv-{profile} must use Python {PYTHON}; some messages differ between 3.12 releases')
 
 
 def build(entry: str, name: str) -> Path:

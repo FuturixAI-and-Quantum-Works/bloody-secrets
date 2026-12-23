@@ -16,13 +16,10 @@ jobs:
       BLOOD_CC: clang-19
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       - name: Install the toolchain
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-19 lld-19 hyperfine
+          sudo apt-get install -y -qq clang-19 lld-19 hyperfine python3-venv
           curl -fsSL --proto '=https' -o "$RUNNER_TEMP/install.sh" \
             https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh
           sh "$RUNNER_TEMP/install.sh" --version 0.0.19
@@ -31,8 +28,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/reference
-          key: reference-${{ hashFiles('tools/cases.py', 'tools/parity.py', 'tools/refenv.py') }}
-          restore-keys: reference-
+          key: reference-py3.12.3-${{ hashFiles('tools/cases.py', 'tools/parity.py', 'tools/refenv.py') }}
+          restore-keys: reference-py3.12.3-
       - run: tools/setup.sh
       - run: blood check
       - run: blood test

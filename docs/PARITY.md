@@ -1,7 +1,8 @@
 # Parity
 
-The reference is Yelp/detect-secrets at `5e141933` (1.5.0 plus 50 commits) on Python 3.12. It lives
-in `../detect-secrets` and must stay unmodified; the tools check that.
+The reference is Yelp/detect-secrets at `5e141933` (1.5.0 plus 50 commits) on Python 3.12.3, the
+version Ubuntu 24.04 ships. The exact release matters: newer ones print `(choose from scan, audit)`
+where 3.12.3 prints `(choose from 'scan', 'audit')`. It lives in `../detect-secrets` and must stay unmodified; the tools check that.
 
 `tools/cases.py` lists the command lines. For each one, `tools/parity.py` compares exit status,
 stdout, stderr and every changed file. To claim a behaviour works, add a case for it.
