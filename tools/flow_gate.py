@@ -216,6 +216,8 @@ CASES = [
         ('no-repository-file', ('-v', 'scan', '-n', 'clean.py'), (*START, 'rm -rf .git'), ''),
         ('no-repository-allowlisted', ('-v', 'scan', '-n', '--only-allowlisted'), (*START, 'rm -rf .git'), ''),
         ('missing-root', ('-v', '-C', 'gone', 'scan', '-n', 'sub'), START, ''),
+        # Python resolves the root by name, so this is the tree itself.
+        ('missing-root-part', ('-v', '-C', 'gone/..', 'scan', '-n', 'sub', 'a.py'), START, ''),
         ('nothing-tracked', ('-v', 'scan', '-n'), ('git init -q .', 'echo > a.py'), ''),
         ('redundant-disable', ('-v', 'scan', '-n', '--disable-filter', 'nope', 'clean.py'), START, ''),
         ('list-plugins', ('-v', 'scan', '--list-all-plugins'), START, ''),
