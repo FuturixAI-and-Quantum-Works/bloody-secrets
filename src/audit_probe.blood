@@ -38,7 +38,7 @@ needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
         }
         detect_secrets.audit.Stop.NotPorted { message } => {
             std.sys.Stdio.eprintln("not ported: $message")
-            detect_secrets.NOT_PORTED
+            detect_secrets.cli.NOT_PORTED
         }
         std.sys.IoError { path, .. } => {
             std.sys.Stdio.eprintln("crash: OSError: cannot use $path")
