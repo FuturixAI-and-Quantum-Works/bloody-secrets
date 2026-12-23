@@ -1,0 +1,386 @@
+/// What the `requests` package does around a request: default headers, proxies, logins from the URL
+/// or `.netrc`, cookies and redirects. Works out each request to send, and leaves sending to `curl`.
+namespace detect_secrets.verify
+
+struct Header {
+    name: str,
+    value: Vec<u8>,
+}
+
+fn header(name: str, value: [u8]) -> Header { Header { name: name.clone(), value: value.to_vec() } }
+
+fn find_header(headers: Vec<Header>, name: str) -> Option<u64> {
+    let want = ascii_lower(name)
+    headers.find_index({ h => ascii_lower(h.name) == want })
+}
+
+/// An existing header keeps its place.
+fn set_header(mut headers: Vec<Header>, move h: Header) {
+    match find_header(headers, h.name) {
+        .Some(i) => headers[i] = h,
+        .None => headers.push(h),
+    }
+}
+
+fn drop_header(mut headers: Vec<Header>, name: str) {
+    let want = ascii_lower(name)
+    headers.retain({ h => ascii_lower(h.name) != want })
+}
+
+struct Login {
+    user: str,
+    password: str,
+}
+
+/// `_basic_auth_str`, which encodes as Latin-1 and fails for anything else.
+fn Login.basic(l: Login) -> str fails { Stop } {
+    let out = std.bytes.Bytes.new()
+    push_latin1(l.user, mut out)?
+    out.push_byte(':')
+    push_latin1(l.password, mut out)?
+    basic_header(out)
+}
+
+fn push_latin1(s: str, mut out: std.bytes.Bytes) fails { Stop } {
+    for c in s.chars() {
+        if c > 0xff { fail crash("UnicodeEncodeError: 'latin-1' codec can't encode a user name or password") }
+        out.push_byte(c.to_u8())
+    }
+}
+
+/// An environment variable.
+struct Var {
+    name: str,
+    value: str,
+}
+
+/// What `requests` takes from the environment.
+struct Environment {
+    /// `getproxies_environment()`: a scheme or `all`, and its proxy.
+    proxies: Vec<Var>,
+    /// The two ways `NO_PROXY` is read.
+    no_proxy: str,
+    bypass: str,
+    /// A CA bundle or directory, or `""` for the default.
+    ca: str,
+    logins: Vec<Machine>,
+}
+
+fn value_of(vars: Vec<Var>, name: str) -> str {
+    let .Some(i) = vars.find_index({ v => v.name == name }) else { return "" }
+    vars[i].value.clone()
+}
+
+fn first_of(vars: Vec<Var>, a: str, b: str) -> str {
+    let found = value_of(vars, a)
+    if found.is_empty() { value_of(vars, b) } else { found }
+}
+
+fn read_environment(vars: Vec<Var>) -> Environment needs { std.sys.Fs } fails { Stop } {
+    let proxies = proxies_of(vars)
+    Environment {
+        no_proxy: first_of(vars, "no_proxy", "NO_PROXY"), bypass: value_of(proxies, "no"),
+        ca: first_of(vars, "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"), logins: read_netrc(vars)?, proxies,
+    }
+}
+
+/// `getproxies_environment`: a lowercase name wins, and an empty one removes the proxy.
+fn proxies_of(vars: Vec<Var>) -> Vec<Var> {
+    let out: Vec<Var> = []
+    for pass in 0..2 {
+        for v in vars {
+            let n = v.name.len()
+            if n < 6 { continue }
+            if !ascii_lower(v.name).ends_with("_proxy") || (pass == 1 && !v.name.ends_with("_proxy")) { continue }
+            let key = ascii_lower(part(v.name, 0, n - 6))
+            // A web server passes a client's `Proxy:` header as `HTTP_PROXY`.
+            if pass == 0 && key == "http" && vars.find_index({ o => o.name == "REQUEST_METHOD" }).is_some() { continue }
+            let at = out.find_index({ o => o.name == key })
+            if v.value.is_empty() {
+                if pass == 1 && at is .Some(_) { out.retain({ o => o.name != key }) }
+            } else if at is .Some(i) {
+                out[i].value = v.value.clone()
+            } else {
+                out.push(Var { name: key, value: v.value.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// `should_bypass_proxies`.
+fn Environment.bypasses(env: Environment, u: Url) -> bool fails { Stop } {
+    let host = u.host()
+    if host.is_empty() { return true }
+    if env.no_proxy.len() > 0 {
+        let names: Vec<str> = []
+        for n in env.no_proxy.replace(" ", "").split(",") { if n.len() > 0 { names.push(n.clone()) } }
+        if ipv4(host) is .Some(ip) {
+            for n in names { if n == host || in_network(ip, n) { return true } }
+        } else {
+            let port = u.port()?
+            let with_port = if port is .Some(p) && p > 0 { "$host:$p" } else { host.clone() }
+            for n in names { if host.ends_with(n) || with_port.ends_with(n) { return true } }
+        }
+    }
+    if env.bypass == "*" { return true }
+    for n in env.bypass.split(",") {
+        let name = ascii_lower(std.text.from_utf8_lossy(detect_secrets.pytext.strip(n)))
+        if name.is_empty() { continue }
+        while name.starts_with(".") { name = part(name, 1, name.len()) }
+        if host == name || host.ends_with(".$name") { return true }
+    }
+    false
+}
+
+/// A dotted address, or `.None`.
+fn ipv4(s: str) -> Option<u32> {
+    let out: u32 = 0
+    let count: u64 = 0
+    for p in s.split(".") {
+        if p.is_empty() || p.len() > 3 { return .None }
+        let n: u32 = 0
+        for i in 0..p.len() { if is_digit(p.byte(i)) { n = n * 10 + (p.byte(i) - '0').to_u32() } else { return .None } }
+        if n > 255 { return .None }
+        out = (out << 8) | n
+        count += 1
+    }
+    if count == 4 { .Some(out) } else { .None }
+}
+
+fn in_network(ip: u32, network: str) -> bool {
+    let .Some(slash) = find_byte(network, 0, '/') else { return false }
+    let .Some(net) = ipv4(part(network, 0, slash)) else { return false }
+    let bits = std.num.parse_u64(network[slash + 1..network.len()]) ?? 0
+    if bits < 1 || bits > 32 { return false }
+    let mask: u32 = 0xffff_ffffu32 << (32 - bits.to_u32())
+    ip & mask == net & mask
+}
+
+/// A request with its redirects.
+struct Exchange {
+    post: bool,
+    url: str,
+    headers: Vec<Header>,
+    body: str,
+    proxies: Vec<Var>,
+    cookies: Vec<Cookie>,
+    fragment: str,
+    redirects: u64,
+    now: i64,
+}
+
+/// One request to put on the wire.
+struct Wire {
+    secure: bool,
+    post: bool,
+    /// Without login or fragment.
+    url: str,
+    headers: Vec<Header>,
+    /// Empty for none.
+    body: str,
+    /// Such as `http://127.0.0.1:3128`, or `""` for none.
+    proxy: str,
+    proxy_login: Option<Login>,
+}
+
+/// The original's version of this names `requests`. No server's answer should depend on it.
+const USER_AGENT: str = "detect-secrets"
+
+const MAX_REDIRECTS: u64 = 30
+
+/// `Session.prepare_request` and `merge_environment_settings`.
+fn begin(move r: Request, env: Environment, now: i64) -> Exchange fails { Stop } {
+    let start = std.bytes.find(r.url, 0, r.url.len(), "://") + 3
+    let end = find_byte(r.url, start, '/') ?? r.url.len()
+    let host_at = start
+    for i in start..end { if r.url.byte(i) == '@' { host_at = i + 1 } }
+    let host = part(r.url, host_at, end)
+    if !std.bytes.is_ascii(host) { fail not_ported("a Cloudant account name that isn't ASCII") }
+
+    let headers: Vec<Header> = [
+        header("User-Agent", USER_AGENT), header("Accept-Encoding", "gzip, deflate"), header("Accept", "*/*"),
+        header("Connection", "keep-alive"),
+    ]
+    for h in r.headers { set_header(mut headers, header(h.name, h.value)) }
+    if r.content_type.len() > 0 { set_header(mut headers, header("Content-Type", r.content_type)) }
+
+    // A login from `.netrc` wins over the plugin's own `Authorization` header.
+    let login: Option<Login> = .None
+    if r.auth is .Some(l) { login = .Some(Login { user: l.user.clone(), password: l.password.clone() }) }
+    if login.is_none() { login = env.login_for(part(r.url, start, end)) }
+    if login.is_none() && host_at > start && find_byte(r.url, start, ':') is .Some(colon) && colon < host_at {
+        login = .Some(Login { user: part(r.url, start, colon), password: part(r.url, colon + 1, host_at - 1) })
+    }
+    if login is .Some(l) { set_header(mut headers, header("Authorization", l.basic()?)) }
+
+    let user = quote(r.url[start..host_at], "!$$&'()*+,;=:@")
+    let path = if end == r.url.len() { "/" } else { quote(r.url[end..r.url.len()], "!$$&'()*+,;=:@/?") }
+    let url = "${r.url[0..start]}$user${ascii_lower(host)}$path"
+    let proxies: Vec<Var> = []
+    if !env.bypasses(parse_url(url)?)? {
+        for p in env.proxies { proxies.push(Var { name: p.name.clone(), value: p.value.clone() }) }
+    }
+    Exchange { post: r.post, url, headers, body: r.body.clone(), proxies, cookies: [], fragment: "", redirects: 0, now }
+}
+
+/// The next request, or `.None` where `requests` raises one of its own exceptions before sending.
+fn Exchange.wire(x: Exchange) -> Option<Wire> fails { Stop } {
+    let u = parse_url(x.url)?
+    let from = u.host_at()
+    let host = part(u.netloc, from, u.netloc.len())
+    if u.scheme != "http" && u.scheme != "https" { return .None }
+    if u.host().is_empty() {
+        // The original sends a proxy such a URL as it is.
+        if u.scheme == "http" && x.proxies.len() > 0 { fail not_ported("a redirect to a URL without a host") }
+        return .None
+    }
+    if host.contains("%") { fail not_ported("a redirect to a host with an escape in it") }
+    if (try u.port()) is .Err(_) { return .None }
+    let proxy = value_of(x.proxies, u.scheme)
+    if proxy.is_empty() { proxy = value_of(x.proxies, "all") }
+    let through = ""
+    let login: Option<Login> = .None
+    if proxy.len() > 0 {
+        let .Some(p) = parse_proxy(proxy) else { return .None }
+        through = p.url
+        login = p.login
+    }
+    let headers: Vec<Header> = []
+    for h in x.headers { headers.push(header(h.name, h.value)) }
+    .Some(Wire {
+        secure: u.scheme == "https", post: x.post, url: "${u.scheme}://${ascii_lower(host)}${u.target()}", headers,
+        body: x.body.clone(), proxy: through, proxy_login: login,
+    })
+}
+
+/// Python encodes the name before it connects, and that fails outside `requests`' own exceptions.
+fn Wire.check_host(w: Wire) fails { Stop } {
+    let host = parse_url(w.url)?.host()
+    if host.ends_with(".") { host = part(host, 0, host.len() - 1) }
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 { fail crash("UnicodeError: label empty or too long") }
+    }
+}
+
+struct Proxy {
+    url: str,
+    login: Option<Login>,
+}
+
+/// The proxy `requests` would use, or `.None` if it refuses it. SOCKS needs a package that the original
+/// doesn't install.
+fn parse_proxy(text: str) -> Option<Proxy> {
+    let scheme = "http"
+    let rest = text.clone()
+    if text.starts_with("//") { rest = part(text, 2, text.len()) } else if find_byte(text, 0, ':') is .Some(colon) && is_letter(text.byte(0)) {
+        let named = true
+        for i in 0..colon {
+            let c = text.byte(i)
+            named = named && (is_letter(c) || is_digit(c) || c == '+' || c == '-')
+        }
+        if named {
+            scheme = ascii_lower(part(text, 0, colon))
+            rest = part(text, colon + 1, text.len())
+            if !rest.starts_with("//") { return .None }
+            rest = part(rest, 2, rest.len())
+        }
+    }
+    if scheme != "http" && scheme != "https" { return .None }
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' && rest.byte(end) != '\\' { end += 1 }
+    let host_at: u64 = 0
+    for i in 0..end { if rest.byte(i) == '@' { host_at = i + 1 } }
+    let host = part(rest, host_at, end)
+    let login: Option<Login> = .None
+    if host_at > 1 && find_byte(rest, 0, ':') is .Some(colon) && colon > 0 && colon < host_at {
+        login = .Some(Login { user: unquote(part(rest, 0, colon)), password: unquote(part(rest, colon + 1, host_at - 1)) })
+    }
+    // A host, and perhaps a port. Without one, `curl` would pick 1080.
+    let port_at = host.len()
+    for i in 0..host.len() { if host.byte(i) == ':' { port_at = i } }
+    if host.contains("]") && std.bytes.find_byte(host, port_at, host.len(), ']') < host.len() { port_at = host.len() }
+    if port_at == 0 || !std.bytes.is_ascii(host) { return .None }
+    let port = if port_at < host.len() { part(host, port_at + 1, host.len()) } else { "" }
+    for i in 0..port.len() { if !is_digit(port.byte(i)) { return .None } }
+    if port.len() > 0 && (std.num.parse_u64(port) ?? 100_000) > 65535 { return .None }
+    if port.is_empty() { port = if scheme == "http" { "80" } else { "443" } }
+    .Some(Proxy { url: "$scheme://${ascii_lower(part(host, 0, port_at))}:$port", login })
+}
+
+/// Takes the reply to `wire`. `.None` means that a redirect asks for another request.
+fn Exchange.take(mut x: Exchange, env: Environment, reply: Option<Reply>) -> Option<Answer> fails { Stop } {
+    let .Some(r) = reply else { return .Some(.Broken) }
+    let _ = r.charset()?
+    let where_to = r.redirect()?
+    if where_to.is_empty() {
+        // The body has to arrive and unpack, even where nobody looks at it.
+        if !r.whole { return .Some(.Broken) }
+        let .Some(body) = r.unpacked() else { return .Some(.Broken) }
+        return .Some(.Reply(Reply { status: r.status, headers: copy_headers(r.headers), body, whole: true }))
+    }
+    r.discard_body()?
+    let later = x.redirects > 0
+    let next = x.follow(env, r, where_to)?
+    // From the second redirect on, `requests` reads the body once more after it has prepared the next request.
+    if later && r.is_cut_off() { .Some(.Broken) } else { next }
+}
+
+/// One step of `resolve_redirects`.
+fn Exchange.follow(mut x: Exchange, env: Environment, r: Reply, where_to: str) -> Option<Answer> fails { Stop } {
+    let old = parse_url(x.url)?
+    let asked_host = x.cookie_host(old)
+    x.redirects += 1
+    if x.redirects > MAX_REDIRECTS { return .Some(.Broken) }
+
+    let next = parse_url(if where_to.starts_with("//") { "${old.scheme}:$where_to" } else { where_to })?
+    if next.fragment.is_empty() { next.fragment = x.fragment.clone() } else { x.fragment = next.fragment.clone() }
+    x.url = if next.netloc.is_empty() { join_url(x.url, requote(next.text()))? } else { requote(next.text()) }
+
+    if r.status == 303 || r.status == 302 || (r.status == 301 && x.post) { x.post = false }
+    if r.status != 307 && r.status != 308 {
+        x.body = ""
+        drop_header(mut x.headers, "Content-Type")
+    }
+    let u = parse_url(x.url)?
+    // Python reads every cookie before it stores any, and an expired one takes effect while reading.
+    for storing in [false, true] {
+        for h in r.headers {
+            if ascii_lower(h.name) == "set-cookie" { store_cookie(mut x.cookies, h.value, asked_host, old, x.now, storing)? }
+        }
+    }
+    settle(mut x.cookies)
+    drop_header(mut x.headers, "Cookie")
+    let cookies = cookie_header(x.cookies, x.cookie_host(u), u, x.now)
+    if cookies.len() > 0 { x.headers.push(Header { name: "Cookie", value: cookies }) }
+
+    if !env.bypasses(u)? && value_of(x.proxies, u.scheme).is_empty() {
+        let proxy = value_of(env.proxies, u.scheme)
+        if proxy.is_empty() { proxy = value_of(env.proxies, "all") }
+        if proxy.len() > 0 { x.proxies.push(Var { name: u.scheme.clone(), value: proxy }) }
+    }
+    let chosen = value_of(x.proxies, u.scheme)
+    if chosen.contains("[") != chosen.contains("]") { fail crash("ValueError: Invalid IPv6 URL") }
+    if find_header(x.headers, "Authorization").is_some() && strips_login(old, u)? { drop_header(mut x.headers, "Authorization") }
+    if env.login_for(u.netloc) is .Some(login) { set_header(mut x.headers, header("Authorization", login.basic()?)) }
+    .None
+}
+
+fn copy_headers(headers: Vec<Header>) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for h in headers { out.push(header(h.name, h.value)) }
+    out
+}
+
+/// `should_strip_auth`.
+fn strips_login(old: Url, new: Url) -> bool fails { Stop } {
+    if old.host() != new.host() { return true }
+    let a = old.port()?
+    let b = new.port()?
+    if old.scheme == "http" && (a is .None || a == .Some(80)) && new.scheme == "https" && (b is .None || b == .Some(443)) {
+        return false
+    }
+    let usual: Option<u64> = if old.scheme == "https" { .Some(443) } else if old.scheme == "http" { .Some(80) } else { .None }
+    if old.scheme == new.scheme && (a is .None || a == usual) && (b is .None || b == usual) { return false }
+    a != b || old.scheme != new.scheme
+}

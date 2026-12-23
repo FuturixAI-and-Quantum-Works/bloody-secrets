@@ -1,0 +1,26 @@
+namespace detect_secrets.verify
+
+fn os_path(path: str) -> Option<std.path.OsPath> {
+    let .Some(name) = detect_secrets.pystr.to_os(path) else { return .None }
+    .Some(std.path.OsPath.from_bytes(name))
+}
+
+/// `os.path.exists`.
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(p) = os_path(path) else { return false }
+    try { std.sys.Fs.stat_follow_os(p)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// `os.path.isdir`.
+fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let .Some(p) = os_path(path) else { return false }
+    try { std.sys.Fs.stat_follow_os(p)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+fn read_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(p) = os_path(path) else { return .None }
+    let into = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into_os(p, mut into)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(into.into_vec())
+}

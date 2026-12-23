@@ -1,0 +1,62 @@
+/// AWS Signature Version 4, the way the two plugins write it.
+namespace detect_secrets.verify
+
+/// A request to sign. It has no query, and signs only its host and date.
+struct Signing {
+    method: str,
+    host: str,
+    payload: str,
+    area: str,
+    product: str,
+    key_id: str,
+    secret: str,
+}
+
+struct Signed {
+    /// The `X-Amz-Date` header.
+    date: str,
+    authorization: str,
+}
+
+fn Signing.sign(s: Signing, now: i64) -> Signed {
+    let t = std.time.utc(std.time.Timestamp { ns: now * 1_000_000_000 })
+    let day = "${digits(t.date.year.to_u64(), 4)}${digits(t.date.month.to_u64(), 2)}${digits(t.date.day.to_u64(), 2)}"
+    let date = "${day}T${digits(t.time.hour.to_u64(), 2)}${digits(t.time.minute.to_u64(), 2)}${digits(t.time.second.to_u64(), 2)}Z"
+    // IBM's bucket is empty, which leaves a path of two slashes.
+    let path = if s.product == "s3" { "//" } else { "/" }
+    let request = "${s.method}\n$path\n\nhost:${s.host}\nx-amz-date:$date\n\nhost;x-amz-date\n${sha256_hex(s.payload)}"
+    let scope = "$day/${s.area}/${s.product}/aws4_request"
+    let key = hmac("AWS4${s.secret}", day)
+    key = hmac(key, s.area)
+    key = hmac(key, s.product)
+    key = hmac(key, "aws4_request")
+    let signature = hmac(key, "AWS4-HMAC-SHA256\n$date\n$scope\n${sha256_hex(request)}")
+    Signed {
+        date,
+        authorization: "AWS4-HMAC-SHA256 Credential=${s.key_id}/$scope, SignedHeaders=host;x-amz-date, Signature=${hex(signature)}",
+    }
+}
+
+fn digits(n: u64, width: u64) -> str {
+    let out = "$n"
+    while out.len() < width { out = "0$out" }
+    out
+}
+
+fn hmac(key: [u8], message: [u8]) -> [u8; 32] {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(message)
+    m.finish()
+}
+
+fn sha256_hex(data: [u8]) -> str { hex(std.crypto.sha256(data)) }
+
+fn hex(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2)
+    let set: [u8] = "0123456789abcdef"
+    for b in data {
+        out.push_byte(set[(b >> 4).to_u64()])
+        out.push_byte(set[(b & 15).to_u64()])
+    }
+    std.text.from_utf8_lossy(out)
+}
