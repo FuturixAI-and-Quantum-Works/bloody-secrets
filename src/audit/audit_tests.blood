@@ -1,0 +1,40 @@
+namespace detect_secrets.audit
+
+fn lowered(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in lower(characters(s)) { let _ = out.push_scalar(c) }
+    std.text.from_utf8_lossy(out)
+}
+
+test "lowercase follows Python" {
+    assert lowered("ΑΣ ΑΣΑ Σ Α'Σ.") == "ας ασα σ α'ς."
+    assert lowered("İX") == "i\u{307}x"
+}
+
+test "the highlighted part is found without regard to case" {
+    assert find_lower("1:Key = ABC", "abc") is .Some(at) && at.lo == 8 && at.hi == 11
+    assert find_lower("1:ab", "abc").is_none()
+}
+
+test "ratios round ties to even" {
+    assert ratio(1, 32) == 0.0312
+    assert ratio(3, 32) == 0.0938
+    assert ratio(1, 3) == 0.3333
+    assert ratio(5, 5) == 1.0
+}
+
+test "answers count by their first letter" {
+    assert first_letter("yes") == 'Y'
+    assert first_letter("ſ") == 'S'
+    assert first_letter(" y") == ' '
+}
+
+test "lines of a report stay in numeric order" {
+    let lines: Vec<(u64, str)> = []
+    put_line(mut lines, 10, "ten")
+    put_line(mut lines, 2, "two")
+    put_line(mut lines, 10, "again")
+    assert lines.len() == 2
+    assert lines[0].0 == 2
+    assert lines[1].1 == "again"
+}

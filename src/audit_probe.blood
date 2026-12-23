@@ -1,0 +1,66 @@
+/// Development tool for `tools/audit_gate.py`: `detect-secrets audit` before the command line calls it.
+namespace detect_secrets.audit_probe
+
+/// Args: `plain` or `extras`, any flags of `audit`, then its files. Or `ratio N` for every ratio up to
+/// N, or `lower FILE` for each line in lowercase.
+pub fn main() -> u8
+needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    if args[0] == "ratio" || args[0] == "lower" {
+        try { parts(args)? } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.Overflow { .. } => {
+                std.sys.Stdio.eprintln("audit-probe: bad input")
+                return 2
+            }
+        }
+        return 0
+    }
+    let flags = detect_secrets.audit.Flags {}
+    let files: Vec<str> = []
+    for i in 1..args.len() {
+        match args[i] {
+            "--diff" => flags.diff = true,
+            "--stats" => flags.stats = true,
+            "--json" => flags.json = true,
+            "--report" => flags.report = true,
+            "--only-real" => flags.only_real = true,
+            "--only-false" => flags.only_false = true,
+            _ => files.push(args[i].clone()),
+        }
+    }
+    try {
+        detect_secrets.audit.run(files, flags, if args[0] == "extras" { .Extras } else { .Plain })?
+        0
+    } catch {
+        detect_secrets.audit.Stop.Crash { message } => {
+            std.sys.Stdio.eprintln("crash: $message")
+            1
+        }
+        detect_secrets.audit.Stop.NotPorted { message } => {
+            std.sys.Stdio.eprintln("not ported: $message")
+            detect_secrets.NOT_PORTED
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("crash: OSError: cannot use $path")
+            1
+        }
+    }
+}
+
+fn parts(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let out = std.bytes.Bytes.new()
+    if args[0] == "ratio" {
+        for whole in 1..std.num.parse_u64(args[1])? + 1 {
+            for part in 1..whole + 1 {
+                out.push_str(detect_secrets.pyjson.float_repr(detect_secrets.audit.ratio(part, whole)))
+                out.push_byte('\n')
+            }
+        }
+    } else {
+        for line in std.sys.Fs.read_text(args[1])?.split("\n") {
+            for c in detect_secrets.audit.lower(detect_secrets.audit.characters(line)) { let _ = out.push_scalar(c) }
+            out.push_byte('\n')
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+}

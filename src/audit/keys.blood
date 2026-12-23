@@ -1,0 +1,110 @@
+/// Reads answers the way Python's `input` does.
+namespace detect_secrets.audit
+
+/// Standard input.
+struct Keys {
+    /// Whether bytes that aren't UTF-8 are an error.
+    strict: bool,
+    data: std.bytes.Bytes,
+    /// Where the next line starts.
+    at: u64,
+    /// Everything before this has been checked to be UTF-8.
+    checked: u64,
+}
+
+fn new_keys(strict: bool) -> Keys { Keys { strict, data: std.bytes.Bytes.new(), at: 0, checked: 0 } }
+
+/// How much Python reads at once.
+const CHUNK: u64 = 8192
+
+fn Keys.more(mut k: Keys) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.read_in_max(mut k.data, CHUNK)? > 0
+}
+
+fn no_input() -> Stop { crash("EOFError: EOF when reading a line") }
+
+/// `sys.stdin.readline()` without its `\n`. Python leaves a `\r` alone here, unlike in files.
+fn Keys.line(mut k: Keys) -> Vec<u8> needs { std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let from = k.at
+    let ended = false
+    while true {
+        let end = std.bytes.find_byte(k.data, from, k.data.len(), '\n')
+        if end < k.data.len() || ended {
+            if ended && end == k.at { fail no_input() }
+            let line: Vec<u8> = k.data.view_of()[k.at..end].to_vec()
+            k.at = std.num.min(end + 1, k.data.len())
+            return line
+        }
+        from = end
+        ended = !k.more()?
+        k.check(ended)?
+    }
+    []
+}
+
+/// Python decodes a whole chunk before it looks for the line, so a bad byte further on counts too.
+fn Keys.check(mut k: Keys, ended: bool) fails { Stop } {
+    if !k.strict { return }
+    while k.checked < k.data.len() {
+        let next = try std.bytes.decode_utf8_at(k.data, k.checked)
+        if next is .Ok(ok) {
+            k.checked += ok.len
+        } else if ended || !starts_character(k.data.view_of()[k.checked..k.data.len()]) {
+            fail not_utf8()
+        } else {
+            return
+        }
+    }
+}
+
+fn not_utf8() -> Stop { crash("UnicodeDecodeError: the input is not UTF-8") }
+
+/// Whether more bytes could make `s` the start of valid UTF-8.
+fn starts_character(s: [u8]) -> bool {
+    let a = s[0]
+    let size: u64 = if a >= 0xc2 && a <= 0xdf { 2 } else if a >= 0xe0 && a <= 0xef { 3 } else if a >= 0xf0 && a <= 0xf4 { 4 } else { 1 }
+    if s.len() >= size { return false }
+    if s.len() > 1 {
+        let lo: u8 = if a == 0xe0 { 0xa0 } else if a == 0xf0 { 0x90 } else { 0x80 }
+        let hi: u8 = if a == 0xed { 0x9f } else if a == 0xf4 { 0x8f } else { 0xbf }
+        if s[1] < lo || s[1] > hi { return false }
+    }
+    s.len() < 3 || (s[2] >= 0x80 && s[2] <= 0xbf)
+}
+
+/// A line typed at a terminal, as `PyOS_StdioReadline` and `input` treat it: read with C's `fgets`,
+/// cut at a NUL, and with its last character dropped whether that is a newline or not.
+fn Keys.typed(mut k: Keys) -> Vec<u8> needs { std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let line: Vec<u8> = []
+    while line.is_empty() || line[line.len() - 1] != '\n' {
+        let room: u64 = if line.is_empty() { 99 } else { line.len() + 1 }
+        let .Some(part) = k.fgets(room)? else { break }
+        for c in part {
+            if c == 0 { break }
+            line.push(c)
+        }
+    }
+    if line.is_empty() { fail no_input() }
+    line.truncate(line.len() - 1)
+    if line.len() > 0 && line[line.len() - 1] == '\r' { line.truncate(line.len() - 1) }
+    if k.strict && !std.bytes.is_valid_utf8(line) { fail not_utf8() }
+    line
+}
+
+/// Up to `most` bytes, ending after a newline. `.None` at the end of input. Input can go on after
+/// that, because Ctrl-D ends only one read.
+fn Keys.fgets(mut k: Keys, most: u64) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    while out.len() < most {
+        if k.at == k.data.len() {
+            k.data.clear()
+            k.at = 0
+            if !k.more()? { return if out.is_empty() { .None } else { .Some(out) } }
+        }
+        let c = k.data.byte(k.at)
+        k.at += 1
+        out.push(c)
+        if c == '\n' { break }
+    }
+    .Some(out)
+}

@@ -1,0 +1,161 @@
+/// `detect-secrets audit`: labelling secrets, comparing baselines, statistics and reports.
+namespace detect_secrets.audit
+
+/// The options of `detect-secrets audit`.
+@derive(Copy)
+pub struct Flags {
+    pub diff: bool = false,
+    pub stats: bool = false,
+    pub json: bool = false,
+    pub report: bool = false,
+    pub only_real: bool = false,
+    pub only_false: bool = false,
+}
+
+/// Why the command ends early. Everything it printed until then has been written.
+@derive(Eq, Show)
+pub enum Stop {
+    /// The original ends with a traceback and exit status 1. `message` starts with the exception.
+    Crash { message: str },
+    /// The original handles this and the port doesn't.
+    NotPorted { message: str },
+}
+
+fn crash(message: str) -> Stop { .Crash(message.clone()) }
+
+/// Runs `detect-secrets audit`. The exit status is 0 when this returns.
+///
+/// `files` has two baselines with `flags.diff` and one otherwise, which the caller has checked.
+/// Nothing is ever sent over the network. The original may verify a secret while it looks for it, but
+/// never uses the answer.
+pub fn run(files: Vec<str>, flags: Flags, profile: detect_secrets.model.Profile)
+needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let screen = new_screen()
+    try { choose(files, flags, profile, mut screen)? } catch {
+        // Python writes out what it has buffered however it ends.
+        e => {
+            screen.flush()?
+            fail e
+        }
+    }
+    screen.flush()?
+}
+
+/// `handle_audit_action`.
+fn choose(files: Vec<str>, flags: Flags, profile: detect_secrets.model.Profile, mut screen: Screen)
+needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    if flags.diff && !flags.stats && !flags.report { return compare(files[0], files[1], profile, mut screen)? }
+    let settings = detect_secrets.state.default_settings(profile)
+    let secrets = try { load(files[0], mut settings)? } catch {
+        NotABaseline { .. } => {
+            std.sys.Stdio.eprintln("Not a valid baseline file!")
+            return
+        }
+        _ => ?
+    }
+    if flags.stats {
+        let text = statistics(secrets, flags.json)?
+        if flags.diff { fail crash("NotImplementedError") }
+        screen.print(text)?
+    } else if flags.report {
+        screen.print(report(secrets, settings, flags)?)?
+    } else {
+        label(files[0], secrets, settings, mut screen)?
+    }
+}
+
+/// A secret and the file it is filed under, which with `-C` isn't its own `filename`.
+struct Item {
+    file: str,
+    secret: detect_secrets.model.Secret,
+}
+
+/// `[secret for _, secret in baseline]`.
+fn items_of(secrets: detect_secrets.state.Collection) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for file in secrets.sorted() {
+        for secret in file.secrets { out.push(Item { file: file.name.clone(), secret: secret.clone() }) }
+    }
+    out
+}
+
+/// `trim()`: forgets files that no longer exist.
+fn trim(mut secrets: detect_secrets.state.Collection) needs { std.sys.Fs } {
+    let there: Set<str> = Set.new()
+    for name in secrets.files() { if exists(name) { there.insert(name.clone()) } }
+    secrets.trim(.None, [], { name => there.contains(name) })
+}
+
+const NO_LINES: str = "ERROR: No line numbers found in baseline! Line numbers are needed for auditing secret occurrences. Try recreating your baseline to fix this issue."
+
+/// `audit_baseline`: asks about every secret without a label.
+fn label(
+    filename: str, move secrets: detect_secrets.state.Collection, settings: detect_secrets.model.Settings,
+    mut screen: Screen,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    trim(mut secrets)
+    let items = items_of(secrets)
+    items.retain({ i => i.secret.is_secret.is_none() })
+    if items.is_empty() { return screen.print("Nothing to audit!")? }
+
+    let plugins = new_plugins(settings)
+    let file = new_open_file()
+    let changed = false
+    let at: u64 = 0
+    while at < items.len() {
+        let secret = items[at].secret
+        let place = Place { index: at + 1, total: items.len() }
+        if secret.line_number == 0 {
+            std.sys.Stdio.eprintln(NO_LINES)
+            break
+        }
+        let found = find_raw(mut file, mut plugins, secret)?
+        screen.clear()?
+        let missing: Option<u64> = .Some(secret.line_number)
+        if found.len() > 0 {
+            missing = screen.show(place, secret, .None, mut file, found[0].value)?
+            if missing.is_some() { screen.clear()? }
+        }
+        if missing is .Some(line) { screen.show_missing(place, secret, line)? }
+        match screen.ask(Offer { label: missing.is_none(), back: at > 0 })? {
+            .Quit => {
+                screen.print("Quitting...")?
+                break
+            }
+            .Back => {
+                at -= 1
+                continue
+            }
+            // The question is whether the string may be committed.
+            .No => { set_label(mut secrets, mut items[at], .Some(true)); changed = true }
+            .Yes => { set_label(mut secrets, mut items[at], .Some(false)); changed = true }
+            // Skipping a secret labelled in this session takes the label back.
+            .Skip => if items[at].secret.is_secret.is_some() {
+                set_label(mut secrets, mut items[at], .None)
+                changed = true
+            },
+        }
+        at += 1
+    }
+    if !changed { return }
+    screen.print("Saving progress...")?
+    plugins.check_all()?
+    save(filename, secrets, settings)?
+}
+
+fn set_label(mut secrets: detect_secrets.state.Collection, mut item: Item, is_secret: Option<bool>) {
+    item.secret.is_secret = is_secret
+    let there = secrets.label(item.file, item.secret, is_secret)
+    assert there
+}
+
+/// `baseline.save_to_file`: keeps the file's mode and writes through a symbolic link.
+fn save(filename: str, secrets: detect_secrets.state.Collection, settings: detect_secrets.model.Settings)
+needs { std.sys.Clock, std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let ns = std.sys.Clock.wall().ns
+    let now = std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1_000_000_000 })
+    let text = detect_secrets.state.to_file(detect_secrets.state.format(secrets, settings, .Some(now)))
+    let file = std.sys.Fs.open_mode_os(os_path(filename)?, .Truncate, 0o666)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, text)?
+}

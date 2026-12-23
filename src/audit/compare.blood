@@ -1,0 +1,108 @@
+/// `audit --diff`: `audit/compare.py`.
+namespace detect_secrets.audit
+
+/// A secret that only one of the baselines has.
+struct Change {
+    secret: detect_secrets.model.Secret,
+    /// Whether only the second baseline has it.
+    added: bool,
+}
+
+/// `compare_baselines`.
+fn compare(old_name: str, new_name: str, profile: detect_secrets.model.Profile, mut screen: Screen)
+needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    if old_name == new_name { return std.sys.Stdio.eprintln("This is the same file!") }
+    // Both baselines change the same global settings, but each secret is looked for with its own.
+    let global = detect_secrets.state.default_settings(profile)
+    let old = load_side(old_name, mut global)?
+    let new = load_side(new_name, mut global)?
+    trim(mut old.secrets)
+    trim(mut new.secrets)
+    let .Some(changes) = difference(old.secrets, new.secrets) else { return std.sys.Stdio.eprintln(NO_LINES) }
+
+    let file = new_open_file()
+    let at: u64 = 0
+    while at < changes.len() {
+        let change = changes[at]
+        let place = Place { index: at + 1, total: changes.len() }
+        screen.clear()?
+        if at == 0 { new_plugins(global).check_all()? }
+        let found = if change.added {
+            find_raw(mut file, mut new.plugins, change.secret)?
+        } else {
+            find_raw(mut file, mut old.plugins, change.secret)?
+        }
+        let missing: Option<u64> = .Some(change.secret.line_number)
+        if found.len() > 0 {
+            let word = if change.added { screen.paint("ADDED", LIGHT_GREEN) } else { screen.paint("REMOVED", RED) }
+            let status = "${screen.paint("Status:", BOLD)}      >> $word <<"
+            missing = screen.show(place, change.secret, .Some(status), mut file, found[0].value)?
+        }
+        if missing is .Some(line) { screen.show_missing(place, change.secret, line)? }
+        match screen.ask(Offer { back: at > 0 })? {
+            .Quit => return screen.print("Quitting...")?,
+            .Back => at -= 1,
+            _ => at += 1,
+        }
+    }
+}
+
+struct Side {
+    secrets: detect_secrets.state.Collection,
+    plugins: Plugins,
+}
+
+/// `_get_baseline_from_file`. Here a file that isn't a baseline ends the original with a traceback.
+fn load_side(path: str, mut global: detect_secrets.model.Settings) -> Side needs { std.sys.Fs } fails { Stop } {
+    try {
+        let value = read_baseline(path)?
+        let .Some(config) = value.get("plugins_used") else { fail crash("KeyError: 'plugins_used'") }
+        let own = detect_secrets.state.empty_settings(global.profile)
+        let secrets = load_value(value, path, mut global)?
+        try { detect_secrets.state.configure_plugins(mut own, config)? } catch { e => fail refusal(e)? }
+        Side { secrets, plugins: new_plugins(own) }
+    } catch {
+        NotABaseline { .. } => fail crash("KeyError: '$path' is not a valid baseline")
+        _ => ?
+    }
+}
+
+/// `_compare_baselines`, or `.None` if it meets a secret without a line number.
+fn difference(old: detect_secrets.state.Collection, new: detect_secrets.state.Collection) -> Option<Vec<Change>> {
+    let left = items_of(old)
+    let right = items_of(new)
+    let out: Vec<Change> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.len() || j < right.len() {
+        if i < left.len() && left[i].secret.line_number == 0 { return .None }
+        if j < right.len() && right[j].secret.line_number == 0 { return .None }
+        let order: Ordering = if i == left.len() { .Greater } else if j == right.len() { .Less } else {
+            by_place(left[i].secret, right[j].secret)
+        }
+        match order {
+            .Less => {
+                out.push(Change { secret: left[i].secret.clone(), added: false })
+                i += 1
+            }
+            .Greater => {
+                out.push(Change { secret: right[j].secret.clone(), added: true })
+                j += 1
+            }
+            .Equal => {
+                // Skips every secret that follows with the same hash, even in other files.
+                let hash = left[i].secret.hash.clone()
+                while i < left.len() && left[i].secret.hash == hash { i += 1 }
+                while j < right.len() && right[j].secret.hash == hash { j += 1 }
+            }
+        }
+    }
+    .Some(out)
+}
+
+fn by_place(a: detect_secrets.model.Secret, b: detect_secrets.model.Secret) -> Ordering {
+    let names = detect_secrets.pystr.cmp(a.filename, b.filename)
+    if names != .Equal { return names }
+    if a.line_number != b.line_number { return a.line_number.cmp(b.line_number) }
+    detect_secrets.pystr.cmp(a.hash, b.hash)
+}

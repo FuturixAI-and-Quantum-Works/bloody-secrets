@@ -1,0 +1,229 @@
+/// Finds the text of a secret again. A baseline has only its hash, so the original reads the file
+/// once more and runs the plugin that found it, without filters.
+namespace detect_secrets.audit
+
+/// The configured plugins, each set up when a secret first needs it.
+struct Plugins {
+    settings: detect_secrets.model.Settings,
+    ready: Vec<Plugin>,
+}
+
+struct Plugin {
+    /// Its `secret_type`.
+    kind: str,
+    detectors: detect_secrets.detect.Detectors,
+    work: detect_secrets.detect.Work,
+}
+
+fn new_plugins(settings: detect_secrets.model.Settings) -> Plugins {
+    Plugins { settings: settings.clone(), ready: [] }
+}
+
+/// `plugins.initialize.from_secret_type(kind)`: works for built-in plugins the baseline doesn't
+/// list, with their default options.
+fn Plugins.get(mut p: Plugins, kind: str) -> u64 fails { Stop } {
+    if p.ready.find_index({ r => r.kind == kind }) is .Some(i) { return i }
+    let .Some(name) = detect_secrets.detect.class_name(kind) else {
+        fail crash("TypeError: no plugin finds secrets of type '$kind'")
+    }
+    let only = detect_secrets.model.Settings { profile: p.settings.profile }
+    if detect_secrets.state.find_entry(p.settings.plugins, name) is .Some(i) {
+        only.plugins.push(without_path(p.settings.plugins[i]))
+    } else {
+        only.plugins.push(detect_secrets.model.Entry { name: name.to_owned() })
+    }
+    let detectors = detectors_for(only)?
+    let work = detect_secrets.detect.Work.new(detectors)
+    p.ready.push(Plugin { kind: kind.clone(), detectors, work })
+    p.ready.len() - 1
+}
+
+/// `get_plugins()`, which fails if any plugin can't be set up.
+fn Plugins.check_all(p: Plugins) fails { Stop } {
+    let all = p.settings.clone()
+    for i in 0..all.plugins.len() { all.plugins[i] = without_path(p.settings.plugins[i]) }
+    let _ = detectors_for(all)?
+}
+
+/// The original lists its plugins while it reads the command line, before it knows the baseline. So
+/// it never loads a custom plugin here: it fails on the name, and ignores `path` for a built-in one.
+fn without_path(entry: detect_secrets.model.Entry) -> detect_secrets.model.Entry {
+    let out = entry.clone()
+    let _ = detect_secrets.pyjson.pop_key(mut out.options, "path")
+    out
+}
+
+fn detectors_for(settings: detect_secrets.model.Settings) -> detect_secrets.detect.Detectors fails { Stop } {
+    try { detect_secrets.detect.Detectors.new(settings)? } catch {
+        detect_secrets.detect.Error { message } => fail .Crash(message)
+    }
+}
+
+/// `LineGetter`, for the one file the original remembers.
+struct OpenFile {
+    name: str,
+    text: Option<str>,
+    /// The file's own lines after `rstrip()`.
+    raw: detect_secrets.model.Lines,
+    has_raw: bool,
+    /// The lines a transformer made.
+    made: detect_secrets.model.Lines,
+    ready: bool,
+    use_made: bool,
+    eager: bool,
+    /// Everything some plugins found in the current lines.
+    scans: Vec<Scan>,
+}
+
+struct Scan {
+    plugin: u64,
+    found: Vec<Found>,
+}
+
+/// A secret in a line, counted from 1.
+struct Found {
+    line: u64,
+    hash: str,
+    value: str,
+}
+
+fn new_open_file() -> OpenFile {
+    OpenFile {
+        name: "", text: .None, raw: detect_secrets.model.Lines.new(), has_raw: false,
+        made: detect_secrets.model.Lines.new(), ready: false, use_made: false, eager: false, scans: [],
+    }
+}
+
+/// `open_file(name)`: reads nothing yet, and forgets any other file.
+fn OpenFile.select(mut f: OpenFile, name: str) {
+    if f.name == name { return }
+    f = new_open_file()
+    f.name = name.clone()
+}
+
+fn OpenFile.read_text(mut f: OpenFile) needs { std.sys.Fs } fails { Stop } {
+    if f.text.is_some() { return }
+    let data = try { read(f.name)? } catch {
+        std.sys.IoError { .. } => fail crash("OSError: cannot read '${f.name}'")
+        _ => ?
+    }
+    f.text = .Some(text_of(data)?)
+}
+
+/// `raw_lines`.
+fn OpenFile.fill_raw(mut f: OpenFile) needs { std.sys.Fs } fails { Stop } {
+    if f.has_raw { return }
+    f.read_text()?
+    f.has_raw = true
+    if f.text is .Some(text) { f.raw.adopt(text.clone()) }
+}
+
+/// `lines`: the transformed lines, or else the file's own.
+fn OpenFile.fill(mut f: OpenFile) needs { std.sys.Fs } fails { Stop } {
+    if f.ready { return }
+    f.read_text()?
+    let .Some(text) = f.text else { return }
+    f.use_made = transform(f.name, text, f.eager, mut f.made)?
+    if !f.use_made { f.fill_raw()? }
+    f.ready = true
+}
+
+fn OpenFile.lines(f: OpenFile) -> view detect_secrets.model.Lines { if f.use_made { f.made } else { f.raw } }
+
+/// `get_transformed_file`. False means the file's own lines count, which is also the case when a
+/// transformer succeeds with nothing.
+fn transform(name: str, text: str, eager: bool, mut made: detect_secrets.model.Lines) -> bool fails { Stop } {
+    let kind = detect_secrets.detect.file_type(name)
+    made.clear()
+    if eager {
+        return kind is .Other && detect_secrets.transform.ini.transform(text, true, mut made) && made.len() > 0
+    }
+    if detect_secrets.transform.ini.transform(text, false, mut made) { return made.len() > 0 }
+    if !(kind is .Yaml) { return false }
+    made.clear()
+    match detect_secrets.transform.yaml.parse_file(text, mut made) {
+        .Lines { .. } => made.len() > 0,
+        .Refused => false,
+        .Crash => fail crash("Exception: the original fails on the YAML in $name"),
+        .Endless => fail .NotPorted("the original never finishes on $name, because a YAML list contains itself"),
+        .Unsupported => fail .NotPorted("a YAML mapping in $name sets __original_key__ to a value that is not ported yet"),
+    }
+}
+
+/// `get_raw_secrets_from_file`: where `secret` is now. Looks at its line only, or at the whole file if
+/// the line number is 0. Empty if it isn't there, or if the file is shorter than that.
+fn find_raw(mut file: OpenFile, mut plugins: Plugins, secret: detect_secrets.model.Secret) -> Vec<Found>
+needs { std.sys.Fs } fails { Stop } {
+    let plugin = plugins.get(secret.kind)?
+    file.select(secret.filename)
+    // Only the first secret of a file may switch to the eager transformer. Later ones have to be
+    // in whatever lines that left behind.
+    let first = !file.ready || file.lines().len() == 0
+    while true {
+        file.fill()?
+        if secret.line_number > file.lines().len() { return [] }
+        let found: Vec<Found> = []
+        if secret.line_number == 0 {
+            let i = file.scan_all(plugin, mut plugins.ready[plugin])?
+            for f in file.scans[i].found { if f.hash == secret.hash { found.push(f.clone()) } }
+        } else {
+            let line = file.lines().line(secret.line_number - 1)
+            let hits: Vec<detect_secrets.model.Hit> = []
+            let kind = detect_secrets.detect.file_type(file.name)
+            plugins.ready[plugin].scan_line(line, kind, mut hits)
+            check_trouble(plugins.ready[plugin].work)?
+            for hit in hits {
+                let f = found_at(line, secret.line_number, hit)?
+                if f.hash == secret.hash { found.push(f) }
+            }
+        }
+        if found.len() > 0 || !first || file.eager { return found }
+        file.eager = true
+        file.ready = false
+        file.scans.clear()
+    }
+    []
+}
+
+fn Plugin.scan_line(
+    mut p: Plugin, line: [u8], kind: detect_secrets.model.FileType, mut hits: Vec<detect_secrets.model.Hit>,
+) {
+    p.detectors.scan_eager(0, line, kind, mut p.work, mut hits)
+}
+
+/// Fails if the detectors couldn't finish.
+fn check_trouble(work: detect_secrets.detect.Work) fails { Stop } {
+    let .Some(why) = work.trouble() else { return }
+    if why.starts_with("keyword_exclude ") { fail .NotPorted(why) }
+    fail .Crash(why)
+}
+
+/// Searches every line once per plugin, however many secrets ask. Returns an index into `scans`.
+fn OpenFile.scan_all(mut f: OpenFile, index: u64, mut plugin: Plugin) -> u64 fails { Stop } {
+    if f.scans.find_index({ s => s.plugin == index }) is .Some(i) { return i }
+    let hits: Vec<detect_secrets.model.Hit> = []
+    plugin.detectors.scan(f.lines(), detect_secrets.detect.file_type(f.name), mut plugin.work, mut hits)
+    check_trouble(plugin.work)?
+    let found: Vec<Found> = []
+    let line_from: u64 = 0
+    for hit in hits {
+        let number = hit.line.to_u64() + 1
+        let one = found_at(f.lines().line(hit.line.to_u64()), number, hit)?
+        // A line's secrets are a set.
+        while line_from < found.len() && found[line_from].line != number { line_from += 1 }
+        let seen = false
+        for i in line_from..found.len() { seen = seen || found[i].hash == one.hash }
+        if !seen { found.push(one) }
+    }
+    f.scans.push(Scan { plugin: index, found })
+    f.scans.len() - 1
+}
+
+/// The original hashes whatever a plugin finds, and that fails on a lone surrogate.
+fn found_at(line: [u8], number: u64, hit: detect_secrets.model.Hit) -> Found fails { Stop } {
+    let bytes = line[hit.secret.lo..hit.secret.hi]
+    let value = try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed { .. } => fail crash("UnicodeEncodeError: a secret contains a lone surrogate")
+    }
+    Found { line: number, hash: detect_secrets.state.sha1_hex(bytes), value }
+}
