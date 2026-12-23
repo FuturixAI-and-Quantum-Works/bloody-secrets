@@ -1,0 +1,14 @@
+/// Tells parts that are still stubs from finished ones, so an unfinished build says "not ported"
+/// instead of printing something wrong. Delete once every part is merged.
+namespace detect_secrets.cli
+
+priv fn require_state() fails { Stop } {
+    if detect_secrets.pyjson.dumps(.Null, 0, false).is_empty()
+        || detect_secrets.state.default_settings(.Plain).plugins.is_empty() {
+        fail .NotPorted("baselines are not ported yet")
+    }
+}
+
+priv fn require_plugins() fails { Stop } {
+    if detect_secrets.detect.class_names().is_empty() { fail .NotPorted("plugins are not ported yet") }
+}

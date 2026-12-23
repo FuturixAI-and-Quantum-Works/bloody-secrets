@@ -1,0 +1,142 @@
+/// The `type=` functions of the options.
+namespace detect_secrets.cli
+
+/// Characters whose NFKC form holds one of `/?#@:`. `urllib` refuses them in a host.
+priv const HOST_BREAKERS: [u32; 19] = [
+    0x2047, 0x2048, 0x2049, 0x2100, 0x2101, 0x2105, 0x2106, 0x2a74, 0xfe13, 0xfe16, 0xfe55, 0xfe56,
+    0xfe5f, 0xfe6b, 0xff03, 0xff0f, 0xff1a, 0xff1f, 0xff20,
+]
+
+/// The parts of `urllib.parse.urlparse` that filter paths need.
+priv struct Url {
+    scheme: str,
+    path: str,
+}
+
+/// Runs an option's `type=` function. Returns the number it gives, or 0 for a text option. Fails
+/// `Rejected` with the part of argparse's message that follows the option's name.
+priv fn check_value(kind: Kind, text: str, known: Vec<str>) -> f64 needs { std.sys.Fs } fails { Stop } {
+    let zero: f64 = 0.0
+    match kind {
+        .Text | .Command => {},
+        .Int => {
+            if py_int(text).is_none() { fail .Rejected("invalid int value: ${py_repr(text)}") }
+        },
+        .Float => {
+            let .Some(value) = py_float(text) else {
+                fail .Rejected("invalid float value: ${py_repr(text)}")
+            }
+            return value
+        },
+        .Limit => {
+            let .Some(value) = py_float(text) else {
+                fail .Rejected("invalid minmax_type value: ${py_repr(text)}")
+            }
+            if value < 0.0 || value > 8.0 { fail .Rejected("$text must be between 0.0 and 8.0") }
+            return value
+        },
+        .File => {
+            if !is_file(text) { fail .Rejected("Invalid path: $text") }
+        },
+        .PluginFile => {
+            if !is_file(text) { fail .Rejected("$text is not a valid file.") }
+        },
+        .PluginName => {
+            if !known.contains(text) && !detect_secrets.detect.class_names().contains(text) {
+                fail .Rejected("Invalid plugin classname: $text")
+            }
+        },
+        .FilterPath => { check_filter_path(text)? },
+    }
+    zero
+}
+
+/// `os.path.isfile`.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == .File } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// The value of `--filter`: a local file gains the `file://` it may lack.
+priv fn filter_path(text: str) -> str {
+    let scheme = try { parse_url(text)?.scheme.clone() } catch { _ => "?" }
+    if scheme.is_empty() && text.contains("::") { "file://$text" } else { text.clone() }
+}
+
+/// `valid_looking_paths` for `--filter`.
+priv fn check_filter_path(text: str) needs { std.sys.Fs } fails { Stop } {
+    // The first call decides whether `file://` is missing, so its failures come first.
+    let _ = filter_url(text, text)?
+    let path = filter_path(text)
+    let url = filter_url(path, text)?
+    if url.scheme == "file" {
+        if std.text.count(url.path, "::") != 1 {
+            fail .Rejected("Did not specify function name for imported file.")
+        }
+        let file = filter_file(path)
+        if !is_file(file) { fail .Rejected("$file is not a valid file.") }
+    } else if !url.scheme.is_empty() {
+        fail .Rejected("$path is not a valid filter path.")
+    }
+}
+
+/// `parse_url`, with its `ValueError` reported about `original`.
+priv fn filter_url(path: str, original: str) -> Url fails { Stop } {
+    try { parse_url(path)? } catch {
+        Stop.Rejected { .. } => fail .Rejected("invalid valid_looking_paths value: ${py_repr(original)}"),
+        _ => ?
+    }
+}
+
+/// `path[len('file://'):].split('::')[0]`.
+priv fn filter_file(path: str) -> str {
+    let rest = after_scheme(path)
+    let end = rest.find("::") ?? rest.len()
+    rest[0..end].clone()
+}
+
+/// `path[len('file://'):]`, which counts characters whatever the scheme looks like.
+priv fn after_scheme(path: str) -> str {
+    let count: u64 = 0
+    for (at, _) in std.text.char_indices(path) {
+        if count == 7 { return path[at..].clone() }
+        count += 1
+    }
+    ""
+}
+
+/// `urlparse(text)`. Fails `Rejected` where Python raises `ValueError`.
+priv fn parse_url(text: str) -> Url fails { Stop } {
+    let from: u64 = 0
+    while from < text.len() && text.byte(from) <= 32 { from += 1 }
+    let rest = text[from..].clone().replace("\t", "").replace("\r", "").replace("\n", "")
+    let scheme: str = ""
+    let colon = rest.find(":") ?? 0
+    if colon > 0 && std.text.is_ascii_alpha(rest.byte(0)) {
+        let good = true
+        for i in 0..colon {
+            let c = rest.byte(i)
+            if !std.text.is_ascii_alnum(c) && c != '+' && c != '-' && c != '.' { good = false }
+        }
+        if good {
+            scheme = std.text.ascii_lower_str(rest[0..colon].clone())
+            rest = rest[colon + 1..].clone()
+        }
+    }
+    if rest.starts_with("//") {
+        let end: u64 = 2
+        while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
+        let host: str = rest[2..end].clone()
+        if host.contains("[") != host.contains("]") { fail .Rejected("Invalid IPv6 URL") }
+        if host.contains("[") { fail .NotPorted("a filter path with a bracketed host is not ported yet") }
+        for c in host.chars() {
+            for bad in HOST_BREAKERS { if c == bad { fail .Rejected("netloc contains invalid characters") } }
+        }
+        rest = rest[end..].clone()
+    }
+    let stop: u64 = 0
+    while stop < rest.len() && rest.byte(stop) != '#' && rest.byte(stop) != '?' { stop += 1 }
+    Url { scheme, path: rest[0..stop].clone() }
+}

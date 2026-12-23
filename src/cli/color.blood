@@ -1,0 +1,14 @@
+/// `util/color.py`.
+namespace detect_secrets.cli
+
+/// `supports_ansi_colors()`.
+priv fn colors_wanted() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let allowed = std.sys.Env.var_bytes("CLICOLOR")
+    let refused = allowed is .Some(v) && std.bytes.eq(v, "0")
+    if !refused && std.sys.Stdio.is_tty(1) { return true }
+    std.sys.Env.var_bytes("CLICOLOR_FORCE") is .Some(v) && !std.bytes.eq(v, "0")
+}
+
+priv fn bold(text: str, colors: bool) -> str { if colors { "\x1b[1m$text\x1b[0m" } else { text.clone() } }
+
+priv fn red(text: str, colors: bool) -> str { if colors { "\x1b[91m$text\x1b[0m" } else { text.clone() } }

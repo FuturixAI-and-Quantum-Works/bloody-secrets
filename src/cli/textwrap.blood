@@ -1,0 +1,137 @@
+/// CPython's `textwrap` with its default options.
+namespace detect_secrets.cli
+
+/// A piece of the text that is only split when it is longer than a line.
+@derive(Copy)
+priv struct Chunk { lo: u64, hi: u64 }
+
+/// `textwrap.wrap(text, width, initial_indent=first, subsequent_indent=rest)`. `width` must be positive.
+priv fn wrap(text: str, width: i64, first: str, rest: str) -> Vec<str> {
+    let s = munge(text)
+    let chunks = split_chunks(s)
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while at < chunks.len() {
+        let indent: view str = if lines.len() > 0 { rest } else { first }
+        let room = width - std.text.char_count(indent).to_i64()
+        if lines.len() > 0 && blank(s, chunks[at]) { at += 1 }
+        let start = at
+        let used: i64 = 0
+        while at < chunks.len() && used + size(chunks[at]) <= room {
+            used += size(chunks[at])
+            at += 1
+        }
+        let parts: Vec<Chunk> = []
+        for i in start..at { parts.push(chunks[i]) }
+        if at < chunks.len() && size(chunks[at]) > room {
+            let whole = chunks[at]
+            let cut = whole.lo + long_word_cut(s, whole, if room < 1 { 1 } else { room - used })
+            parts.push(Chunk { lo: whole.lo, hi: cut })
+            chunks[at] = Chunk { lo: cut, hi: whole.hi }
+        }
+        if parts.len() > 0 && blank(s, parts[parts.len() - 1]) { parts.truncate(parts.len() - 1) }
+        if parts.len() > 0 {
+            let line = indent.to_owned()
+            for i in parts[0].lo..parts[parts.len() - 1].hi { std.text.push_scalar(mut line, s[i]) }
+            lines.push(line)
+        }
+    }
+    lines
+}
+
+/// `textwrap.fill` with the same arguments as `wrap`.
+priv fn fill(text: str, width: i64, first: str, rest: str) -> str {
+    std.text.join(wrap(text, width, first, rest), "\n")
+}
+
+priv fn size(c: Chunk) -> i64 { (c.hi - c.lo).to_i64() }
+
+/// `chunk.strip() == ''`.
+priv fn blank(s: Vec<u32>, c: Chunk) -> bool {
+    for i in c.lo..c.hi { if !is_space(s[i]) { return false } }
+    true
+}
+
+/// How much of a word too long for any line goes on this one, preferring to stop after a hyphen.
+priv fn long_word_cut(s: Vec<u32>, c: Chunk, room: i64) -> u64 {
+    if room <= 0 { return 0 }
+    let end = std.num.min(room.to_u64(), c.hi - c.lo)
+    if size(c) <= room { return end }
+    let at = end
+    while at > 1 {
+        at -= 1
+        if s[c.lo + at] == '-' {
+            for i in c.lo..c.lo + at { if s[i] != '-' { return at + 1 } }
+            return end
+        }
+    }
+    end
+}
+
+/// Tabs expanded to 8 columns, then every ASCII whitespace character made a space.
+priv fn munge(text: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(text.len())
+    let column: u64 = 0
+    for c in text.chars() {
+        if c == '\t' {
+            let pad = 8 - column % 8
+            for _ in 0..pad { out.push(' ') }
+            column += pad
+        } else {
+            column = if c == '\n' || c == '\r' { 0 } else { column + 1 }
+            out.push(if c >= 9 && c <= 13 { ' ' } else { c })
+        }
+    }
+    out
+}
+
+/// `TextWrapper.wordsep_re.split`, without the empty strings.
+priv fn split_chunks(s: Vec<u32>) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let end = chunk_end(s, at)
+        out.push(Chunk { lo: at, hi: end })
+        at = end
+    }
+    out
+}
+
+priv fn chunk_end(s: Vec<u32>, at: u64) -> u64 {
+    if s[at] == ' ' {
+        let end = at + 1
+        while end < s.len() && s[end] == ' ' { end += 1 }
+        return end
+    }
+    if at > 0 && word_punct(s[at - 1]) && dash_end(s, at) is .Some(end) { return end }
+    let end = at + 1
+    while end < s.len() && s[end] != ' ' {
+        if s[end] == '-' {
+            if hyphenated(s, end) { return end + 1 }
+            if word_punct(s[end - 1]) && dash_end(s, end).is_some() { return end }
+        }
+        end += 1
+    }
+    end
+}
+
+/// The end of a run of two or more dashes at `at` that a word follows.
+priv fn dash_end(s: Vec<u32>, at: u64) -> Option<u64> {
+    let end = at
+    while end < s.len() && s[end] == '-' { end += 1 }
+    if end >= at + 2 && end < s.len() && is_word(s[end]) { .Some(end) } else { .None }
+}
+
+/// Whether the hyphen at `at` joins two words that may be separated there.
+priv fn hyphenated(s: Vec<u32>, at: u64) -> bool {
+    let before = at >= 2 && letter(s[at - 1])
+        && (letter(s[at - 2]) || (s[at - 2] == '-' && at >= 3 && letter(s[at - 3])))
+    if !before || at + 2 >= s.len() || !letter(s[at + 1]) { return false }
+    letter(s[at + 2]) || (s[at + 2] == '-' && at + 3 < s.len() && letter(s[at + 3]))
+}
+
+priv fn letter(c: u32) -> bool { is_word(c) && digit_value(c).is_none() }
+
+priv fn word_punct(c: u32) -> bool {
+    is_word(c) || c == '!' || c == '"' || c == '\'' || c == '&' || c == '.' || c == ',' || c == '?'
+}

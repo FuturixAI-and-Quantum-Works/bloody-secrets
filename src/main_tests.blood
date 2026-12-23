@@ -1,15 +1,21 @@
-namespace detect_secrets
+namespace detect_secrets.cli
 
 test "--version prints the upstream version" {
-    provide { std.sys.Stdio.Capture } {
-        assert run(.Plain, "detect-secrets", ["--version"])? == 0
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Tty.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks,
+    } {
+        assert run(.Main, .Plain, ["--version"])? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "1.5.0\n"
     }
 }
 
 test "an unported command line is reported, not guessed at" {
-    provide { std.sys.Stdio.Capture } {
-        assert run(.Plain, "detect-secrets", ["scan"])? == NOT_PORTED
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Tty.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks,
+    } {
+        assert run(.Main, .Plain, ["scan", "-n", "-f", "a.b"])? == NOT_PORTED
         assert std.sys.Stdio.Capture.stdout_text()? == ""
     }
 }

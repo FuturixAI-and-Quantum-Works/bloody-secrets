@@ -1,0 +1,8 @@
+/// Where `detect-secrets audit` starts.
+namespace detect_secrets.cli
+
+/// Runs the audit command. `options.paths` holds one baseline, or two with `--diff`; none has been
+/// checked or read. Returns the exit status.
+pub fn audit(options: Options, profile: detect_secrets.model.Profile) -> u8 fails { Stop } {
+    fail .NotPorted("audit is not ported yet")
+}

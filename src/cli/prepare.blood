@@ -1,0 +1,235 @@
+/// What `ParserBuilder.parse_args` does after argparse: baseline, plugins, filters, root.
+namespace detect_secrets.cli
+
+/// The baseline a command was given.
+pub struct Known {
+    pub filename: str,
+    /// The version the file had before any upgrade.
+    pub version: str,
+    pub secrets: detect_secrets.state.Collection,
+}
+
+/// Everything a command needs before it scans.
+pub struct Prepared {
+    pub options: Options,
+    pub settings: detect_secrets.model.Settings,
+    pub baseline: Option<Known> = .None,
+    pub inputs: detect_secrets.filters.Inputs,
+}
+
+/// Runs the post-processors of `program` in the original's order.
+pub fn prepare(
+    program: Parser, profile: detect_secrets.model.Profile, move options: Options, known: Vec<str>,
+) -> Prepared needs { std.sys.Fs } fails { Stop } {
+    if program == .Main && options.action.is_empty() { fail .Rejected("Unspecified action.") }
+    let p = Prepared {
+        options,
+        settings: detect_secrets.model.Settings { profile },
+        inputs: detect_secrets.filters.Inputs {},
+    }
+    if p.options.baseline is .Some(filename) {
+        load_baseline(mut p, filename.clone())?
+        if p.options.force_use_all_plugins { p.settings = defaults(profile, known) }
+    } else {
+        p.settings = defaults(profile, known)
+    }
+    if p.options.action == "audit" {
+        check_audit(p.options)?
+    } else {
+        apply_plugins(mut p)?
+        apply_filters(mut p)?
+    }
+    if !p.options.custom_root.is_empty() {
+        drop_entry(mut p.settings.filters, INVALID_FILE)
+        if p.options.action != "scan" { fail .Crash("AttributeError: 'Namespace' object has no attribute 'path'") }
+        if p.options.paths.len() == 1 && p.options.paths[0] == "." { p.options.paths = [p.options.custom_root.clone()] }
+    }
+    p
+}
+
+priv fn check_audit(options: Options) fails { Stop } {
+    if options.diff && options.paths.len() != 2 {
+        fail .Rejected("--diff mode requires two files to compare with each other.")
+    }
+    if !options.diff && options.paths.len() != 1 { fail .Rejected("Can only specify one baseline at a time.") }
+}
+
+priv fn load_baseline(mut p: Prepared, filename: str) needs { std.sys.Fs } fails { Stop } {
+    require_state()?
+    let data = try { std.sys.Fs.read(filename)? } catch {
+        std.sys.IoError { .. } => fail .Rejected("Unable to read baseline.")
+    }
+    let text = decode(data)?
+    let loaded = try { detect_secrets.state.load(text, filename, p.settings.profile)? } catch {
+        detect_secrets.state.Error.Unreadable => fail .Rejected("Unable to read baseline."),
+        detect_secrets.state.Error.Invalid => fail .Rejected("Invalid baseline."),
+        detect_secrets.state.Error.Crash { message } => fail .Crash(message.clone()),
+    }
+    let detect_secrets.state.Baseline { version, settings, secrets } = move loaded
+    p.settings = settings
+    p.baseline = .Some(Known { filename: filename.clone(), version, secrets })
+
+    // Loading also runs the `initialize` function of these two filters, which reads their files.
+    if position(p.settings.filters, WORD_LIST) is .Some(i) {
+        if p.settings.profile == .Plain { fail .Crash("ModuleNotFoundError: No module named 'ahocorasick'") }
+        let file: str = if option(p.settings.filters[i], "file_name") is .Some(.Text { value }) { value.clone() } else {
+            fail .Crash("TypeError: file_name is not text")
+        }
+        let shortest: str = if option(p.settings.filters[i], "min_length") is .Some(.Int { digits }) { digits.clone() } else {
+            fail .NotPorted("a baseline whose min_length is not a whole number is not ported yet")
+        }
+        use_word_list(mut p, file, shortest)?
+    }
+    if position(p.settings.filters, GIBBERISH) is .Some(i) {
+        if p.settings.profile == .Plain { fail .Crash("ModuleNotFoundError: No module named 'gibberish_detector'") }
+        // `apply_filters` sets this filter again, so only the file has to be right here.
+        if option(p.settings.filters[i], "model") is .Some(.Text { value }) {
+            let _ = read_model(value.clone())?
+            fail .NotPorted("a baseline with its own gibberish model is not ported yet: Python merges it with the next model")
+        }
+    }
+}
+
+/// The text of a file Python opens in text mode.
+priv fn decode(data: Vec<u8>) -> str fails { Stop } {
+    try { std.text.from_utf8(data)? } catch {
+        std.Malformed { at } => fail .Crash("UnicodeDecodeError: invalid UTF-8 at byte $at")
+    }
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail .Crash("OSError: cannot read '$path'")
+    }
+}
+
+/// `filters.wordlist.initialize`. Words from an earlier list stay, as in the original.
+priv fn use_word_list(mut p: Prepared, file: str, min_length: str) needs { std.sys.Fs } fails { Stop } {
+    let data = read_file(file)?
+    let _ = decode(data)?
+    put(mut p.settings.filters, WORD_LIST, [
+        pair("min_length", .Int(min_length.clone())),
+        pair("file_name", .Text(file.clone())),
+        pair("file_hash", .Text(hash_of(data))),
+    ])
+    if p.inputs.word_list is .Some(earlier) {
+        if min_length != "3" { fail .NotPorted("two word lists with different min_length are not ported yet") }
+        let both = earlier.clone()
+        both.push('\n')
+        both.append_copy(data)
+        p.inputs.word_list = .Some(both)
+    } else {
+        p.inputs.word_list = .Some(data)
+    }
+}
+
+/// Reads a gibberish model as far as `initialize` checks it.
+priv fn read_model(file: str) -> Vec<u8> needs { std.sys.Fs } fails { Stop } {
+    require_state()?
+    let data = read_file(file)?
+    let model = try { detect_secrets.pyjson.parse(decode(data)?)? } catch {
+        detect_secrets.pyjson.Bad { .. } => fail .Crash("ValueError: Invalid model."),
+        _ => ?
+    }
+    let .Dict { pairs } = model else { fail .Crash("TypeError: the model is not an object") }
+    let has_charset = false
+    let has_counts = false
+    for item in pairs {
+        if item.key == "charset" { has_charset = true }
+        if item.key == "counts" { has_counts = item.value is .Dict { .. } }
+    }
+    if !has_charset || !has_counts { fail .Crash("KeyError: the model lacks 'charset' or 'counts'") }
+    data
+}
+
+/// `plugins.parse_args`.
+priv fn apply_plugins(mut p: Prepared) fails { Stop } {
+    for name in p.options.disable_plugins { drop_entry(mut p.settings.plugins, name) }
+    if p.options.base64_limit is .Some(limit) && limit != 0.0 {
+        set_limit(mut p.settings, "Base64HighEntropyString", limit)?
+    }
+    if p.options.hex_limit is .Some(limit) && limit != 0.0 {
+        set_limit(mut p.settings, "HexHighEntropyString", limit)?
+    }
+    if p.options.plugins.len() > 0 {
+        let file = p.options.plugins[0].clone()
+        if !importable(file) { fail .Rejected("Cannot load plugins from $file.") }
+        fail .NotPorted("custom plugins (--plugin) are not ported yet: $file")
+    }
+}
+
+/// Whether Python has a loader for the file's extension.
+priv fn importable(file: str) -> bool { file.ends_with(".py") || file.ends_with(".pyc") || file.ends_with(".so") }
+
+/// `filters.parse_args`.
+priv fn apply_filters(mut p: Prepared) needs { std.sys.Fs } fails { Stop } {
+    if p.options.exclude_lines.len() > 0 {
+        put(mut p.settings.filters, "detect_secrets.filters.regex.should_exclude_line", pattern_options(p.options.exclude_lines))
+    }
+    if p.options.exclude_files.len() > 0 {
+        put(mut p.settings.filters, "detect_secrets.filters.regex.should_exclude_file", pattern_options(p.options.exclude_files))
+    }
+    if p.options.exclude_secrets.len() > 0 {
+        put(mut p.settings.filters, EXCLUDE_SECRET, pattern_options(p.options.exclude_secrets))
+    }
+    if p.settings.profile == .Extras {
+        if p.options.word_list is .Some(file) { use_word_list(mut p, file.clone(), "3")? }
+        use_gibberish(mut p)?
+    }
+    if p.options.no_verify {
+        drop_entry(mut p.settings.filters, VERIFICATION)
+    } else {
+        let level: str = if p.options.only_verified { "3" } else { "2" }
+        put(mut p.settings.filters, VERIFICATION, [pair("min_level", .Int(level))])
+    }
+    for name in p.options.disable_filters { drop_entry(mut p.settings.filters, name) }
+    for i in 0..p.options.filters.len() {
+        let path = p.options.filters[i].clone()
+        check_custom_filter(path)?
+        put(mut p.settings.filters, path, [])
+    }
+}
+
+/// `filters.gibberish.initialize`.
+priv fn use_gibberish(mut p: Prepared) needs { std.sys.Fs } fails { Stop } {
+    let limit: f64 = 3.7
+    if p.options.gibberish_limit is .Some(given) && given != 0.0 { limit = given }
+    let options: Vec<detect_secrets.pyjson.Pair> = [pair("limit", .Float(limit))]
+    if p.options.gibberish_model is .Some(file) {
+        let data = read_model(file.clone())?
+        options.push(pair("model", .Text(file.clone())))
+        options.push(pair("file_hash", .Text(hash_of(data))))
+        p.inputs.gibberish_model = .Some(data)
+    }
+    put(mut p.settings.filters, GIBBERISH, options)
+}
+
+/// Built-in filters that work without options, so `--filter` may name them.
+priv const PLAIN_FILTERS: [str; 12] = [
+    "detect_secrets.filters.allowlist.is_line_allowlisted",
+    "detect_secrets.filters.common.is_invalid_file",
+    "detect_secrets.filters.heuristic.is_sequential_string",
+    "detect_secrets.filters.heuristic.is_potential_uuid",
+    "detect_secrets.filters.heuristic.is_likely_id_string",
+    "detect_secrets.filters.heuristic.is_non_text_file",
+    "detect_secrets.filters.heuristic.is_templated_secret",
+    "detect_secrets.filters.heuristic.is_prefixed_with_dollar_sign",
+    "detect_secrets.filters.heuristic.is_indirect_reference",
+    "detect_secrets.filters.heuristic.is_lock_file",
+    "detect_secrets.filters.heuristic.is_not_alphanumeric_string",
+    "detect_secrets.filters.heuristic.is_swagger_file",
+]
+
+/// `_raise_if_custom_filter_path_is_invalid`, up to where Python would import the filter.
+priv fn check_custom_filter(path: str) needs { std.sys.Fs } fails { Stop } {
+    if parse_url(path)?.scheme == "file" {
+        let parts = after_scheme(path).split("::")
+        if parts.len() != 2 { fail .Crash("ValueError: expected one '::' in $path") }
+        // Python tests `os.path.exists` here, which the option's own check has already passed.
+        if !importable(parts[0]) { fail .Rejected("Cannot import ${parts[0]} as custom filter.") }
+    } else {
+        for name in PLAIN_FILTERS { if path == name { return } }
+        if !path.contains(".") { fail .Rejected("Invalid Python module path for custom filter.") }
+    }
+    fail .NotPorted("custom filters (--filter) are not ported yet: $path")
+}

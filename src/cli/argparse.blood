@@ -1,0 +1,388 @@
+/// CPython 3.12's `argparse`, for the parsers in `table.blood`.
+namespace detect_secrets.cli
+
+/// The value of `--string`.
+pub enum StringOption {
+    Absent,
+    /// The flag alone: the string comes from standard input.
+    FromStdin,
+    Given { text: str },
+}
+
+/// The parsed command line. Names follow the original's namespace.
+pub struct Options {
+    pub verbose: u64 = 0,
+    pub custom_root: str = "",
+    /// `.None` when not given. Held at the ends of `i64`.
+    pub cores: Option<i64> = .None,
+    /// `scan` or `audit`; empty when no command was given.
+    pub action: str = "",
+    /// `path`, `filename` or `filenames`, whichever the parser has.
+    pub paths: Vec<str> = [],
+    pub json: bool = false,
+    pub baseline: Option<str> = .None,
+    pub string: StringOption = .Absent,
+    pub only_allowlisted: bool = false,
+    pub all_files: bool = false,
+    pub force_use_all_plugins: bool = false,
+    pub slim: bool = false,
+    pub list_all_plugins: bool = false,
+    pub plugins: Vec<str> = [],
+    pub base64_limit: Option<f64> = .None,
+    pub hex_limit: Option<f64> = .None,
+    pub disable_plugins: Vec<str> = [],
+    pub no_verify: bool = false,
+    pub only_verified: bool = false,
+    pub exclude_lines: Vec<str> = [],
+    pub exclude_files: Vec<str> = [],
+    pub exclude_secrets: Vec<str> = [],
+    pub word_list: Option<str> = .None,
+    pub gibberish_model: Option<str> = .None,
+    pub gibberish_limit: Option<f64> = .None,
+    pub filters: Vec<str> = [],
+    pub disable_filters: Vec<str> = [],
+    pub diff: bool = false,
+    pub stats: bool = false,
+    pub report: bool = false,
+    pub only_real: bool = false,
+    pub only_false: bool = false,
+}
+
+/// Why a command ends before it finishes.
+@derive(Show)
+pub enum Stop {
+    /// `--help`.
+    Help { parser: Parser },
+    /// `--version`.
+    Version,
+    /// `parser.error(message)`: usage and message on stderr, status 2.
+    Usage { parser: Parser, message: str },
+    /// `ArgumentTypeError` after parsing: the main usage and message on stderr, status 1.
+    Rejected { message: str },
+    /// The original ends with a traceback. `message` starts with the exception's class.
+    Crash { message: str },
+    /// Something this port can't do yet.
+    NotPorted { message: str },
+}
+
+/// What one argument looks like to a parser.
+priv enum Shape {
+    Value,
+    /// `arg` indexes `ARGS`, or is `.None` for an option the parser doesn't know.
+    Option { arg: Option<u64>, name: str, equals: bool, explicit: Option<str> },
+}
+
+/// What one parser is working on.
+priv struct Run {
+    parser: Parser,
+    profile: detect_secrets.model.Profile,
+    /// Plugin names accepted besides the built-in ones.
+    known: Vec<str>,
+    /// Bit `n` is set once `ARGS[n]` was given.
+    seen: u64,
+}
+
+/// `parser.parse_args(args)`.
+pub fn parse(
+    program: Parser, profile: detect_secrets.model.Profile, args: Vec<str>, known: Vec<str>,
+) -> Options needs { std.sys.Fs } fails { Stop } {
+    let options = Options {}
+    let extras: Vec<str> = []
+    parse_known(program, profile, args, known, mut options, mut extras)?
+    if extras.len() > 0 {
+        fail .Usage { parser: program, message: "unrecognized arguments: ${std.text.join(extras, " ")}" }
+    }
+    options
+}
+
+/// `parser.parse_known_args`. Appends what it doesn't know to `extras`.
+priv fn parse_known(
+    parser: Parser, profile: detect_secrets.model.Profile, args: [str], known: Vec<str>,
+    mut options: Options, mut extras: Vec<str>,
+) needs { std.sys.Fs } fails { Stop } {
+    let run = Run { parser, profile, known: known.clone(), seen: 0 }
+    // `A` for a value, `O` for an option, `-` for `--`.
+    let pattern: Vec<u8> = Vec.with_capacity(args.len())
+    let shapes: Vec<Shape> = Vec.with_capacity(args.len())
+    let last_option: Option<u64> = .None
+    let only_values = false
+    for i in 0..args.len() {
+        if only_values {
+            pattern.push('A')
+            shapes.push(.Value)
+        } else if args[i] == "--" {
+            only_values = true
+            pattern.push('-')
+            shapes.push(.Value)
+        } else {
+            let shape = classify(run, args[i])?
+            if shape is .Option { .. } { last_option = .Some(i) }
+            pattern.push(if shape is .Value { 'A' } else { 'O' })
+            shapes.push(shape)
+        }
+    }
+
+    let positional: Option<u64> = .None
+    for i in 0..ARGS.len() {
+        if ARGS[i].group == .Positional && has(ARGS[i], parser, profile) { positional = .Some(i) }
+    }
+    // A subcommand's leftovers come after this parser's own.
+    let nested: Vec<str> = []
+    let at: u64 = 0
+    while last_option is .Some(last) && at <= last {
+        let next = at
+        while pattern[next] != 'O' { next += 1 }
+        if at != next {
+            let end = take_positional(mut run, mut positional, args, pattern, at, mut options, mut nested)?
+            if end > at {
+                at = end
+                continue
+            }
+            for i in at..next { extras.push(args[i].clone()) }
+            at = next
+        }
+        at = take_option(mut run, args, pattern, shapes[at], at, mut options, mut extras)?
+    }
+    at = take_positional(mut run, mut positional, args, pattern, at, mut options, mut nested)?
+    for i in at..args.len() { extras.push(args[i].clone()) }
+    extras.append_move(move nested)
+    if positional is .Some(p) && ARGS[p].nargs == .Plus {
+        fail .Usage { parser, message: "the following arguments are required: ${ARGS[p].metavar}" }
+    }
+}
+
+/// `_parse_optional`.
+priv fn classify(run: Run, text: str) -> Shape fails { Stop } {
+    if !text.starts_with("-") || text.len() == 1 { return .Value }
+    if find_option(run, text) is .Some(i) {
+        return .Option { arg: .Some(i), name: text.clone(), equals: false, explicit: .None }
+    }
+    let equals = std.text.find_byte_in(text, 0, text.len(), '=')
+    let has_equals = equals < text.len()
+    let name: str = text[0..equals].clone()
+    if has_equals && find_option(run, name) is .Some(i) {
+        return .Option { arg: .Some(i), name, equals: true, explicit: .Some(text[equals + 1..].clone()) }
+    }
+    if text.starts_with("--") {
+        let found: Vec<u64> = []
+        for i in 0..ARGS.len() {
+            if ARGS[i].long.starts_with(name) && has(ARGS[i], run.parser, run.profile) { found.push(i) }
+        }
+        if found.len() > 1 {
+            let names: Vec<str> = []
+            for i in found { names.push(ARGS[i].long.clone()) }
+            fail .Usage {
+                parser: run.parser,
+                message: "ambiguous option: $text could match ${std.text.join(names, ", ")}",
+            }
+        }
+        if found.len() == 1 {
+            let explicit: Option<str> = if has_equals { .Some(text[equals + 1..].clone()) } else { .None }
+            return .Option { arg: .Some(found[0]), name: ARGS[found[0]].long.clone(), equals: has_equals, explicit }
+        }
+    } else if text.is_char_boundary(2) && find_option(run, text[0..2]) is .Some(i) {
+        return .Option { arg: .Some(i), name: text[0..2].clone(), equals: false, explicit: .Some(text[2..].clone()) }
+    }
+    if negative_number(text) || text.contains(" ") { return .Value }
+    .Option { arg: .None, name: text.clone(), equals: false, explicit: .None }
+}
+
+/// The option spelled exactly `name`.
+priv fn find_option(run: Run, name: str) -> Option<u64> {
+    for i in 0..ARGS.len() {
+        if (ARGS[i].short == name || ARGS[i].long == name) && has(ARGS[i], run.parser, run.profile) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `^-\d+$|^-\d*\.\d+$`, where `$` also matches before a final newline.
+priv fn negative_number(text: str) -> bool {
+    let body: str = if text.ends_with("\n") { text[1..text.len() - 1] } else { text[1..] }
+    let dots: u64 = 0
+    let after: u64 = 0
+    for c in body.chars() {
+        if c == '.' {
+            dots += 1
+            after = 0
+        } else if digit_value(c).is_some() {
+            after += 1
+        } else {
+            return false
+        }
+    }
+    dots <= 1 && after > 0
+}
+
+/// `consume_optional`: takes the option at `at` and its values; returns where they end.
+priv fn take_option(
+    mut run: Run, args: [str], pattern: Vec<u8>, shape: Shape, at: u64, mut options: Options,
+    mut extras: Vec<str>,
+) -> u64 needs { std.sys.Fs } fails { Stop } {
+    let .Option { arg, name, equals, explicit } = shape else { return at + 1 }
+    let .Some(first) = arg else {
+        extras.push(args[at].clone())
+        return at + 1
+    }
+    // `-xyz` may be several flags. None takes effect until the whole word is understood.
+    let index = first
+    let flags: Vec<u64> = []
+    let single = !name.starts_with("--")
+    let separated = equals
+    let rest = explicit.clone()
+    while rest is .Some(joined) {
+        if ARGS[index].nargs != .Zero {
+            for f in flags { store(mut run, f, [], mut options)? }
+            let values: Vec<str> = [joined.clone()]
+            store(mut run, index, values, mut options)?
+            return at + 1
+        }
+        if !single || joined.is_empty() || separated || joined.starts_with("-") {
+            fail .Usage {
+                parser: run.parser,
+                message: "argument ${display_name(ARGS[index])}: ignored explicit argument ${py_repr(joined)}",
+            }
+        }
+        flags.push(index)
+        let ascii = joined.is_char_boundary(1)
+        let next: Option<u64> = if ascii { find_option(run, "-${joined[0..1]}") } else { .None }
+        let .Some(found) = next else {
+            extras.push("-$joined")
+            for f in flags { store(mut run, f, [], mut options)? }
+            return at + 1
+        }
+        index = found
+        separated = joined.len() > 1 && joined.byte(1) == '='
+        let from: u64 = if separated { 2 } else { 1 }
+        let tail: Option<str> = if joined.len() == 1 { .None } else { .Some(joined[from..].clone()) }
+        rest = tail
+    }
+    let end = at + 1 + value_count(run.parser, ARGS[index], pattern.view_of()[at + 1..])?
+    for f in flags { store(mut run, f, [], mut options)? }
+    store(mut run, index, args[at + 1..end], mut options)?
+    end
+}
+
+/// How many of the words described by `pattern` an option takes.
+priv fn value_count(parser: Parser, a: Arg, pattern: [u8]) -> u64 fails { Stop } {
+    let ready = pattern.len() > 0 && pattern[0] == 'A'
+    let expected: str = match a.nargs {
+        .Zero => { return 0 },
+        .Optional => { return if ready { 1 } else { 0 } },
+        .Single => "one argument",
+        .One | .Star | .Plus | .Rest => "1 argument",
+    }
+    if ready { return 1 }
+    fail .Usage { parser, message: "argument ${display_name(a)}: expected $expected" }
+}
+
+/// `consume_positionals`, for a parser with at most one: returns where its values end.
+priv fn take_positional(
+    mut run: Run, mut positional: Option<u64>, args: [str], pattern: Vec<u8>, at: u64,
+    mut options: Options, mut nested: Vec<str>,
+) -> u64 needs { std.sys.Fs } fails { Stop } {
+    let .Some(index) = positional else { return at }
+    let nargs = ARGS[index].nargs
+    let end = at
+    while end < args.len() && pattern[end] == '-' { end += 1 }
+    if nargs != .Star && (end == args.len() || pattern[end] != 'A') { return at }
+    while end < args.len() && (nargs == .Rest || pattern[end] != 'O') { end += 1 }
+    positional = .None
+    if nargs == .Rest {
+        run_command(run, args[at..end], mut options, mut nested)?
+        return end
+    }
+    let dropped = false
+    for text in args[at..end] {
+        if !dropped && text == "--" { dropped = true } else { options.paths.push(text.clone()) }
+    }
+    if run.parser == .Scan && options.paths.is_empty() { options.paths.push(".") }
+    end
+}
+
+/// `_SubParsersAction`: the first word names the command that reads the others.
+priv fn run_command(run: Run, words: [str], mut options: Options, mut nested: Vec<str>)
+needs { std.sys.Fs } fails { Stop } {
+    let parser: Parser = if words[0] == "scan" {
+        .Scan
+    } else if words[0] == "audit" {
+        .Audit
+    } else {
+        fail .Usage {
+            parser: run.parser,
+            message: "argument action: invalid choice: ${py_repr(words[0])} (choose from 'scan', 'audit')",
+        }
+    }
+    options.action = words[0].clone()
+    parse_known(parser, run.profile, words[1..], run.known, mut options, mut nested)?
+}
+
+/// `_get_action_name` for an option.
+priv fn display_name(a: Arg) -> str {
+    if a.short.is_empty() { return a.long.clone() }
+    if a.long.is_empty() { a.short.clone() } else { "${a.short}/${a.long}" }
+}
+
+/// `take_action` for an option: checks the values, then the options it excludes, then stores.
+priv fn store(mut run: Run, index: u64, values: [str], mut options: Options)
+needs { std.sys.Fs } fails { Stop } {
+    let a = ARGS[index]
+    let number: f64 = 0.0
+    if values.len() > 0 {
+        let checked = try { check_value(a.kind, values[0], run.known)? } catch {
+            Stop.Rejected { message } => fail .Usage {
+                parser: run.parser, message: "argument ${display_name(a)}: $message",
+            },
+            _ => ?
+        }
+        number = checked
+    }
+    run.seen |= 1u64 << index
+    if a.rival != .No {
+        for i in 0..ARGS.len() {
+            if i != index && ARGS[i].rival == a.rival && run.seen & (1u64 << i) != 0 {
+                fail .Usage {
+                    parser: run.parser,
+                    message: "argument ${display_name(a)}: not allowed with argument ${display_name(ARGS[i])}",
+                }
+            }
+        }
+    }
+    let text: str = if values.len() > 0 { values[0].clone() } else { "" }
+    match a.dest {
+        .Help => fail .Help { parser: run.parser },
+        .Version => fail .Version,
+        .Verbose => { options.verbose += 1 },
+        .CustomRoot => { options.custom_root = text },
+        .Cores => { options.cores = py_int(text) },
+        .HookJson | .AuditJson => { options.json = true },
+        .Baseline => { options.baseline = .Some(text) },
+        .String => { options.string = if values.len() > 0 { .Given(text) } else { .FromStdin } },
+        .OnlyAllowlisted => { options.only_allowlisted = true },
+        .AllFiles => { options.all_files = true },
+        .ForceUseAllPlugins => { options.force_use_all_plugins = true },
+        .Slim => { options.slim = true },
+        .ListAllPlugins => { options.list_all_plugins = true },
+        .Plugin => { options.plugins.push(text) },
+        .Base64Limit => { options.base64_limit = if values.len() > 0 { .Some(number) } else { .None } },
+        .HexLimit => { options.hex_limit = if values.len() > 0 { .Some(number) } else { .None } },
+        .DisablePlugin => { options.disable_plugins.push(text) },
+        .NoVerify => { options.no_verify = true },
+        .OnlyVerified => { options.only_verified = true },
+        .ExcludeLines => { options.exclude_lines.push(text) },
+        .ExcludeFiles => { options.exclude_files.push(text) },
+        .ExcludeSecrets => { options.exclude_secrets.push(text) },
+        .WordList => { options.word_list = .Some(text) },
+        .GibberishModel => { options.gibberish_model = .Some(text) },
+        .GibberishLimit => { options.gibberish_limit = .Some(number) },
+        .Filter => { options.filters.push(filter_path(text)) },
+        .DisableFilter => { options.disable_filters.push(text) },
+        .Diff => { options.diff = true },
+        .Stats => { options.stats = true },
+        .Report => { options.report = true },
+        .OnlyReal => { options.only_real = true },
+        .OnlyFalse => { options.only_false = true },
+        .Action | .Filenames | .Path | .AuditFile => {},
+    }
+}

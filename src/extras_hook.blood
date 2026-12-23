@@ -2,6 +2,8 @@
 namespace detect_secrets.extras_hook
 
 /// Runs `detect-secrets-hook`.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    detect_secrets.run(.Extras, "detect-secrets-hook", std.os.args())?
+pub fn main() -> u8
+needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty }
+fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { detect_secrets.start(.Hook, .Extras)? }
 }

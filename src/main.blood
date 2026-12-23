@@ -1,21 +1,25 @@
 /// The `detect-secrets` program.
 namespace detect_secrets
 
-/// Exit status for a command line this port does not handle yet. Upstream never uses it, so the
-/// parity harness can tell "missing" from "wrong".
-pub const NOT_PORTED: u8 = 70
-
 /// Runs `detect-secrets`.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    run(.Plain, "detect-secrets", std.os.args())?
+pub fn main() -> u8
+needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty }
+fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { start(.Main, .Plain)? }
 }
 
-/// Runs the program called `name` with `args`, which exclude the program's own name.
-pub fn run(profile: detect_secrets.model.Profile, name: str, args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if args.len() == 1 && args[0] == "--version" {
-        std.sys.Stdio.write_out("$VERSION\n")?
-        return 0
+/// Runs `program` with this process's arguments.
+pub fn start(program: detect_secrets.cli.Parser, profile: detect_secrets.model.Profile) -> u8
+needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let args = std.os.args()
+    for i in 0..args.len() {
+        // `std.os.args` replaces bytes that aren't UTF-8, which would name another file or pattern.
+        if args[i].contains("\u{fffd}") && std.sys.Env.arg_bytes(i) is .Some(raw) && !std.bytes.is_valid_utf8(raw) {
+            std.sys.Stdio.eprintln("arguments that are not UTF-8 are not ported yet")
+            return detect_secrets.cli.NOT_PORTED
+        }
     }
-    std.sys.Stdio.eprintln("$name: not ported yet, see docs/PLAN.md")
-    NOT_PORTED
+    detect_secrets.cli.run(program, profile, args)?
 }
