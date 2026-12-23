@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Check the engine's file listing, path rules and line splitting against the Python reference.
+
+Run with the reference interpreter: .venv-extras/bin/python tools/engine_gate.py [--trees N] [--seed N]
+"""
+import argparse
+import io
+import os
+import posixpath
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+from refenv import build
+from refenv import CACHE
+from refenv import check_reference
+
+NAMES = [
+    'a', 'b', 'c.py', 'd.env', 'with space', ' lead', 'trail ', 'caf\u00e9', '\u65e5\u672c', 'tab\tname', 'new\nline',
+    'quo"te', 'back\\slash', '-dash', '.hidden', '..dots', '...', 'sep\u2028x', 'nel\u0085y', 'long' * 9, 'a.b', 'a-b', 'aa',
+]
+IDENTITY = {
+    'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_AUTHOR_NAME': 'x', 'GIT_AUTHOR_EMAIL': 'x@x',
+    'GIT_COMMITTER_NAME': 'x', 'GIT_COMMITTER_EMAIL': 'x@x',
+}
+
+
+def git(where: Path, *args: str) -> bool:
+    return subprocess.run(
+        ['git', '-c', 'protocol.file.allow=always', '-C', str(where), *args], capture_output=True,
+    ).returncode == 0
+
+
+def fill(rng: random.Random, top: Path, depth: int = 0) -> None:
+    top.mkdir(exist_ok=True)
+    for name in rng.sample(NAMES, rng.randint(1, 6)):
+        path = top / name
+        new = not os.path.lexists(path)
+        if depth < 3 and rng.random() < 0.35 and (new or (path.is_dir() and not path.is_symlink())):
+            fill(rng, path, depth + 1)
+        elif new:
+            path.write_text('x = 1\n')
+
+
+def everything(top: Path):
+    out = []
+    for root, dirs, files in os.walk(top):
+        dirs[:] = [d for d in dirs if d != '.git']
+        out += [Path(root) / name for name in (*dirs, *files)]
+    return out
+
+
+def add_links(rng: random.Random, top: Path, outside: Path, count: int) -> None:
+    for i in range(count):
+        places = [p for p in [top, *everything(top)] if os.path.isdir(p) and not p.is_symlink()]
+        where = rng.choice(places)
+        target = rng.choice([*everything(top), top, outside, outside / 'a', Path('missing'), Path('/etc/passwd'),
+                             Path('missing/../a'), Path('.'), Path('..'), Path(f'l{i}'), Path(f'l{i + 1}'),
+                             top / '.git/HEAD', Path('a/../b'), Path('a//b/.')])
+        if target.is_absolute() and rng.random() < 0.6:
+            target = Path(os.path.relpath(target, where))
+        link = where / f'l{i}'
+        if not link.is_symlink():
+            link.symlink_to(target)
+
+
+def make_tree(rng: random.Random, base: Path) -> None:
+    """A directory `base/top` that may be a repository, next to `base/outside`."""
+    top, outside = base / 'top', base / 'outside'
+    fill(rng, outside)
+    fill(rng, top)
+    add_links(rng, top, outside, rng.randint(0, 5))
+    shape = rng.random()
+    if shape < 0.1:
+        return
+    git(top, 'init', '-q')
+    if rng.random() < 0.25:
+        git(top, 'config', 'core.quotePath', 'false')
+    if rng.random() < 0.3:
+        (top / '.gitignore').write_text('a\n*.env\n')
+    tracked = everything(top)
+    for path in rng.sample(tracked, len(tracked) * 3 // 4):
+        git(top, 'add', '--', os.path.relpath(path, top))
+    if rng.random() < 0.7:
+        git(top, 'commit', '-qm', 'x')
+    # Change the work tree behind the index's back.
+    for path in rng.sample(tracked, min(len(tracked), rng.randint(0, 3))):
+        if path.is_symlink() or not path.exists():
+            continue
+        shutil.rmtree(path) if path.is_dir() else path.unlink()
+        if rng.random() < 0.7:
+            path.symlink_to(rng.choice([outside, outside / 'a', top / 'a', top / 'c.py', Path('b')]))
+    fill(rng, top)
+    add_links(rng, top, outside, rng.randint(0, 3))
+    if rng.random() < 0.3:
+        git(top, 'init', '-q', 'nested')
+        fill(rng, top / 'nested')
+        git(top / 'nested', 'add', '.')
+    if rng.random() < 0.2:
+        git(top, 'init', '-q', '--bare', 'bare.git')
+    if rng.random() < 0.3 and git(outside, 'init', '-q'):
+        git(outside, 'add', '.')
+        git(outside, 'commit', '-qm', 'x')
+        git(top, 'submodule', '--quiet', 'add', str(outside), 'module')
+    if rng.random() < 0.3:
+        git(top, 'worktree', 'add', '-q', '-f', '--detach', str(base / 'tree'))
+    if rng.random() < 0.2:
+        os.mkfifo(top / 'pipe')
+    if rng.random() < 0.15:
+        closed = top / 'closed'
+        fill(rng, closed)
+        git(top, 'add', 'closed')
+        closed.chmod(rng.choice([0, 0o100, 0o400]))
+    if rng.random() < 0.1:
+        Path(os.fsdecode(os.fsencode(top) + b'/bad\xff')).write_text('x')
+        if rng.random() < 0.5:
+            git(top, 'add', '.')
+
+
+def places(base: Path):
+    top = base / 'top'
+    inner = [p for p in everything(top) if os.path.isdir(p) and os.access(p, os.X_OK | os.R_OK)]
+    return top, inner
+
+
+def pick_case(rng: random.Random, base: Path):
+    top, inner = places(base)
+    some = everything(top)
+    cwd = rng.choice([top, top, top, base, *rng.sample(inner, min(2, len(inner))), top / '.git'])
+    if not cwd.is_dir():
+        cwd = top
+    root = ''
+    if rng.random() < 0.5:
+        root = rng.choice([top, top, base, base / 'outside', base / 'tree', base / 'nope', *inner, *some])
+        root = rng.choice([str(root), os.path.relpath(root, cwd), os.path.relpath(root, cwd) + '/', '.', '..'])
+    paths = []
+    for _ in range(rng.choice([1, 1, 1, 2, 3])):
+        path = rng.choice([cwd, cwd, top, base, *some, base / 'outside', base / 'outside/a', cwd / 'nope'])
+        spelled = rng.choice([os.path.relpath(path, cwd), str(path), './' + os.path.relpath(path, cwd),
+                              os.path.relpath(path, cwd) + '/', '.', 'a/../' + os.path.relpath(path, cwd)])
+        paths.append(spelled)
+    if root and rng.random() < 0.6:
+        paths = [root]
+    if rng.random() < 0.02:
+        paths.append('')
+    paths = [p for p in paths if '\udcff' not in p] or ['.']
+    if '\udcff' in root:
+        root = ''
+    return cwd, root, paths, rng.random() < 0.4
+
+
+def reference_list(cwd: Path, root: str, paths, all_files: bool):
+    """What the original yields, and what git wrote to standard error meanwhile."""
+    from detect_secrets.core.scan import get_files_to_scan
+    os.chdir(cwd)
+    with tempfile.TemporaryFile() as log:
+        saved = os.dup(2)
+        os.dup2(log.fileno(), 2)
+        try:
+            names = sorted(get_files_to_scan(*paths, should_scan_all_files=all_files, root=root))
+        except (UnicodeDecodeError, FileNotFoundError) as error:
+            names = type(error).__name__
+        finally:
+            os.dup2(saved, 2)
+            os.close(saved)
+        log.seek(0)
+        return names, log.read()
+
+
+def check_listing(probe: Path, trees: int, rng: random.Random, only: Path = None) -> bool:
+    counts, bad = Counter(), 0
+
+    def compare(cwd, root, paths, all_files):
+        nonlocal bad
+        want, want_log = reference_list(cwd, root, paths, all_files)
+        for cores in ('1', '4'):
+            run = subprocess.run(
+                [probe, 'list', str(int(all_files)), cores, root, *paths], cwd=cwd, capture_output=True,
+            )
+            got = sorted(os.fsdecode(name) for name in run.stdout.split(b'\0')[:-1]) if not run.returncode else 'failed'
+            counts['runs'] += 1
+            if isinstance(want, str):
+                counts['the original crashes'] += 1
+                same = got == 'failed'
+            elif any('\udcff' in name for name in want):
+                # Names that aren't UTF-8: a known gap that must be loud.
+                counts['a name is not UTF-8'] += 1
+                same = got == 'failed'
+            else:
+                counts['files'] += len(want)
+                counts['empty'] += not want
+                extra = Counter(got) - Counter(want)
+                if len(want) > 1 and extra and not any(os.path.isfile(cwd / name) for name in extra):
+                    # Allowed: files nobody can reach, when there are at least two others.
+                    counts['with unreachable files'] += 1
+                    got = sorted((Counter(got) - extra).elements())
+                same = got == want and run.stderr == want_log
+            if not same:
+                bad += 1
+                if bad <= 5:
+                    print(f'FAIL cwd={cwd} root={root!r} paths={paths} all={all_files} cores={cores}')
+                    print('   status', run.returncode, 'stderr', run.stderr[:200], 'want', want_log[:200])
+                    if not isinstance(want, str) and got != 'failed':
+                        print('   missing', list((Counter(want) - Counter(got)).elements())[:8])
+                        print('   extra  ', list((Counter(got) - Counter(want)).elements())[:8])
+                    else:
+                        print('   want', want if isinstance(want, str) else want[:8], 'got', got[:8])
+
+    home = os.getcwd()
+    if only:
+        for root, paths in (('', ['.']), ('', ['django']), (str(only), [str(only)]), ('', ['README.rst'])):
+            for all_files in (False, True):
+                compare(only, root, paths, all_files)
+        for cwd, paths in ((only / 'django', ['.']), (only / 'docs', ['..'])):
+            compare(cwd, '', paths, False)
+    for _ in range(trees):
+        # Deep enough that `..` in a test stays inside.
+        box = Path(tempfile.mkdtemp(prefix='engine-gate-')).resolve()
+        base = box / 'x/y/z'
+        base.mkdir(parents=True)
+        make_tree(rng, base)
+        before = bad
+        for _ in range(12):
+            compare(*pick_case(rng, base))
+        os.chdir(home)
+        if bad > before and bad <= 5:
+            print(f'   kept {base}')
+            continue
+        subprocess.run(['chmod', '-R', 'u+rwx', str(box)], check=True)
+        shutil.rmtree(box)
+    os.chdir(home)
+    print(f'listing: {bad} wrong; ' + ', '.join(f'{n} {k}' for k, n in counts.items()))
+    return not bad
+
+
+def record(data: bytes) -> bytes:
+    return struct.pack('<I', len(data)) + data
+
+
+def python_lines(data: bytes) -> bytes:
+    try:
+        lines = io.TextIOWrapper(io.BytesIO(data), encoding='utf-8').readlines()
+    except UnicodeDecodeError:
+        return b'\xff' * 4
+    out = [struct.pack('<I', len(lines))]
+    for line in lines:
+        out += [record(line.rstrip().encode()), record(line.removesuffix('\n').encode())]
+    return b''.join(out)
+
+
+PIECES = [
+    b'\n', b'\r', b'\r\n', b'\n\r', b' ', b'\t', b'\x0b', b'\x0c', b'\x1c', b'\x1d', b'\x1e', b'\x1f', b'\xc2\x85',
+    b'\xc2\xa0', b'\xe1\x9a\x80', b'\xe2\x80\x80', b'\xe2\x80\x8a', b'\xe2\x80\x8b', b'\xe2\x80\xa8', b'\xe2\x80\xa9',
+    b'\xe2\x80\xaf', b'\xe2\x81\x9f', b'\xe3\x80\x80', b'\xe3\x80\x81', b'\xef\xbb\xbf', b'\x00', b'a', b'word', b'x' * 40,
+    b'\xc3\xa9', b'\xf0\x9f\x94\x91', b'\x7f', b'!',
+]
+INVALID = [b'\xff', b'\x80', b'\xc0\x80', b'\xe2\x80', b'\xed\xa0\x80', b'\xf4\x90\x80\x80', b'\xf0\x9f']
+
+
+def check_lines(probe: Path, count: int, rng: random.Random, corpus) -> bool:
+    inputs = [b'', b'\n', b'\r', b'\r\n', b'a', b'a\r', b'\xef\xbb\xbf', *corpus]
+    for i in range(count):
+        parts = [rng.choice(PIECES) for _ in range(rng.choice([2, 5, 20, 100]))]
+        if i % 10 == 0:
+            parts.insert(rng.randrange(len(parts)), rng.choice(INVALID))
+        if i % 25 == 0:
+            parts = [bytes(rng.randrange(256) for _ in range(rng.randrange(6)))]
+        inputs.append(b''.join(parts))
+    for data in corpus[:200]:
+        inputs += [data.replace(b'\n', b'\r\n'), data.replace(b'\n', b'\r'), data[:len(data) // 2]]
+    path = CACHE / 'lines.bin'
+    path.write_bytes(b''.join(map(record, inputs)))
+    got = subprocess.run([probe, 'lines', path], capture_output=True, check=True).stdout
+    at = bad = invalid = 0
+    for data in inputs:
+        want = python_lines(data)
+        invalid += want == b'\xff' * 4
+        if got[at:at + len(want)] != want:
+            bad += 1
+            print(f'FAIL lines of {data[:80]!r}: want {want[:80]!r}, got {got[at:at + 80]!r}')
+            break
+        at += len(want)
+    bad += at != len(got) and not bad
+    print(f'lines: {bad} wrong of {len(inputs)} inputs, {invalid} of them not text, {len(got)} bytes of answers')
+    return not bad
+
+
+def check_paths(probe: Path, count: int, rng: random.Random) -> bool:
+    words = ['a', 'b', '..', '.', '', 'caf\u00e9', '\u65e5', '.x', '..y', '/', '//', 'ab']
+    cases = []
+    for _ in range(count):
+        def path():
+            return rng.choice(['', '/', '//', '///', './', '../']) + '/'.join(rng.choices(words, k=rng.randint(1, 6)))
+        cases.append(('/' + '/'.join(rng.choices(['a', 'b', '\u65e5'], k=rng.randint(1, 3))), path() or 'a', rng.choice(['', path()])))
+    file = CACHE / 'paths.bin'
+    file.write_bytes(b''.join(record(part.encode()) for case in cases for part in case))
+    got = subprocess.run([probe, 'paths', file], capture_output=True, check=True).stdout
+    want, real, bad = [], os.getcwd, 0
+    for cwd, path, start in cases:
+        os.getcwd = lambda: cwd
+        want.append(b''.join(record(x.encode()) for x in (
+            posixpath.normpath(path), posixpath.relpath(path, start), path[len(start + '/'):],
+        )))
+    os.getcwd = real
+    at = 0
+    for case, answer in zip(cases, want):
+        if got[at:at + len(answer)] != answer:
+            bad += 1
+            print(f'FAIL paths {case}: want {answer!r}, got {got[at:at + len(answer) + 8]!r}')
+            break
+        at += len(answer)
+    print(f'paths: {bad} wrong of {len(cases)} cases')
+    return not bad
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--trees', type=int, default=150)
+    parser.add_argument('--seed', type=int, default=1)
+    args = parser.parse_args()
+    check_reference()
+    CACHE.mkdir(exist_ok=True)
+    os.environ.update(IDENTITY)
+    probe = build('detect_secrets.engine_probe.main', 'engine-probe')
+    django = (CACHE / 'corpus/django').resolve()
+    corpus = [p.read_bytes() for p in sorted(django.glob('tests/**/*')) if p.is_file() and '.git' not in p.parts]
+    rng = random.Random(args.seed)
+    ok = check_paths(probe, 20_000, rng)
+    ok = check_lines(probe, 20_000, rng, corpus) and ok
+    ok = check_listing(probe, args.trees, rng, django) and ok
+    return 0 if ok else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

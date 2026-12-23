@@ -1,0 +1,336 @@
+/// `get_files_to_scan`: which files a scan looks at.
+///
+/// The original resolves every path it meets with `realpath`, one `lstat` per path component. Here
+/// a directory listing already says what is a link, and `os.walk` never enters a linked directory,
+/// so only links need resolving. The answers are the same.
+namespace detect_secrets.engine
+
+/// A directory still to be listed.
+priv struct Dir {
+    /// How to open it.
+    open: str,
+    /// Its `realpath`.
+    real: str,
+}
+
+/// What one worker found.
+priv struct Found {
+    files: Vec<str> = [],
+    /// Links met on the way, by real parent directory and name.
+    links: Vec<str> = [],
+    /// Some directory couldn't be listed, so `links` may miss some.
+    partial: bool = false,
+    error: Option<std.sys.IoError> = .None,
+}
+
+/// Where paths are cut and how they are checked. The rules of `get_relative_path`.
+priv struct Place {
+    cwd: str,
+    /// The real root, or `cwd` when no root was given.
+    base: str,
+    /// `cwd == base`: only regular files count.
+    checked: bool,
+    all_files: bool,
+}
+
+/// `get_files_to_scan`: paths relative to `root`, or to the working directory if it is empty.
+/// They come in no particular order, and a file met twice is listed twice.
+///
+/// One difference: with two or more files, files in a directory that may be listed but not entered
+/// are included, where the original leaves them out. Nobody can read them, so no scan can tell.
+pub fn list_files(paths: Vec<str>, all_files: bool, root: str) -> Vec<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    list_files_with(paths, all_files, root, 0)?
+}
+
+/// `list_files` with at most `cores` workers; 0 means one per CPU.
+pub fn list_files_with(paths: Vec<str>, all_files: bool, root: str, cores: u64) -> Vec<str>
+needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let cwd = std.sys.Fs.resolve(".")?
+    let base = if root.is_empty() { cwd.clone() } else { detect_secrets.pypath.realpath(cwd, root)? }
+    let place = Place { checked: cwd == base, all_files, cwd, base }
+    let dirs: Vec<Dir> = []
+    let listed: Vec<str> = []
+    for path in paths {
+        let kind = detect_secrets.pypath.kind_of(path)
+        if kind is .Some(.Dir) {
+            dirs.push(Dir { open: path.clone(), real: detect_secrets.pypath.realpath(place.cwd, path)? })
+        } else if kind is .Some(.File) {
+            // The original checks the path from the working directory, then joins it to the root.
+            let real = detect_secrets.pypath.realpath_from(place.base, path)?
+            if place.relative(real) is .Some(name) { listed.push(name) }
+        }
+    }
+    // Without a directory among the paths, git is never asked.
+    if dirs.len() == 0 { return listed }
+    let covers = false
+    for d in dirs { if d.real == place.base { covers = true } }
+
+    let workers = worker_count(cores)
+    let git_dir = if root.is_empty() { "" } else { place.base.clone() }
+    let (found, answer) = walk(place, move dirs, git_dir, workers)?
+    for name in move found.files { listed.push(name) }
+    if all_files { return reachable(place, move listed) }
+    let .Some(tracked) = answer else { return [] }
+    let (top, names) = move tracked
+    if names.len() == 0 { return [] }
+    reachable(place, move keep_tracked(place, move listed, top, names, found.links, covers && !found.partial, workers)?)
+}
+
+/// Drops files that can't be looked at, if that could leave fewer than two. A scan of exactly one
+/// file has rules of its own, so that count must be right.
+priv fn reachable(p: Place, move files: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    if !p.checked { return files }
+    let seen: Vec<u64> = []
+    for i in 0..files.len() {
+        if detect_secrets.pypath.kind_of(files[i]) is .Some(.File) { seen.push(i) }
+        if seen.len() == 2 { return files }
+    }
+    let out: Vec<str> = []
+    for i in seen { out.push(files[i].clone()) }
+    out
+}
+
+/// How many workers `cores` asks for.
+priv fn worker_count(cores: u64) -> u64 needs { std.tasks.Tasks } {
+    if cores == 0 { std.tasks.Tasks.width() } else { cores }
+}
+
+/// `get_relative_path` for a path that is already real.
+priv fn Place.relative(p: Place, real: str) -> Option<str> needs { std.sys.Fs } {
+    let name: view str = real[detect_secrets.pypath.cut_at(real, p.base)..real.len()]
+    if name.is_empty() { return .None }
+    if p.checked && !(detect_secrets.pypath.kind_of(name) is .Some(.File)) { return .None }
+    .Some(name.to_owned())
+}
+
+/// Lists every directory below `dirs`, and asks git for the tracked files at the same time.
+priv fn walk(place: Place, move dirs: Vec<Dir>, git_dir: str, workers: u64)
+    -> (Found, Option<(str, detect_secrets.git.Tracked)>)
+needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    // While git runs, the walk is free.
+    let ask = !place.all_files
+    let guess = ask && has_git_dir(place.base)
+    let left = std.sync.Atomic.new<u64>(dirs.len())
+    let waiting = std.sync.Atomic.new<u64>(0)
+    let stop = std.sync.Atomic.new<bool>(false)
+    let queue = std.sync.Channel.unbounded<Vec<Dir>>()
+    let _ = queue.send(move dirs)
+    let parts = std.tasks.run_workers(workers) { i =>
+        let git: Result<GitPart, std.sys.IoError> = if ask && i == 0 {
+            let top = try detect_secrets.git.top_level(git_dir)
+            // Without a repository nothing is scanned, and the tree may be huge.
+            if !(top is .Ok(.Some(_))) {
+                stop.store(true, .Relaxed)
+                queue.close()
+            }
+            match move top { .Ok(dir) => .Ok(.Top(dir)), .Err(e) => .Err(e) }
+        } else if guess && i == 1 {
+            try { GitPart.Names(detect_secrets.git.ls_files(place.base)?) }
+        } else { .Ok(.Nothing) }
+        let found = Found {}
+        walk_worker(place, queue, left, waiting, stop, mut found)
+        (found, git)
+    }
+    queue.release()
+    let all = Found {}
+    let top: Option<str> = .None
+    let names: Option<detect_secrets.git.Tracked> = .None
+    for part in move parts {
+        let (found, git) = move part
+        if all.error is .None { all.error = found.error.clone() }
+        all.partial = all.partial || found.partial
+        for f in move found.files { all.files.push(f) }
+        for l in move found.links { all.links.push(l) }
+        match move git {
+            .Err(e) => { fail e }
+            .Ok(.Top(t)) => { top = t }
+            .Ok(.Names(n)) => { names = n }
+            .Ok(.Nothing) => {}
+        }
+    }
+    // Without a repository the original never starts to walk, so an error there never happened.
+    if ask && top is .None { return (all, .None) }
+    if all.error is .Some(e) { fail e.clone() }
+    let .Some(at) = top else { return (all, .None) }
+    if !(guess && workers > 1 && at == place.base) { names = detect_secrets.git.ls_files(at)? }
+    if move names is .Some(n) { return (all, .Some((at, n))) }
+    (all, .None)
+}
+
+priv enum GitPart {
+    Nothing,
+    Top { dir: Option<str> },
+    Names { names: Option<detect_secrets.git.Tracked> },
+}
+
+priv fn has_git_dir(dir: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(detect_secrets.pypath.join(dir, ".git"))? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn walk_worker(
+    place: Place, queue: std.sync.Channel<Vec<Dir>>, left: std.sync.Atomic<u64>,
+    waiting: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>, mut found: Found,
+) needs { std.sys.Fs } {
+    let todo: Vec<Dir> = []
+    while !stop.load(.Relaxed) {
+        if todo.len() == 0 {
+            waiting.fetch_add(1, .Relaxed)
+            let more = try queue.recv()
+            waiting.fetch_sub(1, .Relaxed)
+            let .Ok(batch) = more else { return }
+            todo = batch
+            continue
+        }
+        let dir = todo.pop() ?? { return }
+        let before = todo.len()
+        list_dir(place, dir, mut todo, mut found)
+        let new = todo.len() - before
+        // Count the children before giving up the parent, so the count can't reach 0 early.
+        if new > 0 { left.fetch_add(new, .AcqRel) }
+        if left.fetch_sub(1, .AcqRel) == 1 {
+            queue.close()
+            return
+        }
+        if todo.len() > 1 && waiting.load(.Relaxed) > queue.len() {
+            let half: Vec<Dir> = []
+            for _ in 0..todo.len() / 2 { half.push(todo.pop() ?? { break }) }
+            let _ = queue.send(move half)
+        }
+    }
+}
+
+/// One step of `os.walk`: adds the files of `dir` to `found` and its directories to `todo`.
+priv fn list_dir(place: Place, dir: Dir, mut todo: Vec<Dir>, mut found: Found) needs { std.sys.Fs } {
+    let listing = try { std.sys.Fs.list_lossless(dir.open)? } catch {
+        std.sys.IoError { .. } => {
+            // `os.walk` skips a directory it can't read.
+            found.partial = true
+            return
+        }
+    }
+    if place.all_files && listing.invalid.len() > 0 {
+        // Python carries such names as lone surrogates. A `str` here can't hold them.
+        found.error = .Some(std.sys.io(.Invalid, "${dir.open}: a file name is not valid UTF-8"))
+    }
+    let cut = detect_secrets.pypath.cut_at(dir.real, place.base)
+    let inside = dir.real == place.base || dir.real.len() > place.base.len()
+        && dir.real.starts_with(place.base) && dir.real.byte(place.base.len()) == '/'
+    let prefix: view str = dir.real[cut..dir.real.len()]
+    for e in listing.entries {
+        match e.kind {
+            .File if inside => { found.files.push(detect_secrets.pypath.join(prefix, e.name)) }
+            .Dir => {
+                todo.push(Dir {
+                    open: detect_secrets.pypath.join(dir.open, e.name),
+                    real: detect_secrets.pypath.join(dir.real, e.name),
+                })
+            }
+            _ => {
+                let path = detect_secrets.pypath.join(dir.open, e.name)
+                let link = e.kind is .Symlink
+                if link { found.links.push(detect_secrets.pypath.join(dir.real, e.name)) }
+                if link && (detect_secrets.pypath.kind_of(path) is .Some(.Dir)) { continue }
+                let real = if link {
+                    try { detect_secrets.pypath.realpath_from(dir.real, e.name)? } catch {
+                        bad => { found.error = .Some(bad); return }
+                    }
+                } else { detect_secrets.pypath.join(dir.real, e.name) }
+                if place.relative(real) is .Some(name) { found.files.push(name) }
+            }
+        }
+    }
+}
+
+/// Keeps the files `get_tracked_files` would have named.
+///
+/// It names the `realpath` of each tracked path. For a path without links that is the path itself, so
+/// a listed file that git tracks by the same name always stays. A tracked link can also name some
+/// other file; those are worked out only if an untracked file was listed.
+priv fn keep_tracked(
+    place: Place, move listed: Vec<str>, top: str, names: detect_secrets.git.Tracked, links: Vec<str>,
+    all_links: bool, workers: u64,
+) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let direct = place.base == top && !names.broken
+    let kept: Vec<str> = []
+    let others: Vec<str> = []
+    let near: u64 = 0
+    for name in move listed {
+        let at = if direct { names.find(name, near) } else { Option<u64>.None }
+        if at is .Some(i) {
+            near = i + 1
+            kept.push(name)
+        } else {
+            others.push(name)
+        }
+    }
+    if others.len() == 0 { return kept }
+    let named: Set<str> = Set.new()
+    if direct && all_links {
+        for link in links {
+            let name: view str = link[detect_secrets.pypath.cut_at(link, top)..link.len()]
+            if names.find(name, 0) is .Some(_) { named.insert(detect_secrets.pypath.realpath_from(top, name)?) }
+            let i = names.first_inside(name)
+            while i < names.len() && names.name(i).starts_with(name) && names.name(i).byte(name.len()) == '/' {
+                named.insert(detect_secrets.pypath.realpath_from(top, names.name(i))?)
+                i += 1
+            }
+        }
+    } else {
+        named = tracked_targets(top, names, workers)?
+    }
+    let real_top = if place.cwd == top { place.cwd.clone() } else { "" }
+    let targets: Set<str> = Set.new()
+    for real in named.items_view() {
+        let name: view str = real[detect_secrets.pypath.cut_at(real, top)..real.len()]
+        if name.is_empty() { continue }
+        targets.insert(name.to_owned())
+    }
+    for name in move others {
+        // Python drops tracked names that aren't files, but only when it runs from the top.
+        if targets.contains(name) && (real_top.is_empty() || (detect_secrets.pypath.kind_of(name) is .Some(.File))) {
+            kept.push(name)
+        }
+    }
+    kept
+}
+
+/// The `realpath` of every tracked path.
+priv fn tracked_targets(top: str, names: detect_secrets.git.Tracked, workers: u64) -> Set<str>
+needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let runs = if names.len() < 256 { 1 } else { workers }
+    let parts = std.tasks.run_workers(runs) { i =>
+        try { some_targets(top, names, names.len() * i / runs, names.len() * (i + 1) / runs)? }
+    }
+    let out: Set<str> = Set.new()
+    for part in move parts {
+        match move part {
+            .Ok(list) => { for real in move list { out.insert(real) } }
+            .Err(e) => { fail e }
+        }
+    }
+    out
+}
+
+priv fn some_targets(top: str, names: detect_secrets.git.Tracked, from: u64, to: u64) -> Vec<str>
+needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    // Names are sorted, so neighbours often share their directory.
+    let dir = ""
+    let real_dir = ""
+    for i in from..to {
+        let name = names.name(i)
+        let cut = name.len()
+        while cut > 0 && name.byte(cut - 1) != '/' { cut -= 1 }
+        if cut == 0 || name.starts_with("/") {
+            out.push(detect_secrets.pypath.realpath_from(top, name)?)
+            continue
+        }
+        if name[0..cut] != dir {
+            dir = name[0..cut]
+            real_dir = detect_secrets.pypath.realpath_from(top, dir)?
+        }
+        out.push(detect_secrets.pypath.realpath_from(real_dir, name[cut..name.len()])?)
+    }
+    out
+}

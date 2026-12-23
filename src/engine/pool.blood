@@ -1,0 +1,159 @@
+/// Reads files and scans them on several threads.
+namespace detect_secrets.engine
+
+/// A secret and the name of the file it belongs to in the results. The original can file a secret
+/// under one name and have it carry another: with `-C`, `a.py` holds a secret whose own `filename`
+/// is `root/a.py`.
+pub struct Finding {
+    pub file: str,
+    pub secret: detect_secrets.model.Secret,
+}
+
+/// Files a worker takes at a time.
+priv const BATCH: u64 = 8
+
+/// One more worker is worth starting for this many files.
+priv const FILES_PER_WORKER: u64 = 16
+
+/// `SecretsCollection.scan_files` over `cores` workers; 0 means one per CPU.
+pub fn Scanner.scan_files(s: Scanner, files: Vec<str>, root: str, cores: u64) -> detect_secrets.state.Collection
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let all = detect_secrets.state.Collection.new()
+    for f in move s.find_secrets(files, root, cores)? {
+        all.add(move f.secret)
+    }
+    all
+}
+
+/// `scan_files` before the secrets are collected: in the order of `files`, then as found.
+pub fn Scanner.find_secrets(s: Scanner, files: Vec<str>, root: str, cores: u64) -> Vec<Finding>
+needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let cwd = std.sys.Fs.resolve(".")?
+    // One file takes another path through the original, with other rules for its name.
+    let single = files.len() == 1
+    let paths: Vec<str> = Vec.with_capacity(files.len())
+    for f in files {
+        let name = if single { detect_secrets.pypath.convert_local(f) } else { f.clone() }
+        paths.push(detect_secrets.pypath.join(root, name))
+    }
+    // Several files are scanned by child processes, which always check this, even with `-C`.
+    let regular_only = !single || s.has_filter("detect_secrets.filters.common.is_invalid_file")
+    let out: Vec<Finding> = []
+    for part in move s.each_file(paths, regular_only, .None, cores) {
+        let file = if single { detect_secrets.pypath.convert_local(files[0]) } else {
+            detect_secrets.pypath.relpath(cwd, paths[part.file], root)
+        }
+        for secret in move part.secrets { out.push(Finding { file: file.clone(), secret }) }
+    }
+    out
+}
+
+/// What `--only-allowlisted` found.
+pub struct Allowlisted {
+    pub findings: Vec<Finding>,
+    /// Whether any file could be read as text. From then on the original's settings, which it prints,
+    /// lack `is_line_allowlisted`.
+    pub reached: bool,
+}
+
+/// `--only-allowlisted`: every file on its own, by the name it was listed under. The files are not
+/// joined to the root, because the original forgets to. See `scan_allowlisted_bytes` for `s`.
+pub fn Scanner.find_allowlisted(s: Scanner, files: Vec<str>, cores: u64) -> Allowlisted
+needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { EmptyFile } {
+    let regular_only = s.has_filter("detect_secrets.filters.common.is_invalid_file")
+    let out: Vec<Finding> = []
+    let reached = std.sync.Atomic.new<bool>(false)
+    for part in move s.each_file(files, regular_only, .Some(reached), cores) {
+        if part.empty { fail EmptyFile { name: files[part.file].clone() } }
+        for secret in move part.secrets { out.push(Finding { file: files[part.file].clone(), secret }) }
+    }
+    Allowlisted { findings: out, reached: reached.load(.Relaxed) }
+}
+
+priv fn Scanner.has_filter(s: Scanner, name: str) -> bool {
+    for f in s.settings.filters { if f.name == name { return true } }
+    false
+}
+
+/// What scanning one file gave. Files without secrets are left out.
+priv struct FileResult {
+    file: u64,
+    secrets: Vec<detect_secrets.model.Secret>,
+    /// `scan_allowlisted_bytes` failed.
+    empty: bool,
+}
+
+/// Scans every path and returns the results in the order of `paths`. With `reached`, looks only for
+/// allowlisted secrets.
+priv fn Scanner.each_file(s: Scanner, paths: Vec<str>, regular_only: bool, reached: Option<view std.sync.Atomic<bool>>, cores: u64)
+    -> Vec<FileResult>
+needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if s.settings.plugins.len() == 0 {
+        for _ in 0..paths.len() { std.sys.Stdio.eprintln("[scan]\tERROR\tNo plugins to scan with!") }
+        return []
+    }
+    let limit = paths.len() / FILES_PER_WORKER + 1
+    let asked = worker_count(cores)
+    let workers = if asked < limit { asked } else { limit }
+    let next = std.sync.Atomic.new<u64>(0)
+    let parts = std.tasks.run_workers(workers) { _ => s.worker(paths, next, regular_only, reached) }
+    let all: Vec<FileResult> = []
+    for part in move parts {
+        for r in move part { all.push(r) }
+    }
+    all.sort_by { (a: FileResult, b: FileResult) -> Ordering => a.file.cmp(b.file) }
+    all
+}
+
+priv fn Scanner.worker(
+    s: Scanner, paths: Vec<str>, next: std.sync.Atomic<u64>, regular_only: bool,
+    reached: Option<view std.sync.Atomic<bool>>,
+) -> Vec<FileResult> needs { std.sys.Fs } {
+    let out: Vec<FileResult> = []
+    let work = Work.new(s)
+    while true {
+        let from = next.fetch_add(BATCH, .Relaxed)
+        if from >= paths.len() { break }
+        let to = if from + BATCH < paths.len() { from + BATCH } else { paths.len() }
+        for i in from..to {
+            if s.filters.skips_file(paths[i], mut work.filters) { continue }
+            // The original only logs a file it can't read, at a level nobody sees by default.
+            let .Some(data) = read_file(paths[i], regular_only) else { continue }
+            let secrets: Vec<detect_secrets.model.Secret> = []
+            let empty = false
+            if reached is .Some(flag) {
+                try {
+                    if s.scan_allowlisted_bytes(paths[i], move data, mut work, mut secrets)? { flag.store(true, .Relaxed) }
+                } catch {
+                    EmptyFile { .. } => { empty = true }
+                }
+            } else {
+                s.scan_owned(paths[i], move data, mut work, mut secrets)
+            }
+            if empty || secrets.len() > 0 { out.push(FileResult { file: i, secrets, empty }) }
+        }
+    }
+    out
+}
+
+/// The bytes of the file at `path`, or `.None` if it can't be read. With `regular_only`, a pipe or a
+/// device counts as unreadable.
+pub fn read_file(path: str, regular_only: bool) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    // Opening a pipe nobody writes to would hang, unless asked not to wait.
+    let how: std.sys.OpenHow = if regular_only { .ReadNonBlock } else { .Read }
+    try {
+        let fd = std.sys.Fs.open(path, how)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let about = std.sys.Fs.stat_fd(fd)?
+        let regular = about.kind is .File
+        if regular_only && !regular { return .None }
+        // Room for one more byte than needed, so a file that grew shows.
+        let data = std.bytes.Bytes.with_capacity(about.len + 1)
+        while true {
+            let got = std.sys.Fs.read_some_max(fd, mut data, 1 << 30)?
+            // One read is enough for a regular file, unless its size is unknown, as in `/proc`.
+            if got == 0 || (regular && about.len > 0 && data.len() == about.len) { break }
+        }
+        .Some(data)
+    } catch { std.sys.IoError { .. } => .None }
+}

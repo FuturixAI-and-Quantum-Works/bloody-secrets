@@ -1,0 +1,131 @@
+/// Development tool for `tools/engine_gate.py` and `tools/engine_bench.py`.
+namespace detect_secrets.engine_probe
+
+/// Args: a command and its operands.
+///
+/// - `list ALL CORES ROOT PATH...` prints what `list_files_with` returns, each name ended by NUL.
+///   ALL is `1` for `--all-files`.
+/// - `lines FILE` reads records (a little-endian `u32` length, then bytes), treats each as a file and
+///   answers with records: a `u32` count of lines, or `ffffffff` for bytes that aren't text, then two
+///   records per line, stripped and not.
+/// - `paths FILE` reads records in groups of three, CWD PATH START, and answers `normpath(PATH)`,
+///   `relpath(PATH, START)` and `PATH[len(START + '/'):]` as records.
+/// - `time CORES` times the stages of a scan of the working directory, without searching.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    provide { std.tasks.PoolTasks } {
+        try {
+            if args.len() >= 4 && args[0] == "list" { list(args)?; return 0 }
+            if args.len() == 2 && args[0] == "lines" { lines(args[1])?; return 0 }
+            if args.len() == 2 && args[0] == "paths" { paths(args[1])?; return 0 }
+            if args.len() == 2 && args[0] == "time" { time(std.num.parse_u64(args[1])?)?; return 0 }
+        } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("engine-probe: $path"); return 1 }
+            std.Malformed { .. } | std.Overflow { .. } => {}
+        }
+    }
+    std.sys.Stdio.eprintln("usage: engine-probe list|lines|paths|time ...")
+    2
+}
+
+fn list(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let names: Vec<str> = []
+    for i in 4..args.len() { names.push(args[i].clone()) }
+    let cores = std.num.parse_u64(args[2])?
+    let out = std.bytes.Bytes.new()
+    for name in detect_secrets.engine.list_files_with(names, args[1] == "1", args[3], cores)? {
+        out.push_str(name)
+        out.push_byte(0)
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// The records in `data`.
+fn records(data: [u8]) -> Vec<[u8]> {
+    let out: Vec<[u8]> = []
+    let at: u64 = 0
+    while at + 4 <= data.len() {
+        let n = std.bytes.load_u32_le(data, at).to_u64()
+        let body: [u8] = data[at + 4..at + 4 + n]
+        out.push(body.clone())
+        at += 4 + n
+    }
+    out
+}
+
+fn record(mut out: std.bytes.Bytes, body: [u8]) {
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+}
+
+fn lines(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let out = std.bytes.Bytes.new()
+    let lines = detect_secrets.model.Lines.new()
+    for body in records(data) {
+        let copy = std.bytes.Bytes.new()
+        copy.push_bytes(body)
+        let .Some(text) = detect_secrets.engine.decode(move copy) else {
+            out.push_u32_le(0xffff_ffff)
+            continue
+        }
+        lines.adopt(move text)
+        out.push_u32_le(lines.len().to_u32())
+        for i in 0..lines.len() {
+            record(mut out, lines.line(i))
+            record(mut out, lines.unstripped(i))
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+fn paths(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let data = std.sys.Fs.read(path)?
+    let all = records(data)
+    let out = std.bytes.Bytes.new()
+    for i in 0..all.len() / 3 {
+        let cwd = std.text.from_utf8_slice(all[i * 3])?
+        let name = std.text.from_utf8_slice(all[i * 3 + 1])?
+        let start = std.text.from_utf8_slice(all[i * 3 + 2])?
+        record(mut out, detect_secrets.pypath.normpath(name))
+        record(mut out, detect_secrets.pypath.relpath(cwd, name, start))
+        record(mut out, name[detect_secrets.pypath.cut_at(name, start)..name.len()])
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+fn time(cores: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t0 = std.perf.now_ns()
+    let files = detect_secrets.engine.list_files_with(["."], false, "", cores)?
+    let t1 = std.perf.now_ns()
+    let workers = if cores == 0 { std.tasks.Tasks.width() } else { cores }
+    let read = each(files, workers, 0)
+    let t2 = std.perf.now_ns()
+    let split = each(files, workers, 2)
+    let t3 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("${files.len()} files, $read bytes, $split lines")
+    std.sys.Stdio.eprintln("list ${(t1 - t0) / 1000} us, read ${(t2 - t1) / 1000} us, read+decode+split ${(t3 - t2) / 1000} us")
+}
+
+/// Reads every file, and decodes and splits it if `stage` is 2.
+fn each(files: Vec<str>, workers: u64, stage: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    let next = std.sync.Atomic.new<u64>(0)
+    let sums = std.tasks.run_workers(workers) { _ => {
+        let lines = detect_secrets.model.Lines.new()
+        let sum: u64 = 0
+        while true {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= files.len() { break }
+            let .Some(data) = detect_secrets.engine.read_file(files[i], true) else { continue }
+            if stage == 0 { sum += data.len(); continue }
+            let .Some(text) = detect_secrets.engine.decode(move data) else { continue }
+            lines.adopt(move text)
+            sum += lines.len()
+        }
+        sum
+    } }
+    let total: u64 = 0
+    for s in sums { total += s }
+    total
+}

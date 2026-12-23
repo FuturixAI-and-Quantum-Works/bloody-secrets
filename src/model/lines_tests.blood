@@ -13,3 +13,40 @@ test "lines keep their own text and can be reused" {
     lines.push("four")
     assert lines.len() == 1 && std.bytes.eq(lines.line(0), "four")
 }
+
+test "an adopted file keeps its text and hides line endings and trailing space" {
+    let lines = Lines.new()
+    lines.push("left over")
+    lines.adopt("a \n\nb\u{a0}\u{3000}\x1f\n  c")
+    assert lines.len() == 4
+    assert std.bytes.eq(lines.line(0), "a") && std.bytes.eq(lines.unstripped(0), "a ")
+    assert lines.line(1).len() == 0
+    assert std.bytes.eq(lines.line(2), "b")
+    assert std.bytes.eq(lines.unstripped(2), "b\u{a0}\u{3000}\x1f")
+    assert std.bytes.eq(lines.line(3), "  c") && std.bytes.eq(lines.unstripped(3), "  c")
+    assert lines.line_at(0, 0) == 0 && lines.line_at(2, 0) == 0
+    assert lines.line_at(3, 0) == 1 && lines.line_at(4, 1) == 2
+    assert lines.line_at(lines.bytes().len(), 0) == 3
+    lines.adopt("")
+    assert lines.len() == 0
+    lines.clear()
+    lines.push("x \n")
+    lines.push("y")
+    lines.rstrip()
+    assert std.bytes.eq(lines.line(0), "x") && std.bytes.eq(lines.unstripped(0), "x \n")
+    assert std.bytes.eq(lines.line(1), "y")
+}
+
+test "line_at finds every line of a long file" {
+    let text = std.bytes.Bytes.new()
+    for i in 0..500 { text.push_u64(i); text.push_byte('\n') }
+    let lines = Lines.new()
+    lines.adopt(text.to_str()?)
+    assert lines.len() == 500
+    let from: u64 = 0
+    for offset in 0..lines.bytes().len() {
+        from = lines.line_at(offset, from)
+        assert lines.start(from) <= offset && offset <= lines.start(from) + lines.line(from).len()
+        assert lines.line_at(offset, 0) == from
+    }
+}
