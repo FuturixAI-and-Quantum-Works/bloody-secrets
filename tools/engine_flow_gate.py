@@ -60,7 +60,7 @@ def install_fakes():
 
     class Second(RegexBasedDetector):
         secret_type = 'Second Kind'
-        denylist = [re.compile(r'K[0-9]+')]
+        denylist = [re.compile(r'K[0-9\ud800-\udfff]+')]
 
         def analyze_line(self, filename, line, line_number=0, context=None, **kwargs):
             if determine_file_type(filename) == FileType.GO:
@@ -97,6 +97,11 @@ def install_fakes():
     def transformer(how, is_eager, accepts, words):
         def parse_file(file):
             text = file.read()
+            if how == 'yaml':
+                for word in ('RAISE', 'ENDLESS', 'CANNOT'):
+                    if word in text:
+                        raise ValueError(word)
+                text = text.replace('LONE', '\ud83d')
             if not any(word in text for word in words):
                 raise ParsingError
             return wrap(text, how)
@@ -145,6 +150,12 @@ def reference(state, mode: str, root: str, files):
     state.allowlist, state.invalid = True, mode != 'custom'
     if mode == 'string':
         return [('', s) for s in scan.scan_line(files[0])]
+    if mode == 'hook':
+        from detect_secrets.core.secrets_collection import SecretsCollection
+        found = SecretsCollection()
+        for name in files:
+            found.scan_file(name)
+        return [(name, secret) for name, group in found.data.items() for secret in group]
     if mode == 'allowlisted':
         rows = []
         for name in files:
@@ -186,7 +197,8 @@ WORDS = [
     '\n', '\r\n', '\r', ' ', '\u3000', '\x1f\n', 'NEXT\n', 'NEXT \n', 'NEXT\r\n', '\u00e9',
 ]
 SWITCHES = ['', '', '', 'INI', 'YAML', 'HEAD', 'INI NONE', 'YAML NONE', 'HEAD NONE', 'INI MORE', 'YAML MORE', 'HEAD MORE',
-            'INI YAML', 'HEAD YAML']
+            'INI YAML', 'HEAD YAML', 'YAML K1LONE', 'YAML K1LONE SKIPLINE', 'YAML LONE K2', 'YAML LONE9 K19']
+FAILURES = ['RAISE', 'ENDLESS', 'CANNOT', 'YAML K9LONE', 'INI RAISE']
 NAMES = ['a.py', 'b.yaml', 'c.txt', 'd', 'e.go', 'skipfile.py', 'sub/f.txt', 'back\\slash.txt', 'sub/g.yaml', 'link.txt']
 
 
@@ -195,7 +207,7 @@ def random_file(rng: random.Random) -> bytes:
         return rng.choice([b'', b'\n', b' ', b'S1\xff', b'\r'])
     words = rng.choices(WORDS, k=rng.choice([1, 4, 12, 40]))
     if rng.random() < 0.7:
-        words.insert(rng.randrange(len(words) + 1), rng.choice(SWITCHES))
+        words.insert(rng.randrange(len(words) + 1), rng.choice(FAILURES if rng.random() < 0.05 else SWITCHES))
     if rng.random() < 0.5:
         words = [w for w in words if not re.match('[SK][0-9]', w)] + ['HEAD', 'S5'][:rng.randrange(3)]
     return rng.choice(['', ' ']).join(words).encode()
@@ -216,11 +228,15 @@ def check_flow(probe: Path, rounds: int, rng: random.Random) -> bool:
             (base / 'top/back').mkdir()
             (base / 'top/back/slash.txt').write_bytes(random_file(rng))
         for _ in range(12):
-            mode = rng.choice(['files', 'files', 'custom', 'allowlisted', 'string'])
+            mode = rng.choice(['files', 'files', 'custom', 'hook', 'allowlisted', 'string'])
             cwd, root = rng.choice([('top', ''), ('top', '.'), ('.', 'top'), ('.', './top/'), ('top/sub', '..'),
                                     ('.', str(base / 'top'))])
             files = rng.sample([*NAMES, 'nope', 'sub', './a.py', 'sub/../c.txt'], rng.choice([1, 1, 2, 5]))
-            if mode == 'allowlisted' or not root:
+            if rng.random() < 0.25:
+                # Enough for several workers.
+                files = rng.choices(files + NAMES[:-1], k=rng.randrange(40, 90))
+                counts['long lists'] += 1
+            if mode in ('allowlisted', 'hook') or not root:
                 cwd, root = 'top', ''
             if mode == 'string':
                 files = [random_file(rng).decode(errors='ignore').replace('\n', ' ').replace('\r', ' ')]
@@ -232,12 +248,18 @@ def check_flow(probe: Path, rounds: int, rng: random.Random) -> bool:
                 want = reference(state, mode, root, files)
             except ValueError as error:
                 want = str(error)
-            for cores in ('1', '3'):
+            answers = set()
+            for cores in ('1', '3', '8'):
                 run = subprocess.run([probe, 'scan', mode, cores, root, *files], capture_output=True, timeout=20)
                 counts[mode] += 1
+                answers.add((run.returncode, run.stdout, run.stderr))
                 if isinstance(want, str):
                     counts['crashes'] += 1
-                    same, got = run.returncode == 1 and run.stderr.startswith(b'empty: '), run.stderr
+                    counts[want.split(' ')[0]] += 1
+                    got = run.stderr
+                    kind = b'unsupported: ' if want in ('ENDLESS', 'CANNOT') else b'crash: '
+                    same = run.returncode == 1 and got.startswith(kind) and not run.stdout
+                    same = same and got.count(b'\n') == 1 and (kind != b'crash: ' or b': ' in got[7:])
                 else:
                     got = rows_of(run.stdout)
                     if mode == 'allowlisted':
@@ -255,7 +277,7 @@ def check_flow(probe: Path, rounds: int, rng: random.Random) -> bool:
                             name, s.filename, s.type, str(s.line_number), s.secret_hash, s.secret_value))
                     counts['secrets'] += len(expected)
                     same = same and first == expected and run.returncode == 0
-                if not same:
+                if not same or len(answers) > 1:
                     bad += 1
                     if bad <= 3:
                         print(f'FAIL {base} cwd={cwd} root={root!r} {mode} {files} cores={cores}')
