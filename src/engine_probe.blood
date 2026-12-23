@@ -11,7 +11,8 @@ namespace detect_secrets.engine_probe
 /// - `paths FILE` reads records in groups of three, CWD PATH START, and answers `normpath(PATH)`,
 ///   `relpath(PATH, START)` and `PATH[len(START + '/'):]` as records.
 /// - `scan MODE CORES ROOT FILE...` scans with the default settings. Six records per secret: the name
-///   it is filed under, its own file name, its kind, line, hash and value. MODE is `files`, `hook`, `custom`
+///   it is filed under, its own file name, its kind, line, hash and value. MODE is `files`, `hook`,
+///   `bare` (as `hook`, with no filter but `is_invalid_file`), `custom`
 ///   (as `-C` does, without `is_invalid_file`), `allowlisted` (first record: `1` if any file was
 ///   text) or `string` (FILE is the string).
 /// - `time CORES` times the stages of a scan of the working directory, without searching.
@@ -51,6 +52,7 @@ fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let settings = detect_secrets.state.default_settings(.Plain)
     if args[1] == "custom" { drop_filter(mut settings, "detect_secrets.filters.common.is_invalid_file") }
     if args[1] == "allowlisted" { drop_filter(mut settings, "detect_secrets.filters.allowlist.is_line_allowlisted") }
+    if args[1] == "bare" { settings.filters.retain({ f => f.name == "detect_secrets.filters.common.is_invalid_file" }) }
     let detectors = try { detect_secrets.detect.Detectors.new(settings)? } catch {
         detect_secrets.detect.Error { message } => { std.sys.Stdio.eprintln(message); return 1 }
     }
@@ -72,7 +74,7 @@ fails { std.sys.IoError, std.Malformed, std.Overflow } {
             let all = s.find_allowlisted(files, cores)?
             record(mut out, if all.reached { "1" } else { "0" })
             for f in all.findings { put(mut out, f.file, f.secret) }
-        } else if args[1] == "hook" {
+        } else if args[1] == "hook" || args[1] == "bare" {
             put_all(mut out, s.scan_each(files, cores)?)
         } else {
             put_all(mut out, s.scan_files(files, args[3], cores)?)

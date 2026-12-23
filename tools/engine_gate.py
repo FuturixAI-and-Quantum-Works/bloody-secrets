@@ -4,7 +4,9 @@
 Run with the reference interpreter: .venv-extras/bin/python tools/engine_gate.py [--trees N] [--seed N]
 """
 import argparse
+import base64
 import io
+import multiprocessing
 import os
 import posixpath
 import random
@@ -18,6 +20,7 @@ from pathlib import Path
 
 from refenv import build
 from refenv import CACHE
+from refenv import REF
 from refenv import check_reference
 
 NAMES = [
@@ -238,6 +241,86 @@ def check_listing(probe: Path, trees: int, rng: random.Random, only: Path = None
     return not bad
 
 
+def scan_one(name: str):
+    """`SecretsCollection.scan_file` with the default plugins and no filter but `is_invalid_file`."""
+    from detect_secrets.core.secrets_collection import SecretsCollection
+    from detect_secrets.settings import get_settings
+    from detect_secrets.core.scan import get_filters
+    if len(get_settings().filters) != 1:
+        get_settings().filters = {'detect_secrets.filters.common.is_invalid_file': {}}
+        get_filters.cache_clear()
+    found = SecretsCollection()
+    try:
+        found.scan_file(name)
+    except (ValueError, RecursionError) as error:
+        return f'{type(error).__name__}: '
+    return [(key, s.filename, s.type, str(s.line_number), s.secret_hash, s.secret_value) for key, s in found]
+
+
+def make_troubles(top: Path) -> Path:
+    """Files that crash the original, next to ones that only look like it."""
+    def token(text: str) -> str:
+        return base64.urlsafe_b64encode(text.encode()).decode().rstrip('=')
+
+    git(top, 'init', '-q')
+    for name, depth in (('deep', 12000), ('flat', 50)):
+        nested = token('{"a":' + '[' * depth + ']' * depth + '}')
+        (top / f'{name}.txt').write_text(f'x\n{nested}.{nested}.abc\n')
+    (top / 'date.yaml').write_text('a: 2001-02-30\n')
+    (top / 'date.txt').write_text('a: 2001-02-30\n')
+    (top / 'lone.yaml').write_text('password: "hunter2\\ud83dhunter"\n')
+    (top / 'pair.yaml').write_text('password: "hunter2\\u263ahunter"\n')
+    (top / 'cr.txt').write_bytes(b'x\rpassword = "hunter2hunter"\r\nsecret: "hunter3hunter"\r')
+    (top / 'binary').write_bytes(b'password = "hunter2hunter"\n\xff')
+    git(top, 'add', '.')
+    return top
+
+
+def check_scan(probe: Path, trees) -> bool:
+    """A whole scan by the real transformers and detectors, but without filters."""
+    from detect_secrets.settings import get_plugins, get_settings
+    import detect_secrets.core.usage.plugins  # noqa: F401
+    from detect_secrets.core.plugins.util import get_mapping_from_secret_type_to_class
+    get_settings().configure_plugins([{'name': c.__name__} for c in get_mapping_from_secret_type_to_class().values()])
+    get_plugins()
+    # Nothing here verifies secrets. This makes sure that none can leave the machine.
+    os.environ.update(dict.fromkeys(('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'), 'http://127.0.0.1:9'))
+    bad = files = total = crashes = 0
+    home = os.getcwd()
+    for tree in trees:
+        os.chdir(tree)
+        names = subprocess.run(['git', 'ls-files', '-z'], capture_output=True, check=True).stdout.decode().split('\0')[:-1]
+        with multiprocessing.get_context('fork').Pool(4) as pool:
+            answers = dict(zip(names, pool.map(scan_one, names, chunksize=20)))
+        files += len(names)
+        good = [name for name in names if not isinstance(answers[name], str)]
+        run = subprocess.run([probe, 'scan', 'bare', '4', '', *good], capture_output=True)
+        fields, at = [], 0
+        while at < len(run.stdout):
+            size, = struct.unpack_from('<I', run.stdout, at)
+            fields.append(run.stdout[at + 4:at + 4 + size].decode())
+            at += 4 + size
+        got = {}
+        for i in range(0, len(fields), 6):
+            got.setdefault(fields[i], []).append(tuple(fields[i:i + 6]))
+        for name in good:
+            total += len(answers[name])
+            if got.get(name, []) != answers[name]:
+                bad += 1
+                if bad <= 5:
+                    want, have = set(answers[name]), set(got.get(name, []))
+                    print(f'FAIL scan of {tree}/{name}: missing {sorted(want - have)[:3]}, extra {sorted(have - want)[:3]}')
+        for name in set(names) - set(good):
+            crashes += 1
+            run = subprocess.run([probe, 'scan', 'bare', '1', '', name], capture_output=True)
+            if run.returncode != 1 or run.stdout or not run.stderr.startswith(b'crash: '):
+                bad += 1
+                print(f'FAIL scan of {tree}/{name}: want {answers[name]}, got {run.returncode} {run.stderr[:200]}')
+    os.chdir(home)
+    print(f'scan: {bad} of {files} files wrong, {total} secrets, {crashes} files the original crashes on')
+    return not bad
+
+
 def record(data: bytes) -> bytes:
     return struct.pack('<I', len(data)) + data
 
@@ -332,6 +415,9 @@ def main() -> int:
     rng = random.Random(args.seed)
     ok = check_paths(probe, 20_000, rng)
     ok = check_lines(probe, 20_000, rng, corpus) and ok
+    troubles = Path(tempfile.mkdtemp(prefix='engine-troubles-')).resolve()
+    ok = check_scan(probe, [make_troubles(troubles), REF, django]) and ok
+    shutil.rmtree(troubles)
     ok = check_listing(probe, args.trees, rng, django) and ok
     return 0 if ok else 1
 
