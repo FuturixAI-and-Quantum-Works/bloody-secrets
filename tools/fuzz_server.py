@@ -70,6 +70,10 @@ signal.alarm(job['timeout'])
 os.close(answers)
 os.close(requests.fileno())
 os.chdir(job['cwd'])
+os.environ.clear()
+os.environ.update(job['env'])
+# This program's folder is not on the real program's path.
+sys.path[0] = os.path.dirname(job['program'])
 for stream, (path, flags) in enumerate((
     (job['stdin'], os.O_RDONLY), (job['stdout'], os.O_WRONLY | os.O_TRUNC), (job['stderr'], os.O_WRONLY | os.O_TRUNC),
 )):

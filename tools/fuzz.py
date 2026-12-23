@@ -11,8 +11,11 @@ docs/PARITY.md allows: times, traceback text, the order of files in logs, and wh
 hash seed. A difference counts only if no answer of 24 seeds matches. It is then shrunk, checked with the
 real program, and written to .cache/fuzz/found.
 
-A run that ends with status 70 is counted apart, with its reason, and ends its case. Every scan must pass
-`-n`, and both sides use a closed proxy, so no secret can leave the machine.
+Custom plugins and filters come from `python_samples`. They record every call they get, and that is compared too.
+
+A run that ends with status 70 is counted apart, with its reason, and ends its case. Before the first run,
+`verify_jail.py` cuts this program and all it starts off from the network, and both sides use a closed proxy.
+So no secret can leave the machine, even in runs without `-n`.
 """
 import argparse
 import collections
@@ -40,6 +43,7 @@ if Path(sys.prefix) != Path(ROOT / '.venv-extras'):
 
 import parity
 import upstream_inputs
+import verify_jail
 from fuzz_make import as_text
 from fuzz_make import edit
 from fuzz_make import HOOK
@@ -53,17 +57,19 @@ from refenv import check_reference
 from refenv import reference_bin
 
 HOME = CACHE / 'fuzz'
+SAMPLES = ROOT / 'tools/python_samples'
 SEEDS = 24
 TIMEOUT = 25
 NOW = r'\g<1>2026-01-01T00:00:00Z\2'
 SIDES = ('ref', 'port')
+ONE_CORE = re.compile(r'^(?:-v+ )?(?:-c ?1|--cores[= ]1) ')
 OPTIONS = (
     '--verbose', '--version', '--cores', '--help', '--string', '--only-allowlisted', '--all-files', '--force-use-all-plugins', '--slim',
     '--baseline', '--list-all-plugins', '--base64-limit', '--hex-limit', '--disable-plugin', '--no-verify', '--only-verified',
     '--exclude-lines', '--exclude-files', '--exclude-secrets', '--word-list', '--gibberish-model', '--gibberish-limit', '--disable-filter',
-    '--json', '--diff', '--stats', '--report', '--only-real', '--only-false',
+    '--json', '--diff', '--stats', '--report', '--only-real', '--only-false', '--plugin', '--filter',
 )
-SHORT = {'v': '--verbose', 'c': '--cores', 'C': '-C', 'n': '--no-verify', 'h': '--help'}
+SHORT = {'v': '--verbose', 'c': '--cores', 'C': '-C', 'n': '--no-verify', 'h': '--help', 'p': '--plugin', 'f': '--filter'}
 TYPE = re.compile(r'"type": "([^"]*)"|Secret Type: (?:\x1b\[\d+m)?([^\n\x1b]*)')
 
 
@@ -72,22 +78,36 @@ def raw(text: str) -> bytes:
 
 
 def environment() -> dict:
-    env = parity.environment(0)
-    env['GIT_CEILING_DIRECTORIES'] = '/dev/shm:' + tempfile.gettempdir()
-    # Without sample hooks, which `--all-files` would scan every time.
-    env['GIT_TEMPLATE_DIR'] = '/nonexistent'
-    return env
+    # With most `GIT_` variables set, the port leaves everything to git. `GUARDED` puts some back for some cases.
+    return {k: v for k, v in parity.environment(0).items() if not k.startswith('GIT_')}
+
+
+GUARDED = {'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CEILING_DIRECTORIES': '/dev/shm:' + tempfile.gettempdir()}
+# For git itself. Without sample hooks, which `--all-files` would scan every time, and always the same commits.
+MAKING = {
+    'GIT_TEMPLATE_DIR': '/nonexistent', 'GIT_AUTHOR_DATE': '2026-01-01T00:00:00Z', 'GIT_COMMITTER_DATE': '2026-01-01T00:00:00Z',
+    'GIT_AUTHOR_NAME': 'x', 'GIT_AUTHOR_EMAIL': 'x@x', 'GIT_COMMITTER_NAME': 'x', 'GIT_COMMITTER_EMAIL': 'x@x',
+}
+JAILED = False
+
+
+def enter_jail() -> None:
+    """From here on, neither this process nor any it starts can reach the network."""
+    global JAILED
+    verify_jail.self_test()
+    verify_jail.allow_only(9)    # `parity.BLOCKED`, where nothing listens.
+    JAILED = True
 
 
 class Server:
     """`fuzz_server.py` with one hash seed."""
 
-    def __init__(self, profile: str, seed: int) -> None:
+    def __init__(self, profile: str, seed: int, env: dict) -> None:
         ask, self.ask = os.pipe()
         self.answer, answer = os.pipe()
         self.process = subprocess.Popen(
             [str(ROOT / f'.venv-{profile}/bin/python'), str(ROOT / 'tools/fuzz_server.py'), str(ask), str(answer)],
-            pass_fds=(ask, answer), env={**environment(), 'PYTHONHASHSEED': str(seed)}, stdin=subprocess.DEVNULL,
+            pass_fds=(ask, answer), env={**env, 'PYTHONHASHSEED': str(seed)}, stdin=subprocess.DEVNULL,
         )
         os.close(ask)
         os.close(answer)
@@ -114,7 +134,22 @@ class Box:
         self.folder = folder
         self.servers = {}
         self.active = ''
+        self.guarded = False
         folder.mkdir(parents=True, exist_ok=True)
+        self.samples, self.trace = folder / 'samples', folder / 'trace'
+        shutil.copytree(SAMPLES, self.samples, ignore=shutil.ignore_patterns('__pycache__'))
+        # Without third-party packages, so the port can't lean on any.
+        (folder / 'python').write_text('#!/bin/sh\nexec /usr/bin/python3 -S "$@"\n')
+        (folder / 'python').chmod(0o755)
+
+    def environment(self) -> dict:
+        return {
+            **environment(), **(GUARDED if self.guarded else {}), 'HOME': str(self.folder / 'home'), 'PYTHONPATH': str(self.samples),
+            'DS_TRACE': str(self.trace), 'PYTHONDONTWRITEBYTECODE': '1', 'DETECT_SECRETS_PYTHON': str(self.folder / 'python'),
+        }
+
+    def fill(self, text: str, root) -> str:
+        return text.replace('{cwd}', str(root)).replace('{samples}', str(self.samples))
 
     def close(self) -> None:
         for server in self.servers.values():
@@ -131,7 +166,10 @@ class Box:
             self.active = side
         return self.folder / 'w'
 
-    def reset(self, sides: tuple) -> None:
+    def reset(self, sides: tuple, guarded: bool) -> None:
+        self.guarded = guarded
+        shutil.rmtree(self.folder / 'home', ignore_errors=True)
+        (self.folder / 'home').mkdir()
         for side in sides:
             shutil.rmtree(self.root(side), ignore_errors=True)
             self.root(side).mkdir()
@@ -140,24 +178,25 @@ class Box:
 
     def execute(self, side: str, profile: str, name: str, args: list, stdin: str, seed: int = 0, real: bool = False,
                 every: bool = False) -> dict:
-        if 'audit' not in args and '-n' not in args and '--version' not in args:
-            raise Unsafe(f'without -n: {args}')
+        if not JAILED:
+            raise Unsafe('no program may run outside the jail')
         root = str(self.root(side))
-        args = [a.replace('{cwd}', root) for a in args]
+        args = [self.fill(a, root) for a in args]
+        env = {**self.environment(), 'PYTHONHASHSEED': str(seed)}
+        self.trace.write_bytes(b'')
         paths = {key: str(self.folder / f'{side}.{key}') for key in ('stdin', 'stdout', 'stderr')}
         for key, path in paths.items():
             Path(path).write_bytes(raw(stdin) if key == 'stdin' else b'')
         if side == 'ref' and not real:
             if (profile, seed) not in self.servers:
-                self.servers[profile, seed] = Server(profile, seed)
+                self.servers[profile, seed] = Server(profile, seed, self.environment())
             status = self.servers[profile, seed].run({
-                'cwd': root, 'name': name, 'program': str(reference_bin(profile, name)), 'args': args, 'timeout': TIMEOUT, 'every': every, **paths,
+                'cwd': root, 'name': name, 'program': str(reference_bin(profile, name)), 'args': args, 'timeout': TIMEOUT, 'every': every, 'env': env, **paths,
             })
         else:
             program = reference_bin(profile, name) if side == 'ref' else BUILD / profile / name
             with open(paths['stdin'], 'rb') as a, open(paths['stdout'], 'wb') as b, open(paths['stderr'], 'wb') as c:
-                child = subprocess.Popen([str(program), *map(raw, args)], cwd=root, stdin=a, stdout=b, stderr=c, start_new_session=True,
-                                         env={**environment(), 'PYTHONHASHSEED': str(seed)})
+                child = subprocess.Popen([str(program), *map(raw, args)], cwd=root, stdin=a, stdout=b, stderr=c, start_new_session=True, env=env)
                 try:
                     status = child.wait(TIMEOUT)
                 except subprocess.TimeoutExpired:
@@ -168,16 +207,19 @@ class Box:
         crashed = parity.TRACEBACK.decode() in err
         if name == MAIN:
             err = parity.unordered(err, 'files')
-        return {'status': status, 'stdout': out, 'stderr': parity.CRASH if crashed else err, 'files': self.snapshot(side)}
+        calls = self.text(side, self.trace.read_bytes())
+        # In scans with several processes the order of the calls is chance.
+        ordered = name == HOOK or ONE_CORE.search(' '.join(args)) or any(a.startswith('--string') for a in args)
+        return {'status': status, 'stdout': out, 'stderr': parity.CRASH if crashed else err, 'files': self.snapshot(side),
+                'calls': calls if ordered else '', 'custom': bool(calls)}
 
     def text(self, side: str, data: bytes) -> str:
-        return parity.TIMESTAMP.sub(NOW, as_text(data).replace(str(self.root(side)), '{cwd}'))
+        return parity.TIMESTAMP.sub(NOW, as_text(data).replace(str(self.root(side)), '{cwd}').replace(str(self.samples), '{samples}'))
 
     def snapshot(self, side: str) -> dict:
         found, root = {}, str(self.root(side))
         for folder, folders, names in os.walk(root):
-            if '.git' in folders:
-                folders.remove('.git')
+            folders[:] = [f for f in folders if f not in ('.git', '.elsewhere')]
             for name in names + [f for f in folders if os.path.islink(os.path.join(folder, f))]:
                 path = os.path.join(folder, name)
                 short = path[len(root) + 1:]
@@ -202,14 +244,14 @@ class Box:
     def prepare(self, side: str, step: list, profile: str) -> None:
         op, *rest = step
         root = self.root(side)
-        path = os.path.join(root, rest[0]) if op != 'git' else ''
+        path = os.path.join(root, rest[0]) if op not in ('git', 'home', 'index') else str(root / 'x')
         parent = os.path.realpath(os.path.dirname(path)) if op in ('link', 'rm') else os.path.realpath(path)
         if op != 'git' and not f'{parent}/'.startswith(f'{root}/') or op == 'chmod' and not os.path.isfile(path):
             return    # A link led out of the tree.
         try:
             if op == 'write':
                 os.makedirs(os.path.dirname(path), exist_ok=True)
-                Path(path).write_bytes(raw(rest[1]))
+                Path(path).write_bytes(raw(self.fill(rest[1], '{cwd}')))
             elif op == 'mkdir':
                 os.makedirs(path, exist_ok=True)
             elif op == 'link':
@@ -222,11 +264,16 @@ class Box:
             elif op == 'prepend':
                 Path(path).write_bytes(raw(rest[1]) + Path(path).read_bytes())
             elif op == 'edit':
-                Path(path).write_bytes(raw(edit(as_text(Path(path).read_bytes()), rest[1])))
+                Path(path).write_bytes(raw(self.fill(edit(as_text(Path(path).read_bytes()), rest[1]), '{cwd}')))
+            elif op == 'home':
+                (self.folder / 'home' / rest[0]).write_text(rest[1])
+            elif op == 'index':
+                index = Path(root, '.git/index')
+                index.write_bytes(damaged(index.read_bytes(), rest[0], rest[1]))
             elif op == 'copy':
                 shutil.copytree(REF / rest[0], path, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__', '.git'))
             elif op == 'git':
-                subprocess.run(['git', *rest], cwd=root, env=environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(['git', *rest], cwd=root, env={**self.environment(), **MAKING}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             pass    # The step makes no sense here, on either side.
 
@@ -235,15 +282,15 @@ class Box:
         for each in SIDES if side == 'both' else (side,):
             # Running the reference fixed the times in its tree, so the other tree needs that too.
             self.snapshot(each)
-            self.prepare(each, ['write', step[1], made.replace('{cwd}', str(self.root(each)))], profile)
+            self.prepare(each, ['write', step[1], self.fill(made, self.root(each))], profile)
 
     def save(self, side: str, step: list, got: dict) -> None:
         if step[4]:
-            self.prepare(side, ['write', step[4], got['stdout'].replace('{cwd}', str(self.root(side)))], '')
+            self.prepare(side, ['write', step[4], self.fill(got['stdout'], self.root(side))], '')
 
     def play(self, case: dict) -> tuple:
         """(verdict, step number, reference's outcome, port's outcome), up to the first run that isn't the same."""
-        self.reset(SIDES)
+        self.reset(SIDES, case.get('guarded', False))
         profile, seen = case['profile'], []
         for at, step in enumerate(case['steps']):
             if step[0] == 'make':
@@ -270,7 +317,7 @@ class Box:
 
     def reach(self, case: dict, at: int, seed: int, real: bool, every: bool = False) -> dict:
         """What the reference does in step `at`."""
-        self.reset(('ref',))
+        self.reset(('ref',), case.get('guarded', False))
         for step in case['steps'][:at + 1]:
             if step[0] == 'make':
                 self.make('ref', step, case['profile'])
@@ -298,9 +345,26 @@ class Box:
         return False
 
 
-def same(want: dict, got: dict) -> bool:
+def damaged(index: bytes, how: str, at: int) -> bytes:
+    at %= max(1, len(index))
+    if how == 'cut':
+        return index[:at]
+    if how == 'flip':
+        return index[:at] + bytes([index[at] ^ 1]) + index[at + 1:] if index else index
+    return b''
+
+
+def leveled(want: dict, got: dict) -> tuple:
+    """Both without what may differ."""
+    want, got = {**want, 'custom': False}, {**got, 'custom': False}
     if want['stderr'] == parity.CRASH and got['stderr']:
-        got = {**got, 'stderr': parity.CRASH}
+        got['stderr'] = parity.CRASH
+        want['calls'] = got['calls'] = ''
+    return want, got
+
+
+def same(want: dict, got: dict) -> bool:
+    want, got = leveled(want, got)
     return want == got
 
 
@@ -308,9 +372,8 @@ def parts(want: dict, got: dict) -> tuple:
     """What differs."""
     if not want or not got:
         return ()
-    if want['stderr'] == parity.CRASH and got['stderr']:
-        got = {**got, 'stderr': parity.CRASH}
-    return tuple(p for p in ('status', 'stdout', 'stderr', 'files') if want[p] != got[p])
+    want, got = leveled(want, got)
+    return tuple(p for p in ('status', 'stdout', 'stderr', 'files', 'calls') if want[p] != got[p])
 
 
 # Shrinking
@@ -492,7 +555,7 @@ class Count:
         self.runs = 0
         self.runs_last = 0
         self.cases = 0
-        self.by = {k: collections.Counter() for k in ('verdict', 'command', 'status', 'option', 'plugin', 'kind', 'refused', 'findings', 'server')}
+        self.by = {k: collections.Counter() for k in ('verdict', 'command', 'status', 'option', 'plugin', 'kind', 'refused', 'findings', 'about', 'server')}
 
     def add(self, verdict: str, got: dict, seen: list, case: dict) -> None:
         self.cases += 1
@@ -508,6 +571,10 @@ class Count:
             self.by['status'][f"{want['status']}{' crash' if want['stderr'] == parity.CRASH else ''}"] += 1
             last = n == len(seen) - 1
             self.by['verdict'][verdict if last else 'same'] += 1
+            words = {w for step in case['steps'] if step[0] in ('git', 'index', 'home') for w in step[:2]} - {'git', 'init', 'add'}
+            self.by['about'].update(
+                (['calls custom code'] if want['custom'] else []) + ([] if '-n' in args or command == 'audit' else ['without -n'])
+                + (['GIT_ variables'] if case.get('guarded') else []) + (['git beyond add'] if words else []))
             for option in options(args):
                 self.by['option'][option] += 1
             found = {a or b for a, b in TYPE.findall(want['stdout'])}
@@ -548,10 +615,7 @@ def options(args: list) -> set:
 
 def one(box: Box, case: dict, seed: str, count: Count, shrunk: collections.Counter, args: argparse.Namespace) -> dict:
     """Plays a case. Returns a report if something is wrong."""
-    try:
-        verdict, at, want, got, seen = box.play(case)
-    except Unsafe:
-        return {}
+    verdict, at, want, got, seen = box.play(case)
     count.add(verdict, got, seen, case)
     if seen and int(hashlib.sha1(seed.encode()).hexdigest(), 16) % args.check == 0 and verdict == 'same':
         # Does the server really do what the program does?
@@ -616,7 +680,7 @@ def report_text(report: dict) -> str:
             changed = {k for k in {*want['files'], *got['files']} if want['files'].get(k) != got['files'].get(k)}
             slim = [{**o, 'files': {k: o['files'].get(k) for k in changed}} for o in (want, got)]
             for part in parts(want, got):
-                out.append(parity.difference(*({**dict(status=0, stdout='', stderr='', files={}), part: o[part]} for o in slim))[:2500])
+                out.append(parity.difference(*({**dict(status=0, stdout='', stderr='', files={}), ('stdout' if part == 'calls' else part): o[part]} for o in slim))[:2500])
     return '\n'.join(out)
 
 
@@ -747,6 +811,7 @@ def main() -> int:
         for profile, entries in parity.ENTRIES.items():
             for name, entry in entries.items():
                 parity.build(entry, f'{profile}/{name}')
+    enter_jail()
     return replay(args) if args.replay else upstream(args) if args.upstream else loop(args)
 
 
