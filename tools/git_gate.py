@@ -200,7 +200,8 @@ def damage(rng: random.Random, top: Path, box: Path) -> str:
         (top / 'sub/HEAD').write_text('ref: refs/heads/a\n')
     elif what == 'index':
         data = bytearray((dot / 'index').read_bytes()) if (dot / 'index').is_file() else bytearray(b'DIRC')
-        data[rng.randrange(len(data))] ^= 1 << rng.randrange(8)
+        if data:
+            data[rng.randrange(len(data))] ^= 1 << rng.randrange(8)
         (dot / 'index').write_bytes(data)
     elif what == 'worktree':
         subprocess.run(['git', '-C', str(top), 'worktree', 'add', '-q', '-f', '--detach', str(top / 'sub/deep/tree')], capture_output=True)
