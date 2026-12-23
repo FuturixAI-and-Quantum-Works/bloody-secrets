@@ -151,6 +151,16 @@ needs { std.os.Libc, std.sys.ProcSys } fails { Error } {
     let _ = s.call(m)?
 }
 
+/// Loads the custom filters in `settings` as the original does before it drops them. Not the plugins.
+pub fn Session.forget(s: Session, settings: detect_secrets.model.Settings)
+needs { std.os.Libc, std.sys.ProcSys } fails { Error } {
+    let old = settings.clone()
+    old.plugins = []
+    let m = operation("forget", old)
+    m.push_str("}")
+    let _ = s.call(m)?
+}
+
 /// `settings` with every option that the plugins' `json()` gives, as a baseline records them.
 pub fn Session.recorded(s: Session, settings: detect_secrets.model.Settings) -> detect_secrets.model.Settings
 needs { std.os.Libc, std.sys.ProcSys } fails { Error } {

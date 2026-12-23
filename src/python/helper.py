@@ -486,6 +486,12 @@ class Bridge:
         filters._raise_if_custom_filter_path_is_invalid(message['path'])
         return {}
 
+    def forget(self, message):
+        """What `--force-use-all-plugins` does to a baseline's settings, which loads its filters first."""
+        self.apply(message['settings'])
+        self.settings.cache_bust()
+        return {}
+
     def set_verbose(self, message):
         """With log output, upstream's code does everything, so it logs everything."""
         self.logs = message['level'] > 0
@@ -731,7 +737,7 @@ def serve(reading: int, writing: int) -> None:
         get_mapping_from_secret_type_to_class()
     channel.send({'ready': True})
     operations = {
-        'plugins': bridge.add_plugins, 'filter': bridge.check_filter, 'json': bridge.json, 'list': bridge.list_files,
+        'plugins': bridge.add_plugins, 'filter': bridge.check_filter, 'forget': bridge.forget, 'json': bridge.json, 'list': bridge.list_files,
         'string': bridge.string, 'scan': bridge.scan_here, 'pool': lambda m: bridge.pool(m, channels),
         'join': bridge.join, 'verbose': bridge.set_verbose,
     }
