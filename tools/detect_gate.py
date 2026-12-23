@@ -172,7 +172,8 @@ def check_lines(pool, folder, title, lines, options=(4.5, 3.0, ''), eager=False,
 
 def check_file(folder, title, lines, options, want):
     """The same lines as one file, with trailing space for `Lines.adopt` to leave out."""
-    kept = [n for n, line in enumerate(lines) if '\n' not in line]
+    # A file's lines are stripped before plugins see them, so a line that isn't can't come from one.
+    kept = [n for n, line in enumerate(lines) if '\n' not in line and line == line.rstrip()]
     number = {n: i for i, n in enumerate(kept)}
     path, ok = folder / 'file.txt', True
     ends = ['\n', '\n', '\n', ' \n', '\t \n', '\r\n', '\u00a0\n', '\u3000\x1f\n', ' ' * 70 + '\n']
