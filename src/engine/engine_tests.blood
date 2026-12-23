@@ -1,0 +1,36 @@
+namespace detect_secrets.engine
+
+fn scanner(exclude: str) -> Scanner fails { detect_secrets.detect.Error, detect_secrets.filters.Error } {
+    let settings = detect_secrets.state.default_settings(.Plain)
+    detect_secrets.state.set_patterns(mut settings, exclude, ["("])
+    Scanner {
+        detectors: detect_secrets.detect.Detectors.new(settings)?,
+        filters: detect_secrets.filters.Filters.new(settings, detect_secrets.filters.Inputs {})?,
+        settings,
+    }
+}
+
+/// The number of secrets, or `.None` if the scan failed.
+fn count(s: Scanner, text: str, mut work: Work) -> Option<u64> {
+    let out: Vec<detect_secrets.model.Secret> = []
+    try { s.scan_bytes("a.txt", text, mut work, mut out)? } catch {
+        ScanError.Crash { .. } | ScanError.Unsupported { .. } => return .None
+    }
+    .Some(out.len())
+}
+
+test "a failed file leaves nothing behind for the next one" {
+    let s = scanner(detect_secrets.state.FILTER_EXCLUDE_SECRET)?
+    let work = Work.new(s)
+    assert count(s, "password = 'hunter2hunter'\n", mut work) is .None
+    assert count(s, "nothing\n", mut work) == .Some(0)
+    assert count(s, "password = 'hunter2hunter'\n", mut work) is .None
+}
+
+test "a broken line pattern fails only where a line is reached" {
+    let s = scanner(detect_secrets.state.FILTER_EXCLUDE_LINE)?
+    let work = Work.new(s)
+    assert count(s, "", mut work) == .Some(0)
+    assert count(s, "a = 1 # pragma: allowlist secret\n", mut work) == .Some(0)
+    assert count(s, "nothing\n", mut work) is .None
+}

@@ -87,9 +87,17 @@ pub fn file_type(filename: str) -> detect_secrets.model.FileType {
 
 namespace detect_secrets.filters
 
-pub struct Filters { priv allowlist: bool }
+pub struct Filters {
+    priv allowlist: bool,
+    /// Whether a pattern for files, lines or secrets is broken.
+    priv file: bool,
+    priv line: bool,
+    priv secret: bool,
+}
 
-pub struct Work { priv unused: u64 }
+/// As in the real one, `stopped` keeps the first reason until somebody makes a new `Work`, and until
+/// then every answer is `false`.
+pub struct Work { priv stopped: Option<str> }
 
 @derive(Show)
 pub struct Error { pub message: str }
@@ -106,33 +114,61 @@ pub struct Subject {
 
 pub fn Filters.new(settings: detect_secrets.model.Settings, inputs: Inputs) -> Filters fails { Error } {
     if inputs.word_list is .Some(_) { fail Error { message: "" } }
-    let allowlist = false
-    for f in settings.filters { if f.name.ends_with("is_line_allowlisted") { allowlist = true } }
-    Filters { allowlist }
+    let out = Filters { allowlist: false, file: false, line: false, secret: false }
+    for f in settings.filters {
+        if f.name.ends_with("is_line_allowlisted") { out.allowlist = true }
+        if f.name.ends_with("should_exclude_file") { out.file = true }
+        if f.name.ends_with("should_exclude_line") { out.line = true }
+        if f.name.ends_with("should_exclude_secret") { out.secret = true }
+    }
+    out
 }
 
-pub fn Work.new(f: Filters) -> Work { Work { unused: if f.allowlist { 1 } else { 0 } } }
+pub fn Filters.needs_every_line(f: Filters) -> bool { f.line }
+
+pub fn Work.new(f: Filters) -> Work { Work { stopped: if f.allowlist { .None } else { .None } } }
+
+pub fn Work.stopped(work: Work) -> Option<view str> {
+    if work.stopped is .Some(why) { return .Some(why) }
+    .None
+}
+
+fn stop(mut work: Work, why: str) -> bool {
+    work.stopped = .Some(why.clone())
+    false
+}
 
 fn has(line: [u8], word: str) -> bool { std.bytes.find(line, 0, line.len(), word) < line.len() }
 
 pub fn Filters.skips_file(f: Filters, filename: str, mut work: Work) -> bool {
-    work.unused = if f.allowlist { 1 } else { 0 }
-    filename.contains("skipfile")
+    if work.stopped.is_some() { return false }
+    if filename.contains("skipfile") { return true }
+    f.file && stop(mut work, "re.error: broken file pattern")
 }
 
+/// In the order of the settings: the built-in filters, then the pattern.
 pub fn Filters.skips_line(f: Filters, filename: str, line: [u8], previous_line: [u8], mut work: Work) -> bool {
-    has(line, "SKIPLINE") || f.allowlist && is_allowlisted(filename, line, previous_line, mut work)
+    if work.stopped.is_some() { return false }
+    if has(line, "SKIPLINE") || f.allowlist && is_allowlisted(filename, line, previous_line, mut work) { return true }
+    f.line && stop(mut work, "re.error: broken line pattern")
 }
 
-/// The secret ends in 9, or plugin 1 found it on a line with `ONLYFIRST`.
+/// The secret ends in 9, or plugin 1 found it on a line with `ONLYFIRST`. The secret `S55` is one that
+/// a pattern needs too many steps for.
 pub fn Filters.skips_secret(f: Filters, subject: Subject, mut work: Work) -> bool {
-    work.unused = if f.allowlist { 1 } else { 0 }
-    subject.line[subject.secret.hi - 1] == '9' || subject.plugin == "Second" && has(subject.line, "ONLYFIRST")
+    if work.stopped.is_some() { return false }
+    let secret = subject.line[subject.secret.lo..subject.secret.hi]
+    if secret[secret.len() - 1] == '9' { return true }
+    if subject.plugin == "Second" && has(subject.line, "ONLYFIRST") { return true }
+    // Before the next one, because a line's secrets come in random order in the original.
+    if f.secret { return stop(mut work, "re.error: broken secret pattern") }
+    if std.bytes.eq(secret, "S55") { return stop(mut work, "an --exclude pattern needs too many steps on this text") }
+    f.allowlist && is_allowlisted(subject.filename, subject.line, subject.previous_line, mut work)
 }
 
 /// `NEXT` must end the line before, so space after it counts.
 pub fn is_allowlisted(filename: str, line: [u8], previous_line: [u8], mut work: Work) -> bool {
-    work.unused = filename.len()
+    if filename.is_empty() { work.stopped = .None }
     has(line, "ALLOW") || previous_line.len() >= 4
         && std.bytes.eq(previous_line[previous_line.len() - 4..previous_line.len()], "NEXT")
 }

@@ -142,12 +142,12 @@ priv fn Scanner.worker(
         if from >= paths.len() { break }
         let to = if from + BATCH < paths.len() { from + BATCH } else { paths.len() }
         for i in from..to {
-            if s.filters.skips_file(paths[i], mut work.filters) { continue }
-            // The original only logs a file it can't read, at a level nobody sees by default.
-            let .Some(data) = read_file(paths[i], regular_only) else { continue }
             let secrets: Vec<detect_secrets.model.Secret> = []
             let error: Option<ScanError> = .None
             try {
+                if s.skips_file(paths[i], regular_only, mut work)? { continue }
+                // The original only logs a file it can't read, at a level nobody sees by default.
+                let .Some(data) = read_file(paths[i], regular_only) else { continue }
                 if !allowlisted {
                     s.scan_owned(paths[i], move data, mut work, mut secrets)?
                 } else if s.scan_allowlisted_bytes(paths[i], move data, mut work, mut secrets)? {
