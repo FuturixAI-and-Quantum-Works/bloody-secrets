@@ -265,10 +265,10 @@ priv fn is_indirect(line: [u8]) -> bool {
         at += 1
         if b != ':' && b != '=' && b != '!' { continue }
         let i = at
-        while i < line.len() {
-            let s = detect_secrets.pyre.step(line, i)
-            if !detect_secrets.pyre.is_space(s.c) { break }
-            i = s.next
+        loop {
+            let n = detect_secrets.pytext.space_at(line, i)
+            if n == 0 { break }
+            i += n
         }
         let start = i
         while i < line.len() {

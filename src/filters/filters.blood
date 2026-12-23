@@ -73,7 +73,7 @@ pub struct Work {
     priv stopped: Option<str>,
 }
 
-/// Why the configured filters can't be used.
+/// Why the configured filters can't be used: one line, `ExceptionType: text` where Python raises.
 @derive(Show)
 pub struct Error { pub message: str }
 
@@ -224,7 +224,12 @@ priv fn ignores(kind: Kind, subject: Subject, mut work: Work) -> bool {
         .Templated => is_templated(secret),
         .Dollar => secret.len() > 0 && secret[0] == '$',
         .NotAlphanumeric => !has_letter(secret),
-        .ExcludeFile { patterns } => any_match(patterns, subject.filename, mut work),
+        .ExcludeFile { patterns } => {
+            if patterns.regexes.len() > 0 && has_surrogate(subject.filename) {
+                return stop(mut work, "can't match --exclude-files against a file name that isn't UTF-8")
+            }
+            any_match(patterns, subject.filename, mut work)
+        },
         .ExcludeLine { patterns } => any_match(patterns, subject.line, mut work),
         .ExcludeSecret { patterns } => any_match(patterns, secret, mut work),
         .WordList { words } => has_word(words, secret, mut work),
@@ -240,6 +245,19 @@ priv fn stop(mut work: Work, why: str) -> bool {
 /// `isinstance(plugin, RegexBasedDetector)`: true for every built-in plugin but these.
 priv fn is_regex_based(plugin: str) -> bool {
     plugin != "Base64HighEntropyString" && plugin != "HexHighEntropyString" && plugin != "KeywordDetector"
+}
+
+/// Whether text in the form of `pystr` holds a lone surrogate, which is one character to Python and
+/// two here.
+priv fn has_surrogate(text: [u8]) -> bool {
+    if !detect_secrets.pystr.has_mark(text) { return false }
+    let at: u64 = 0
+    while at < text.len() {
+        let u = detect_secrets.pystr.unit(text, at)
+        if u.c >= 0xd800 && u.c < 0xe000 { return true }
+        at += u.len
+    }
+    false
 }
 
 priv fn any_match(patterns: Patterns, text: [u8], mut work: Work) -> bool {
@@ -436,6 +454,7 @@ priv fn read_patterns(entry: detect_secrets.model.Entry) -> Option<Patterns> fai
 }
 
 priv fn compile_into(mut out: Patterns, text: str) -> bool fails { Error } {
+    if has_surrogate(text) { fail Error { message: "can't run a pattern with a lone surrogate" } }
     let compiled = detect_secrets.pyre.Regex.compile(text, false) catch {
         detect_secrets.pyre.Refused { why, ours } => {
             if ours { fail Error { message: "can't run the pattern $text: $why" } }
@@ -493,7 +512,7 @@ priv fn add_words(text: [u8], shortest: f64, mut words: Words, mut seen: Set<str
         lowered.clear()
         detect_secrets.pyre.push_lower(text[at..end], mut lowered)
         at = end + 1
-        let word = strip(lowered)
+        let word = detect_secrets.pytext.strip(lowered)
         let n: u64 = 0
         for b in word {
             if (b & 0xc0) != 0x80 { n += 1 }
@@ -503,23 +522,6 @@ priv fn add_words(text: [u8], shortest: f64, mut words: Words, mut seen: Set<str
         let owned = std.text.from_utf8_lossy(word)
         if seen.insert(owned.clone()) { words.list.push(move owned) }
     }
-}
-
-/// `str.strip`.
-priv fn strip(text: [u8]) -> [u8] {
-    let lo: u64 = 0
-    while lo < text.len() {
-        let s = detect_secrets.pyre.step(text, lo)
-        if !detect_secrets.pyre.is_space(s.c) { break }
-        lo = s.next
-    }
-    let hi = text.len()
-    while hi > lo {
-        let i = detect_secrets.pyre.step_back(text, hi)
-        if !detect_secrets.pyre.is_space(detect_secrets.pyre.step(text, i).c) { break }
-        hi = i
-    }
-    text[lo..hi]
 }
 
 /// `gibberish.initialize`.
