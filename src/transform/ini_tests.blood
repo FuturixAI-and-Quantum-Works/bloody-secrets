@@ -1,0 +1,64 @@
+namespace detect_secrets.transform.ini
+
+/// The transformed lines with `|` after each, or `refused`.
+priv fn show(text: str, add_header: bool) -> str {
+    let lines = detect_secrets.model.Lines.new()
+    if !transform(text, add_header, mut lines) { return if lines.len() == 0 { "refused" } else { "refused with lines" } }
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        out.push_bytes(lines.line(i))
+        out.push_byte('|')
+    }
+    out.to_str() ?? "not UTF-8"
+}
+
+test "options keep their line numbers and get quotes" {
+    let text = "[section]\nkeyA = value\n\nkeyB = \"double\"\nkeyC = 'single'\n\nkeyD = o'brian\nkeyE = \"chai\" tea"
+    let want = "|keyA = \"value\"||keyB = \"double\"|keyC = \"single\"||keyD = \"o'brian\"|keyE = \"\\\"chai\\\" tea\"|"
+    assert show(text, false) == want
+    assert show(text, true) == want
+}
+
+test "values may span lines" {
+    assert show("[a]\nk = v0\n  v1\n\n  # comment\n  v2", false) == "|k = \"v0\"|k = \"v1\"|||k = \"v2\"|"
+    assert show("[a]\nk =\n  v1", false) == "||k = \"v1\"|"
+}
+
+test "nextline pragmas survive" {
+    let pragma = "# pragma: allowlist nextline secret"
+    assert show("[a]\n$pragma\nk = v\n  $pragma\n  w", false) == "|$pragma|k = \"v\"|$pragma|k = \"w\"|"
+}
+
+test "what configparser refuses" {
+    assert show("k = v", false) == "refused"
+    assert show("k = v", true) == "k = \"v\"|"
+    assert show("[DEFAULT]\nk = v", false) == "refused"
+    assert show("[a]\nk = v\nk = w", false) == "refused"
+    assert show("[a]\nk = v\n[a]", false) == "refused"
+    assert show("[a]\nk = v\nword", false) == "refused"
+    assert show("[a]\nj = v\nk = 5%", false) == "refused"
+    assert show("[global]", true) == "refused"
+}
+
+test "a file without options succeeds with no lines" {
+    assert show("[a]\n", false) == ""
+    assert show("", true) == ""
+}
+
+test "an interpolated value counts only where the file has it as written" {
+    // The expanded `w` isn't next to `k`, so the search for it uses up every line.
+    assert show("[a]\nk = %(j)s\nj = w", false) == ""
+    assert show("[a]\nj = w\nk = w%(e)s\ne =", false) == "|j = \"w\"|k = \"w\"|"
+    assert show("[a]\nk = 5%%", false) == "|k = \"5%\"|"
+}
+
+test "refusing a source file allocates nothing" {
+    let lines = detect_secrets.model.Lines.new()
+    let before = std.perf.heap_allocs()
+    let python = transform("# A comment that is longer than any inline string\n\nimport os\n", false, mut lines)
+    let html = transform("<html lang=en>\n", false, mut lines)
+    let prose = transform("Some words without a delimiter\n", true, mut lines)
+    let spent = std.perf.heap_allocs() - before
+    assert !python && !html && !prose
+    assert spent == 0
+}
