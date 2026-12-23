@@ -2,7 +2,8 @@
 """Compare verification with the reference: every request sent, and what comes of every answer.
 
     .venv-plain/bin/python tools/verify_gate.py [--cases N] [--seed N] [--jobs N] [--only MODE] [--case SEED]
-    .venv-extras/bin/python tools/verify_gate.py
+    .venv-plain/bin/python tools/verify_gate.py --programs [...]
+    .venv-extras/bin/python tools/verify_gate.py [...]
 
 Findings, their surroundings, the server's answers, the clock and the environment are random. Secrets
 are made up at run time. No real service is ever contacted, by either program: both run inside
@@ -12,6 +13,11 @@ belongs to `tools/verify_server.py`. The gate checks the jail before it starts.
 Compared for one plugin on one line, and for whole scans by `scan`, `detect-secrets-hook`,
 `--only-allowlisted` and `--string`: the requests in order (method, URL, tunnel, headers, body and proxy
 login), and each secret with its `is_verified`, or the kind of exception that ends the program.
+
+With `--programs`, the real programs run instead of the probe, in every flow, also with a baseline, `-v`
+and `-vv`. Then the exit status, everything printed and the baseline count too. Both use the real clock,
+so times and signatures are left out; the probe compares those. At the end, both scan many files with
+several workers, and a program that is killed must not leave `curl` behind.
 
 Not compared, because no answer should depend on it: the `User-Agent`, the order and case of header
 names, the headers of the `CONNECT` request other than its login, and how many connections are used.
@@ -27,16 +33,19 @@ import re
 import select
 import shutil
 import signal
+import socket
 import string
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 from collections import Counter
 from pathlib import Path
 
 import verify_jail
 from detect_secrets.filters import wordlist
+from refenv import BUILD
 from refenv import build
 from refenv import CACHE
 from refenv import check_reference
@@ -52,6 +61,12 @@ PATIENCE = 60
 ORDERS = 40
 CERTIFICATES = CACHE / 'verify-certificates'
 JAIL = [sys.executable, str(ROOT / 'tools/verify_jail.py')]
+BASELINE = 'known.json'
+PROGRAMS = {
+    'plain': {'detect-secrets': 'detect_secrets.main', 'detect-secrets-hook': 'detect_secrets.pre_commit_hook.main'},
+    'extras': {'detect-secrets': 'detect_secrets.extras.main', 'detect-secrets-hook': 'detect_secrets.extras_hook.main'},
+}
+GENERATED = re.compile(r'("generated_at": ")[^"]*(")')
 PLUGINS = [
     'AWSKeyDetector', 'CloudantDetector', 'IbmCloudIamDetector', 'IbmCosHmacDetector', 'MailchimpDetector',
     'SlackDetector', 'SoftlayerDetector', 'StripeDetector', 'TelegramBotTokenDetector',
@@ -473,12 +488,44 @@ def make(seed: int, folder: Path, port: int, only: str) -> dict:
     return job
 
 
+def make_program(seed: int, folder: Path, port: int, only: str) -> dict:
+    """A command line of one of the real programs."""
+    rng = random.Random(f'{seed} program')
+    flow = only or rng.choice(['file', 'file', 'hook', 'hook', 'allowed', 'string'])
+    job = make(seed, folder, port, flow)
+    level = rng.choice([[]] * 5 + [['--only-verified']] * 4 + [['--no-verify']])
+    loud = rng.choice([[], [], ['-v'], ['-vv']])
+    if rng.random() < 0.15:
+        level = level + ['--disable-filter', rng.choice([
+            'detect_secrets.filters.allowlist.is_line_allowlisted', 'detect_secrets.filters.heuristic.is_sequential_string',
+            'detect_secrets.filters.heuristic.is_templated_secret'])]
+    if rng.random() < 0.1:
+        level = level + ['--exclude-secrets', rng.choice(['[0-9]{3}', '^s', '('])]
+    job['program'] = 'detect-secrets'
+    if flow == 'hook':
+        job['program'] = 'detect-secrets-hook'
+        job['argv'] = [*loud, *level, *rng.choice([[], ['--json']])]
+    else:
+        more = {'allowed': ['--only-allowlisted'], 'string': ['--string', job.get('text', '')], 'file': rng.choice([[], [], ['--slim']])}[flow]
+        job['argv'] = ['-c', '1', *loud, 'scan', *level, *more]
+    if flow in ('file', 'hook') and '--slim' not in job['argv'] and rng.random() < 0.4:
+        job['baseline'] = rng.random()
+        job['argv'] += ['--baseline', BASELINE]
+    job['argv'] += job['files']
+    return job
+
+
 def write(job: dict, folder: Path, name: str, lines: list) -> None:
     (folder / name).write_text('\n'.join(lines) + '\n', 'utf-8')
     job['files'].append(name)
 
 
-def tidy(log: list) -> list:
+def without_time(text: str) -> str:
+    text = re.sub(r'(Credential=\w+/)\d{8}', r'\1DAY', text)
+    return re.sub(r'(Signature=)[0-9a-f]{64}$', r'\1SIGNED', text)
+
+
+def tidy(log: list, real_clock: bool = False) -> list:
     out = []
     for entry in log:
         # The client saw a certificate it didn't like. The server may notice too late, and the port doesn't
@@ -488,13 +535,16 @@ def tidy(log: list) -> list:
         entry = dict(entry)
         if 'headers' in entry:
             entry['headers'] = sorted([k.lower(), v] for k, v in entry['headers'] if k.lower() != 'user-agent')
+            if real_clock:
+                entry['headers'] = [[k, 'TIME' if k == 'x-amz-date' else without_time(v)] for k, v in entry['headers']]
         out.append(entry)
     return out
 
 
 class Worker:
-    def __init__(self, program: Path):
+    def __init__(self, program: Path, programs: bool = False):
         self.program = str(program)
+        self.programs = programs
         self.server = Server(CERTIFICATES)
         self.jail = [*JAIL, str(self.server.port)]
         self.references = {}
@@ -517,6 +567,28 @@ class Worker:
             del self.references[order]
             return {'hung': True}
         return json.loads(reference.stdout.readline())
+
+    def ask_program(self, job: dict) -> dict:
+        try:
+            done = subprocess.run([*self.jail, str(BUILD / PROFILE / job['program']), *job['argv']], cwd=job['folder'],
+                                  env=job['env'], capture_output=True, timeout=PATIENCE)
+        except subprocess.TimeoutExpired:
+            return {'hung': True}
+        out, err = (GENERATED.sub(r'\1\2', s.decode('utf-8', 'replace')) for s in (done.stdout, done.stderr))
+        answer = {'status': done.returncode, 'stdout': out, 'stderr': err}
+        if done.returncode == 70:
+            return {'refused': err.splitlines()[-1]}
+        last = re.search(r'^detect-secrets(?:-hook)?: (?:\'[^\']*\': |"[^"]*": )?(?:[\w.]+\.)?(\w+)(?::.*)?\n\Z', err, re.M)
+        if done.returncode == 1 and last:
+            answer.update(stderr=err[:last.start()], crash=last[1], text=last[0])
+        return answer
+
+    def ask_real_reference(self, job: dict, order: int = 0) -> dict:
+        answer = self.ask_reference(job, order)
+        for stream in ('stdout', 'stderr'):
+            if stream in answer:
+                answer[stream] = GENERATED.sub(r'\1\2', answer[stream])
+        return answer
 
     def ask_port(self, job: dict) -> dict:
         args = {'line': lambda: [job['plugin'], str(job['at']), *job['files']], 'string': lambda: [job['text']]}.get(job['mode'], lambda: job['files'])()
@@ -542,14 +614,19 @@ class Worker:
     def compare(self, seed: int, only: str) -> dict:
         folder = Path(tempfile.mkdtemp(prefix='verify-', dir=CACHE))
         try:
-            job = make(seed, folder, self.server.port, only)
-            got = self.observe(job, self.ask_port)
-            first = self.judge(job, self.observe(job, self.ask_reference), got)
+            job = (make_program if self.programs else make)(seed, folder, self.server.port, only)
+            ask_port, ask_reference = self.ask_port, self.ask_reference
+            if self.programs:
+                ask_port, ask_reference = self.ask_program, self.ask_real_reference
+                if 'baseline' in job:
+                    self.write_baseline(job, folder)
+            got = self.observe(job, ask_port)
+            first = self.judge(job, self.observe(job, ask_reference), got)
             if first['kind'] != 'wrong':
                 return first
             # The original keeps a line's secrets in a set, so the order of two depends on the hash seed.
             for order in range(1, ORDERS):
-                again = self.judge(job, self.observe(job, lambda job: self.ask_reference(job, order)), got)
+                again = self.judge(job, self.observe(job, lambda job: ask_reference(job, order)), got)
                 if again['kind'] == 'same':
                     return {**again, 'reordered': True}
             return first
@@ -558,9 +635,36 @@ class Worker:
 
     def observe(self, job: dict, ask) -> tuple:
         self.server.reset(script(job['seed'], self.server.port, job['wildness']))
+        known = Path(job['folder'], BASELINE)
+        before = known.read_text() if known.exists() else None
         answer = ask(job)
+        if before is not None:
+            answer['baseline'] = GENERATED.sub(r'\1\2', known.read_text())
+            known.write_text(before)
         with self.server.lock:
-            return answer, tidy(self.server.log), self.server.connects
+            return answer, tidy(self.server.log, self.programs), self.server.connects
+
+    def write_baseline(self, job: dict, folder: Path) -> None:
+        """Some of the secrets are known already, perhaps on other lines or no longer there."""
+        rng = random.Random(job['baseline'])
+        answer = self.ask_reference({**job, 'program': 'detect-secrets', 'argv': ['-c', '1', 'scan', '--no-verify', *job['files']]})
+        known = json.loads(answer['stdout'])
+        for name in list(known['results']):
+            known['results'][name] = [s for s in known['results'][name] if rng.random() < 0.7]
+            for secret in known['results'][name]:
+                if rng.random() < 0.2:
+                    secret['line_number'] += 1
+                if rng.random() < 0.2:
+                    secret['is_verified'] = True
+                if rng.random() < 0.1:
+                    secret['hashed_secret'] = '0' * 40
+            if not known['results'][name]:
+                del known['results'][name]
+        if rng.random() < 0.1:
+            known['version'] = '1.4.0'
+        if '--no-verify' not in job['argv']:
+            known['filters_used'].append({'path': 'detect_secrets.filters.common.is_ignored_due_to_verification_policies', 'min_level': 2})
+        (folder / BASELINE).write_text(json.dumps(known, indent=2) + '\n')
 
     def judge(self, job: dict, want: tuple, got: tuple) -> dict:
         requests = sum('request' in e for e in want[1])
@@ -571,7 +675,14 @@ class Worker:
         }
         if 'refused' in got[0]:
             return {**out, 'kind': 'refused', 'text': f'{got[0]["refused"]} (reference: {want[0]})'[:600]}
-        same = want[1] == got[1] and (
+        rest = ('status', 'stdout', 'stderr', 'baseline')
+        if job.get('program') == 'detect-secrets' and len(job['files']) > 1 and 'crash' in want[0] and 'crash' in got[0]:
+            # After a crash, the original's worker may start on another file before it is stopped.
+            if want[0]['stderr'].startswith(got[0]['stderr']):
+                want[0]['stderr'] = got[0]['stderr']
+            if want[1][:len(got[1])] == got[1]:
+                want = (want[0], got[1], want[2])
+        same = want[1] == got[1] and all(want[0].get(k) == got[0].get(k) for k in rest) and (
             got[0].get('crash') in [*want[0]['crash'], want[0]['text'].startswith('Failed to parse') and 'UnicodeError'] if 'crash' in want[0] else want[0] == got[0])
         if not same:
             text = [f'seed {job["seed"]} {job["mode"]} level {job["level"]} wildness {job["wildness"]} env '
@@ -587,8 +698,8 @@ class Worker:
         return out
 
 
-def work(program: Path, only: str, inbox, outbox) -> None:
-    worker = Worker(program)
+def work(program: Path, programs: bool, only: str, inbox, outbox) -> None:
+    worker = Worker(program, programs)
     while (seed := inbox.get()) is not None:
         try:
             outbox.put(worker.compare(seed, only))
@@ -601,6 +712,7 @@ def main() -> int:
     parser.add_argument('--cases', type=int, default=2000)
     parser.add_argument('--seed', type=int, default=1)
     parser.add_argument('--jobs', type=int, default=os.cpu_count())
+    parser.add_argument('--programs', action='store_true', help='run the real programs')
     parser.add_argument('--only', default='', choices=['', 'line', 'file', 'hook', 'allowed', 'string'])
     parser.add_argument('--case', type=int, help='run one case, by the seed that a failure prints')
     parser.add_argument('--show', type=int, default=5)
@@ -608,12 +720,16 @@ def main() -> int:
     check_reference()
     verify_jail.self_test()
     make_certificates(CERTIFICATES)
-    program = build('detect_secrets.verify_probe.main', 'verify-probe')
+    if args.programs:
+        for name, entry in PROGRAMS[PROFILE].items():
+            program = build(entry, f'{PROFILE}/{name}')
+    else:
+        program = build('detect_secrets.verify_probe.main', 'verify-probe')
 
     seeds = [args.case] if args.case is not None else [args.seed * 1_000_000 + i for i in range(args.cases)]
     inbox, outbox = multiprocessing.Queue(), multiprocessing.Queue()
     jobs = min(args.jobs, len(seeds))
-    workers = [multiprocessing.Process(target=work, args=(program, args.only, inbox, outbox)) for _ in range(jobs)]
+    workers = [multiprocessing.Process(target=work, args=(program, args.programs, args.only, inbox, outbox)) for _ in range(jobs)]
     for each in workers:
         each.start()
     for seed in [*seeds, *[None] * jobs]:
@@ -658,7 +774,96 @@ def main() -> int:
     if args.cases >= 1000 and args.case is None and (total['requests'] < args.cases / 4 or total['verified'] < args.cases / 20):
         print('  too few requests or verified secrets to mean anything')
         return 1
+    if args.programs and args.case is None:
+        for trouble in [*check_many_files(), *check_orphans()]:
+            print(f'  WRONG: {trouble}')
+            wrong.append(trouble)
     return 1 if wrong else 0
+
+
+def check_many_files() -> list:
+    """Many files on several workers, whose requests may come in any order."""
+    worker = Worker(BUILD, True)
+    folder = Path(tempfile.mkdtemp(prefix='verify-', dir=CACHE))
+    rng = random.Random('many files')
+    try:
+        job = {'folder': str(folder), 'files': [], 'program': 'detect-secrets', 'env': environment(random.Random(3), folder, worker.server.port)}
+        ours = f'http://127.0.0.1:{worker.server.port}'
+        job['env'] = {**{k: job['env'][k] for k in ('PATH', 'LANG', 'HOME') if k in job['env']}, 'HTTP_PROXY': ours, 'HTTPS_PROXY': ours,
+                      'REQUESTS_CA_BUNDLE': str(CERTIFICATES / 'ca.pem')}
+        tame = ['AWSKeyDetector', 'IbmCloudIamDetector', 'MailchimpDetector', 'SlackDetector', 'StripeDetector', 'TelegramBotTokenDetector']
+        for i in range(300):
+            write(job, folder, f'f{i}.txt', surround(rng, rng.choice([MAKERS[p] for p in tame])(rng))[0])
+        answers = []
+        for ask in (worker.ask_real_reference, worker.ask_program):
+            for extra in ([], ['--only-verified']):
+                worker.server.reset(lambda i: Reply(b'HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{"ok": true}', keep=True))
+                answer = ask({**job, 'argv': ['-c', '8', 'scan', *extra, *job['files']]})
+                with worker.server.lock:
+                    log = sorted(json.dumps(e, sort_keys=True) for e in tidy(worker.server.log, True))
+                answers.append((answer, log))
+        print(f'  300 files, 8 workers: {len(answers[0][1])} and {len(answers[1][1])} requests')
+        wrong = []
+        for i, name in enumerate(('scan', 'scan --only-verified')):
+            want, got = answers[i], answers[i + 2]
+            if want[1] != got[1] or not want[1]:
+                wrong.append(f'many files, {name}: requests differ: {len(want[1])} and {len(got[1])}')
+            if want[0].get('stdout') != got[0].get('stdout') or want[0]['status'] or got[0]['status']:
+                wrong.append(f'many files, {name}: results differ: {str(want[0])[-300:]} and {str(got[0])[-300:]}')
+        return wrong
+    finally:
+        shutil.rmtree(folder)
+        for reference in worker.references.values():
+            reference.kill()
+
+
+def check_orphans() -> list:
+    """Kills the program while a server keeps it waiting."""
+    wrong = []
+    folder = Path(tempfile.mkdtemp(prefix='verify-', dir=CACHE))
+    try:
+        for i in range(40):
+            (folder / f'f{i}.txt').write_text('110201543:' + 'Aa0_' * 8 + 'xyz\n')
+        for how in (signal.SIGKILL, signal.SIGTERM, signal.SIGINT):
+            with socket.create_server(('127.0.0.1', 0), backlog=64) as silent_server:
+                port = silent_server.getsockname()[1]
+                proxy = f'http://127.0.0.1:{port}'
+                run = subprocess.Popen(
+                    [sys.executable, str(ROOT / 'tools/verify_jail.py'), str(port), str(BUILD / PROFILE / 'detect-secrets'), 'scan',
+                     *(f'f{i}.txt' for i in range(40))],
+                    cwd=folder, env={'PATH': os.environ['PATH'], 'HTTPS_PROXY': proxy, 'HTTP_PROXY': proxy, 'MARK': f'orphan-{port}'},
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                silent_server.settimeout(20)
+                held = [silent_server.accept()[0]]
+                before = marked(f'orphan-{port}')
+                # Only the program itself, as `kill` does; a terminal would tell the children too.
+                run.send_signal(how)
+                run.wait(10)
+                for _ in range(100):
+                    left = marked(f'orphan-{port}')
+                    if not left:
+                        break
+                    time.sleep(0.05)
+                if left or not any('curl' in c for c in before):
+                    wrong.append(f'{how.name} leaves {left} behind; before it, there was {before}')
+                for s in held:
+                    s.close()
+        print('  killed programs leave no curl behind' if not wrong else '  killed programs leave something behind')
+        return wrong
+    finally:
+        shutil.rmtree(folder)
+
+
+def marked(mark: str) -> list:
+    """The command names of processes with `MARK=mark` in their environment."""
+    out = []
+    for each in Path('/proc').iterdir():
+        try:
+            if each.name.isdigit() and f'MARK={mark}\0'.encode() in (each / 'environ').read_bytes():
+                out.append((each / 'comm').read_text().strip())
+        except OSError:
+            pass
+    return out
 
 
 if __name__ == '__main__':

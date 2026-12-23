@@ -3,6 +3,24 @@
 /// Everything secret goes in through standard input, because other users can read arguments.
 namespace detect_secrets.verify
 
+/// Runs `curl` with the lines of standard input up to an empty one. After that, standard input only has to
+/// stay open: it closes when this program ends, however that happens, and then `curl` has to go as well.
+/// 127 means that there is no `curl`.
+const KEEPER: str = r#"config=
+while IFS= read -r line && [ -n "$line" ]; do config="$config$line
+"; done
+exec 3<&0
+printf %s "$config" | curl --disable --config - 3<&- &
+curl=$!
+exec 2>/dev/null
+{ read -r _; kill "$curl"; } <&3 >/dev/null &
+watch=$!
+wait "$curl"
+status=$?
+kill "$watch"
+exit "$status"
+"#
+
 /// The reply, or `.None` if there was none: no connection, no trust in the certificate, or something that
 /// isn't HTTP. `ca` is a file, or a directory if `ca_folder` says so, or `""`.
 fn send(w: Wire, ca: str, ca_folder: bool) -> Option<Reply> needs { std.sys.Process } fails { Stop } {
@@ -10,10 +28,10 @@ fn send(w: Wire, ca: str, ca_folder: bool) -> Option<Reply> needs { std.sys.Proc
     let body = std.bytes.Bytes.new()
     let head = std.bytes.Bytes.new()
     let status = try { run(config, mut body, mut head)? } catch {
-        std.sys.IoError { kind: .NotFound, .. } => fail not_ported("verifying secrets needs the curl program, which isn't installed; install it or pass --no-verify")
         std.sys.IoError { .. } => fail not_ported("curl could not be run; pass --no-verify to do without verification")
     }
     let .Code(code) = status else { fail not_ported("curl was stopped by a signal") }
+    if code == 127 { fail not_ported("verifying secrets needs the curl program, which isn't installed; install it or pass --no-verify") }
     // Its own trouble says nothing about the secret: bad options, a missing feature, no memory.
     if code == 2 || code == 4 || code == 26 || code == 27 || code == 43 || code == 48 {
         fail .NotPorted("curl failed with exit status $code; pass --no-verify to do without verification")
@@ -25,9 +43,8 @@ fn send(w: Wire, ca: str, ca_folder: bool) -> Option<Reply> needs { std.sys.Proc
 
 fn run(config: [u8], mut body: std.bytes.Bytes, mut head: std.bytes.Bytes) -> std.sys.Exit
 needs { std.sys.Process } fails { std.sys.IoError } {
-    let command = std.sys.command("curl")
-    // The first option keeps the user's own `.curlrc` out.
-    command.args = ["--disable", "--config", "-"]
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", KEEPER]
     let options = std.sys.SpawnOptions.piped()
     // Ctrl-C has to reach it too.
     options.own_group = false
@@ -44,7 +61,6 @@ needs { std.sys.Process } fails { std.sys.IoError } {
             false
         }
     }
-    child.close_stdin()
     try {
         while child.read_stdout_some(mut body)? > 0 {}
         while child.read_stderr_some(mut head)? > 0 {}
@@ -95,6 +111,7 @@ fn config_of(w: Wire, ca: str, ca_folder: bool) -> std.bytes.Bytes fails { Stop 
     if w.post { option(mut c, "request", "POST") }
     // Never `data`, which reads a file if the text starts with `@`.
     if w.body.len() > 0 { option(mut c, "data-raw", w.body) } else if w.post { option(mut c, "data-raw", "") }
+    c.push_byte('\n')
     c
 }
 

@@ -1,5 +1,24 @@
 namespace detect_secrets.engine
 
+test "a scan without network never passes a secret off as unverified" {
+    let settings = detect_secrets.state.default_settings(.Plain)
+    let detectors = detect_secrets.detect.Detectors.new(settings)?
+    let filters = detect_secrets.filters.Filters.new(settings, detect_secrets.filters.Inputs {})?
+    let s = Scanner { settings, detectors, filters }
+    s.asks = s.settings.plugins.map({ p => p.name == "TelegramBotTokenDetector" })
+    let work = Work.new(s)
+    let out: Vec<detect_secrets.model.Secret> = []
+    s.scan_bytes("a.txt", "nothing here\n", mut work, mut out)?
+    assert out.is_empty()
+    let token: str = "110201543:"
+    for _ in 0..8 { token.push("Aa0_") }
+    token.push("xyz")
+    assert (try s.scan_bytes("a.txt", token, mut work, mut out)) is .Err(_)
+    s.asks = []
+    s.scan_bytes("a.txt", token, mut work, mut out)?
+    assert out.len() == 1
+}
+
 fn scanner(exclude: str) -> Scanner fails { detect_secrets.detect.Error, detect_secrets.filters.Error } {
     let settings = detect_secrets.state.default_settings(.Plain)
     detect_secrets.state.set_patterns(mut settings, exclude, ["("])

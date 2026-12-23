@@ -72,6 +72,13 @@ pub fn Work.new() -> Work { Work { patterns: new_patterns(), env: .None } }
 /// False with `--no-verify`. Then nothing here does anything.
 pub fn Verifier.is_on(v: Verifier) -> bool { !(v.policy is .Off) }
 
+/// Which plugins `verify_line` can do anything for. Empty with `--no-verify`.
+pub fn Verifier.asks(v: Verifier, plugins: Vec<detect_secrets.model.Entry>) -> Vec<bool> {
+    if v.policy is .Off { return [] }
+    let everyone = !(v.policy is .Least(least) && rank(least) <= rank(.Unknown))
+    plugins.map({ p => everyone || service_of(p.name).is_some() })
+}
+
 fn policy_of(settings: detect_secrets.model.Settings) -> Policy {
     let .Some(i) = detect_secrets.state.find_entry(settings.filters, detect_secrets.state.FILTER_VERIFICATION) else { return .Off }
     let options = settings.filters[i].options
@@ -103,6 +110,8 @@ pub struct Finding {
     /// verification policy drops it.
     pub keep: bool,
     pub is_verified: bool = false,
+    /// Out: the original got as far as deciding on it. Only matters if a call fails.
+    pub decided: bool = false,
 }
 
 /// Verifies everything that one plugin found on one line of a file.
@@ -123,9 +132,11 @@ pub fn Verifier.verify_line(
     let near = nearby(lines, at)
     let line = readable(lines.line(at))
     v.ask_all(class_name, line, near, mut found, mut work)?
-    if !use_policy { return }
     for i in 0..found.len() {
-        if found[i].keep { found[i].keep = v.lets_through(class_name, text_at(line, found[i].secret), near, mut work)? }
+        if use_policy && found[i].keep {
+            found[i].keep = v.lets_through(class_name, text_at(line, found[i].secret), near, mut work)?
+        }
+        found[i].decided = true
     }
 }
 
@@ -140,6 +151,7 @@ needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Stop } {
     for i in 0..found.len() {
         let secret = text_at(text, found[i].secret)
         if found[i].keep { found[i].keep = v.lets_through(class_name, secret, near, mut work)? }
+        found[i].decided = true
         out.push(if found[i].keep { v.describe(class_name, secret, found[i].is_verified, mut work)? } else { "" })
     }
     out

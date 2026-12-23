@@ -20,6 +20,11 @@ blood check && blood test
 tools/parity.py         # what matches the reference so far
 ```
 
+## Verification sends secrets out
+
+Without `-n` (`--no-verify`), the program sends the secrets it finds to the services they belong to, such as
+AWS, Slack or Stripe, to check whether they still work. The original does the same. This needs `curl`.
+
 ## Commands
 
 | Command | Use |
@@ -30,6 +35,7 @@ tools/parity.py         # what matches the reference so far
 | `tools/parity.py --profile extras` | Compare with `gibberish` and `word_list` installed |
 | `.venv-extras/bin/python tools/regex_gate.py` | Compare Blood's regex engine with Python's `re` |
 | `tools/python_gate.py --quick` | Compare runs with custom plugins and filters |
+| `.venv-plain/bin/python tools/verify_gate.py --programs` | Compare verification, against a fake server and with no other network |
 | `tools/bench.py` | Time both programs |
 
 - [docs/PLAN.md](docs/PLAN.md): order of work, module map and performance target

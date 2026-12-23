@@ -9,9 +9,6 @@ priv const SKIPPED_SECRET: str = "[scan]\tINFO\tSkipping \"0\" due to `1`.\n"
 pub struct Log {
     /// `-vv`: every line of every file too.
     debug: bool,
-    /// The verification policy ignores every secret that can't be verified. The scan logs that but
-    /// still returns the secret: applying the policy is the caller's job.
-    pub drops_unverified: bool = false,
     /// The filters that can ignore a file or a line, in the original's order.
     gates: Vec<Gate>,
     /// A line for each filter that doesn't exist. Logged whenever the original loads its filters.

@@ -20,7 +20,7 @@ priv const FILES_PER_WORKER: u64 = 16
 
 /// `SecretsCollection.scan_files` over `cores` workers; 0 means one per CPU.
 pub fn Scanner.scan_files(s: Scanner, files: Vec<str>, root: str, cores: u64) -> detect_secrets.state.Collection
-needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError, std.sys.IoError } {
+needs { Checking, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError, std.sys.IoError } {
     let all = detect_secrets.state.Collection.new()
     for f in move s.find_secrets(files, root, cores)? { all.add_as(f.file, move f.secret) }
     all
@@ -28,14 +28,14 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanEr
 
 /// `scan_files` before the secrets are collected: in the order of `files`, then as found.
 pub fn Scanner.find_secrets(s: Scanner, files: Vec<str>, root: str, cores: u64) -> Vec<Finding>
-needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError, std.sys.IoError } {
+needs { Checking, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError, std.sys.IoError } {
     // One file takes another path through the original, with other rules for its name.
     if files.len() == 1 { return s.find_named([detect_secrets.pypath.convert_local(files[0])], root, cores)? }
     s.find_named(files, root, cores)?
 }
 
 priv fn Scanner.find_named(s: Scanner, names: [str], root: str, cores: u64) -> Vec<Finding>
-needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError, std.sys.IoError } {
+needs { Checking, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError, std.sys.IoError } {
     let cwd = std.sys.Fs.resolve(".")?
     let single = names.len() == 1
     // Several files are scanned by child processes, which always check this, even with `-C`.
@@ -55,7 +55,7 @@ needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError, std.sys.
 /// `scan_file` on each of `files`, as the pre-commit hook does. This differs from `scan_files`: every
 /// file keeps the name it was given, so `./a.py` doesn't become `a.py`. 0 `cores` means one per CPU.
 pub fn Scanner.scan_each(s: Scanner, files: Vec<str>, cores: u64) -> detect_secrets.state.Collection
-needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError } {
+needs { Checking, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError } {
     let all = detect_secrets.state.Collection.new()
     for f in move s.find_each(files, cores)? { all.add_as(f.file, move f.secret) }
     all
@@ -63,7 +63,7 @@ needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError } {
 
 /// `scan_each` before the secrets are collected: in the order of `files`, then as found.
 pub fn Scanner.find_each(s: Scanner, files: Vec<str>, cores: u64) -> Vec<Finding>
-needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError } {
+needs { Checking, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError } {
     let names: Vec<str> = Vec.with_capacity(files.len())
     for f in files { names.push(detect_secrets.pypath.convert_local(f)) }
     let regular_only = s.has_filter("detect_secrets.filters.common.is_invalid_file")
@@ -86,7 +86,7 @@ pub struct Allowlisted {
 /// `--only-allowlisted`: every file on its own, by the name it was listed under. The files are not
 /// joined to the root, because the original forgets to. See `scan_allowlisted_bytes` for `s`.
 pub fn Scanner.find_allowlisted(s: Scanner, files: Vec<str>, cores: u64) -> Allowlisted
-needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError } {
+needs { Checking, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError } {
     let regular_only = s.has_filter("detect_secrets.filters.common.is_invalid_file")
     let out: Vec<Finding> = []
     let reached = std.sync.Atomic.new<bool>(false)
@@ -117,7 +117,7 @@ priv struct FileResult {
 priv fn Scanner.each_file(
     s: Scanner, root: str, files: [str], regular_only: bool, allowlisted: bool, reached: std.sync.Atomic<bool>,
     cores: u64,
-) -> Vec<FileResult> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError } {
+) -> Vec<FileResult> needs { Checking, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError } {
     if s.settings.plugins.len() == 0 {
         for _ in 0..files.len() { std.sys.Stdio.eprintln("[scan]\tERROR\tNo plugins to scan with!") }
         return []
@@ -148,7 +148,7 @@ priv fn Scanner.each_file(
 priv fn Scanner.scan_part(
     s: Scanner, root: str, files: [str], from: u64, to: u64, regular_only: bool, allowlisted: bool,
     reached: std.sync.Atomic<bool>, cores: u64,
-) -> Vec<FileResult> needs { std.sys.Fs, std.tasks.Tasks } {
+) -> Vec<FileResult> needs { Checking, std.sys.Fs, std.tasks.Tasks } {
     let limit = (to - from) / FILES_PER_WORKER + 1
     // Counting CPUs reads several files, so one worker's worth of work doesn't ask.
     let asked = if limit == 1 { 1 } else { worker_count(cores) }
@@ -169,7 +169,7 @@ priv fn Scanner.scan_part(
 priv fn Scanner.worker(
     s: Scanner, root: str, files: [str], end: u64, next: std.sync.Atomic<u64>, failed: std.sync.Atomic<bool>,
     regular_only: bool, allowlisted: bool, reached: std.sync.Atomic<bool>,
-) -> Vec<FileResult> needs { std.sys.Fs } {
+) -> Vec<FileResult> needs { Checking, std.sys.Fs } {
     let out: Vec<FileResult> = []
     let work = Work.new(s)
     // Batches are handed out in order and always finished, so the first failure is always the same.
@@ -204,7 +204,7 @@ priv fn Scanner.worker(
 priv fn Scanner.one_file(
     s: Scanner, path: str, regular_only: bool, allowlisted: bool, reached: std.sync.Atomic<bool>, mut work: Work,
     mut secrets: Vec<detect_secrets.model.Secret>,
-) needs { std.sys.Fs } fails { ScanError } {
+) needs { Checking, std.sys.Fs } fails { ScanError } {
     let data: Option<std.bytes.Bytes> = .None
     if !s.skips_file(path, regular_only, mut work)? { data = read_file(path, regular_only) }
     if s.log is .Some(log) {
