@@ -117,6 +117,20 @@ Each of these was measured, not guessed.
 - When a baseline has another version, the hook saves the old file with new results. Unknown keys and
   `generated_at` stay.
 
+### Git
+
+- In ordinary repositories the port starts no git process. `src/engine/git_find.blood` lists the rules it
+  relies on; whenever one doesn't clearly hold, it asks git. Checked against git 2.43.0 and 2.56.1.
+- The original crashes if git isn't installed, so the port still looks for it on `PATH`.
+
+### Verification
+
+- For AWS, any answer other than 403 counts as a working key, even a server error.
+- A missing CA bundle silently ends the scan of a file, but gives a traceback with `--string`.
+- With several secrets on one line, the order of the requests depends on Python's hash seed.
+- The port sends its requests with `curl`. `User-Agent`, header order and `CONNECT` headers differ, and
+  without a CA variable it trusts the system's certificates, not certifi's.
+
 ### Audit
 
 - The prompt goes to stderr on a terminal and to stdout otherwise.
@@ -137,6 +151,11 @@ The port reports each of these. It never passes them off as "no secrets", except
 - YAML mappings that set their own `__line__`, `__value__` and `__original_key__` to unusual values.
 - User patterns with `\N{...}`, repeat counts above 65,535 or a few unusual back references and
   conditions.
+- Server replies too malformed for `curl`, and a few unusual redirects and encodings, while verifying.
+- **Not reported:** `curl` refuses status lines such as `HTTP/1.9 200` that Python accepts. The secret
+  then counts as unverified.
+- **Not reported:** a `git` on `PATH` that is executable but can't run, for example because a library is
+  missing. The original crashes there.
 - **Not reported:** Python's `FutureWarning` text for some user patterns.
 - **Not reported:** with several files and a filter that doesn't exist, every worker process of the
   original logs `Invalid filter` once. The port logs it once in all.
