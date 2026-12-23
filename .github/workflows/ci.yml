@@ -27,6 +27,12 @@ jobs:
             https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh
           sh "$RUNNER_TEMP/install.sh" --version 0.0.19
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Reuse what the reference printed last time
+        uses: actions/cache@v4
+        with:
+          path: .cache/reference
+          key: reference-${{ hashFiles('tools/cases.py', 'tools/parity.py', 'tools/refenv.py') }}
+          restore-keys: reference-
       - run: tools/setup.sh
       - run: blood check
       - run: blood test
