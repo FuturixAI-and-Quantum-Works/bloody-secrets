@@ -155,6 +155,7 @@ def run(job: dict) -> dict:
     os.environ.update(job['env'])
     os.chdir(job['folder'])
     if 'argv' in job:
+        sys.path[1:1] = filter(None, [job['env'].get('PYTHONPATH')])
         return program(job)
     stop_clock(job['now'])
     try:

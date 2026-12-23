@@ -178,7 +178,7 @@ OWN_FILTERS = [
     ('wordlist', 'should_exclude_secret'),
     ('gibberish', 'should_exclude_secret'),
 ]
-VERIFICATION = 'is_ignored_due_to_verification_policies'
+POLICY = 'detect_secrets.filters.common.is_ignored_due_to_verification_policies'
 
 
 class Bridge:
@@ -202,17 +202,12 @@ class Bridge:
         from detect_secrets.plugins.base import BasePlugin
 
         self.filters, self.settings, self.scan, self.base = filters, settings, scan, BasePlugin
-        self.unverified = VerifiedResult.UNVERIFIED
+        self.result = VerifiedResult
         self.original_lines = scan._process_line_based_plugins
-        self.original_policy = filters.common.is_ignored_due_to_verification_policies
         self.original_gibberish = filters.gibberish.should_exclude_secret
         scan._process_line_based_plugins = self.process_lines
         scan._scan_for_allowlisted_secrets_in_lines = self.process_allowlisted
         scan._get_lines_from_file = self.lines_of
-
-        def verification(secret, plugin, context):
-            self.refuse_verification(plugin)
-            return self.original_policy(secret=secret, plugin=plugin, context=context)
 
         def word_list(secret):
             return self.ask_filter('wordlist', secret.lower())
@@ -224,8 +219,6 @@ class Bridge:
                 return False
             return self.ask_filter('gibberish', secret)
 
-        filters.common.is_ignored_due_to_verification_policies = verification
-        verification.__name__ = VERIFICATION
         for module, function in ((filters.wordlist, word_list), (filters.gibberish, gibberish)):
             function.__name__ = 'should_exclude_secret'
             module.should_exclude_secret = function
@@ -255,25 +248,39 @@ class Bridge:
     def verifies(self, plugin) -> bool:
         return self.is_native(plugin) and type(plugin).verify is not self.base.verify
 
-    def refuse_verification(self, plugin) -> None:
-        """The one place that refuses custom code together with a built-in finding that needs verification.
+    def verifying(self) -> list:
+        """The port's plugins that ask about a secret before the filters see it."""
+        if POLICY not in self.settings.get_settings().filters:
+            return []
+        return [type(p).__name__ for p in self.settings.get_plugins() if self.verifies(p)]
 
-        Called for every such finding that got past the filters before verification. To verify instead, ask
-        the program here, and make `keep_offline` do the same.
-        """
-        if self.verifies(plugin):
-            raise NotPorted(
-                f'verifying secrets is not ported yet ({type(plugin).__name__} found one); pass --no-verify',
-            )
-
-    def keep_offline(self) -> None:
-        """Before upstream's code runs the port's plugins: findings that matter are refused later."""
-        def verify(secret):
-            return self.unverified
-
+    def connect_plugins(self) -> None:
+        """Lets the port verify what its own plugins find. Upstream's code still decides when to ask."""
+        if POLICY not in self.settings.get_settings().filters:
+            return
         for plugin in self.settings.get_plugins():
-            if self.verifies(plugin):
-                plugin.verify = verify
+            if self.verifies(plugin) and 'verify' not in vars(plugin):
+                plugin.verify = self.verify_of(type(plugin))
+
+    def verify_of(self, kind):
+        def ask(secret, **context):
+            reply, _ = self.channel.ask(ask='verify', plugin=kind.__name__, secret=secret, **context)
+            if 'stop' in reply:
+                raise {'crash': Crash, 'unsupported': NotPorted, 'type': TypeError, 'os': OSError}[reply['stop']](reply['message'])
+            return self.result(reply['verdict'])
+
+        def with_context(secret, context):
+            return ask(secret, lines=list(context))
+
+        def without_context(secret):
+            return ask(secret)
+
+        code = kind.verify.__code__
+        verify = with_context if 'context' in code.co_varnames[:code.co_argcount] else without_context
+        # Upstream finds these out for methods only.
+        verify.path = f'{kind}.verify'
+        verify.injectable_variables = {'secret', 'context'} if verify is with_context else {'secret'}
+        return verify
 
     def ask_filter(self, name: str, secret: str) -> bool:
         reply, _ = self.channel.ask(ask='filter', path=f'detect_secrets.filters.{name}.should_exclude_secret', secret=secret)
@@ -302,7 +309,7 @@ class Bridge:
         custom_plugins = any(not self.is_native(p) for p in self.settings.get_plugins())
         reply, body = self.channel.ask(
             ask='lines', file=filename, prefilter=self.prefilter, allowlisted=self.allowlisted,
-            skips=custom_lines or custom_plugins,
+            skips=custom_lines or custom_plugins, verifies=self.verifying(),
         )
         if reply['kind'] == 'missing':
             raise IOError
@@ -347,8 +354,8 @@ class Bridge:
     # Upstream's functions of the same names, asking the port's answers first.
 
     def process_lines(self, lines, filename: str):
+        self.connect_plugins()
         if self.answer is None:
-            self.keep_offline()
             yield from self.original_lines(lines=lines, filename=filename)
             return
         yield from self.search(
@@ -359,12 +366,12 @@ class Bridge:
         self.settings.get_settings().disable_filters('detect_secrets.filters.allowlist.is_line_allowlisted')
         self.settings.get_filters.cache_clear()
         self.reached = True
+        self.connect_plugins()
         numbers, lines = zip(*lines)
         content = [line.rstrip() for line in lines]
         if self.answer is not None:
             yield from self.search(content, list(zip(numbers, content)), filename, False)
             return
-        self.keep_offline()
         scan = self.scan
         for number, line in zip(numbers, content):
             context = scan.get_code_snippet(content, number)
@@ -376,19 +383,14 @@ class Bridge:
                 for secret in scan._scan_line(
                     plugin=plugin, filename=filename, line=line, line_number=number, context=context,
                 ):
-                    self.refuse_offline(plugin)
                     yield secret
-
-    def refuse_offline(self, plugin) -> None:
-        """Here no filter asks for verification, but the finding says whether it was verified."""
-        if f'detect_secrets.filters.common.{VERIFICATION}' in self.settings.get_settings().filters:
-            self.refuse_verification(plugin)
 
     def search(self, content, lines, filename: str, whole: bool):
         """`whole` is a normal scan, whose filters see the context. `--only-allowlisted` doesn't show them."""
         scan = self.scan
         hits, skip = self.answer
         prefilter = self.prefilter
+        verifying = self.verifying()
         plugins = [(p, self.is_native(p)) for p in self.settings.get_plugins()]
         custom = [entry for entry in plugins if not entry[1]]
 
@@ -419,7 +421,10 @@ class Bridge:
                 if self.is_filtered_out(line_filters, known):
                     continue
             for plugin, native in plugins if found else custom:
-                if not native:
+                name = type(plugin).__name__
+                if native and name not in found:
+                    continue
+                if not native or name in verifying:
                     for secret in scan._scan_line(
                         plugin=plugin, filename=filename, line=line, line_number=number, context=context,
                     ):
@@ -430,15 +435,12 @@ class Bridge:
                             continue
                         yield secret
                     continue
-                values = found.get(type(plugin).__name__)
-                if not values:
-                    continue
                 # A set, as in `BasePlugin.analyze_line`, for the same order.
                 for secret in {
                     scan.PotentialSecret(
                         type=plugin.secret_type, filename=filename, secret=value, line_number=number,
                     )
-                    for value in values
+                    for value in found[name]
                 }:
                     known = {
                         'filename': filename, 'secret': secret.secret_value, 'plugin': plugin, 'line': line,
@@ -447,8 +449,6 @@ class Bridge:
                         continue
                     if whole and self.is_filtered_out(context_filters, {**known, 'context': context}):
                         continue
-                    if not whole:
-                        self.refuse_offline(plugin)
                     yield secret
 
     def is_filtered_out(self, filters, known) -> bool:
@@ -502,7 +502,7 @@ class Bridge:
     def string(self, message):
         from detect_secrets.main import scan_adhoc_string
         self.apply(message['settings'])
-        self.keep_offline()
+        self.connect_plugins()
         return {'text': scan_adhoc_string(message['line'])}
 
     def scan_here(self, message):

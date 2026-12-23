@@ -16,6 +16,7 @@ struct Desk {
     ask: Ask,
     /// Filters that answer for one secret by themselves, made when first asked for.
     solo: Vec<Solo>,
+    verify: detect_secrets.verify.Work,
 }
 
 priv struct Solo {
@@ -31,6 +32,8 @@ priv struct Ask {
     allowlisted: bool = false,
     /// Something custom looks at every line, so say which ones the filters skip.
     skips: bool = false,
+    /// Plugins whose secrets no filter may drop yet, because the original verifies them first.
+    verifies: Vec<str> = [],
 }
 
 fn Desk.new(scanner: detect_secrets.engine.Scanner, inputs: detect_secrets.filters.Inputs) -> Desk {
@@ -44,13 +47,14 @@ fn Desk.new(scanner: detect_secrets.engine.Scanner, inputs: detect_secrets.filte
         hits: [],
         ask: Ask {},
         solo: [],
+        verify: detect_secrets.verify.Work.new(),
     }
 }
 
 /// Sends an operation, answers questions until its reply comes, and returns that. `.None` if the other
 /// side is gone.
 fn Desk.serve(mut d: Desk, link: Link, message: std.bytes.Bytes) -> Option<detect_secrets.pyjson.Value>
-needs { std.os.Libc, std.sys.Fs } {
+needs { detect_secrets.engine.Checking, std.os.Libc, std.sys.Fs } {
     try {
         link.send(message, "")?
         while true {
@@ -59,11 +63,13 @@ needs { std.os.Libc, std.sys.Fs } {
             if ask == "lines" {
                 d.ask = Ask {
                     file: text(m, "file"), prefilter: flag(m, "prefilter"), allowlisted: flag(m, "allowlisted"),
-                    skips: flag(m, "skips"),
+                    skips: flag(m, "skips"), verifies: texts(m, "verifies"),
                 }
                 d.answer_lines(link)?
             } else if ask == "eager" {
                 d.answer_eager(link)?
+            } else if ask == "verify" {
+                d.answer_verify(link, m)?
             } else {
                 d.answer_filter(link, text(m, "path"), text(m, "secret"))?
             }
@@ -80,8 +86,13 @@ priv fn send_kind(link: Link, kind: str) needs { std.os.Libc } fails { std.os.Er
 
 /// Tells the helper to stop the program here, where the original gets into trouble.
 priv fn send_stop(link: Link, crash: bool, message: str) needs { std.os.Libc } fails { std.os.Errno } {
+    send_raise(link, if crash { "crash" } else { "unsupported" }, message)?
+}
+
+/// Makes the helper raise the exception it has for `kind`.
+priv fn send_raise(link: Link, kind: str, message: str) needs { std.os.Libc } fails { std.os.Errno } {
     let m = std.bytes.Bytes.new()
-    m.push_str("{\"kind\": \"stop\", \"stop\": \"${if crash { "crash" } else { "unsupported" }}\", \"message\": ")
+    m.push_str("{\"kind\": \"stop\", \"stop\": \"$kind\", \"message\": ")
     detect_secrets.pyjson.dump_text(message, mut m)
     m.push_str("}")
     link.send(m, "")?
@@ -190,7 +201,7 @@ priv fn search(
             let secret = line[hit.secret.lo.to_u64()..hit.secret.hi.to_u64()]
             if !std.bytes.is_valid_utf8(secret) { return false }
             let plugin: view str = scanner.settings.plugins[hit.plugin.to_u64()].name
-            if ask.prefilter {
+            if ask.prefilter && !ask.verifies.contains(plugin) {
                 let subject = detect_secrets.filters.Subject {
                     filename: ask.file, line, previous_line: previous, plugin, secret: hit.secret,
                 }
@@ -240,4 +251,27 @@ priv fn Desk.answer_filter(mut d: Desk, link: Link, path: str, secret: str) need
     let m = std.bytes.Bytes.new()
     m.push_str("{\"skip\": $skip}")
     link.send(m, "")?
+}
+
+/// `plugin.verify(secret, context)` of a built-in plugin.
+priv fn Desk.answer_verify(mut d: Desk, link: Link, m: detect_secrets.pyjson.Value)
+needs { detect_secrets.engine.Checking, std.os.Libc } fails { std.os.Errno } {
+    let near: Option<Vec<str>> = if m.get("lines").is_some() { .Some(texts(m, "lines")) } else { .None }
+    let verdict = try { detect_secrets.engine.Checking.secret(text(m, "plugin"), text(m, "secret"), near, mut d.verify)? } catch {
+        detect_secrets.verify.Stop.EndFile { message } => return send_raise(link, "os", after(message, "OSError: "))?
+        // The original catches it in some places.
+        detect_secrets.verify.Stop.Crash { message } if message.starts_with("TypeError") =>
+            return send_raise(link, "type", after(message, "TypeError: "))?
+        detect_secrets.verify.Stop.Crash { message } => return send_stop(link, true, message)?
+        detect_secrets.verify.Stop.NotPorted { message } => return send_stop(link, false, message)?
+    }
+    let out = std.bytes.Bytes.new()
+    // The values of `VerifiedResult`.
+    let value: u64 = match verdict { .Refuted => 1, .Unknown => 2, .Confirmed => 3 }
+    out.push_str("{\"verdict\": $value}")
+    link.send(out, "")?
+}
+
+priv fn after(message: str, prefix: str) -> str {
+    if message.starts_with(prefix) { message[prefix.len()..message.len()].clone() } else { message.clone() }
 }

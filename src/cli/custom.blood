@@ -33,12 +33,13 @@ pub fn Prepared.end(p: Prepared) needs { std.os.Libc, std.sys.ProcSys } {
 
 /// `scan` with custom code. `settings` and `inputs` are what the engine would use.
 ///
-/// The helper applies the verification policy itself. While it can't verify, `Bridge.refuse_verification` in
-/// `src/python/helper.py` refuses built-in findings that need it.
+/// The helper applies the verification policy itself, and asks this side to verify what built-in plugins find.
 priv fn scan_custom(
     python: detect_secrets.python.Session, p: Prepared, settings: detect_secrets.model.Settings,
     inputs: detect_secrets.filters.Inputs, job: Job,
-) -> Found needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.tasks.Tasks } fails { Stop } {
+) -> Found needs {
+    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks,
+} fails { Stop } {
     let how: detect_secrets.python.How = match job.how {
         .Together => .Together,
         .OneByOne => .OneByOne,
@@ -46,7 +47,9 @@ priv fn scan_custom(
     }
     let part = detect_secrets.python.Job { how, files: job.files.clone(), root: job.root.clone() }
     let scanner = scanner_for(detect_secrets.python.without_custom(settings), inputs)?
-    let found = try { python.scan(p.settings, scanner, inputs, part)? } catch { e => fail python_failure(e) }
+    let found = provide { detect_secrets.engine.Network(detect_secrets.verify.Verifier.new(p.settings)) } {
+        try { python.scan(p.settings, scanner, inputs, part)? } catch { e => fail python_failure(e) }
+    }
     let secrets = detect_secrets.state.Collection.new()
     let detect_secrets.python.Found { findings, reached } = move found
     // The verification filter has been applied.
@@ -63,9 +66,11 @@ needs { std.os.Libc, std.sys.ProcSys } fails { Stop } {
 
 /// `scan_string` with custom code.
 priv fn string_custom(python: detect_secrets.python.Session, p: Prepared, line: str) -> str
-needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys } fails { Stop } {
+needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { Stop } {
     let scanner = scanner_for(detect_secrets.python.without_custom(p.settings), p.inputs)?
-    let text = try { python.scan_string(p.settings, scanner, p.inputs, line)? } catch { e => fail python_failure(e) }
+    let text = provide { detect_secrets.engine.Network(detect_secrets.verify.Verifier.new(p.settings)) } {
+        try { python.scan_string(p.settings, scanner, p.inputs, line)? } catch { e => fail python_failure(e) }
+    }
     "$text\n"
 }
 

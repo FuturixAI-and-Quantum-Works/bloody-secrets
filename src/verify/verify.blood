@@ -157,6 +157,16 @@ needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Stop } {
     out
 }
 
+/// `plugin.verify(secret, context)` alone, for a caller that does what the original does around it. `near`
+/// holds the lines of the context, or is `.None` if the caller has none.
+pub fn Verifier.verify_secret(v: Verifier, class_name: str, secret: str, near: Option<Vec<str>>, mut work: Work) -> Verdict
+needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Stop } {
+    let .Some(service) = service_of(class_name) else { return .Unknown }
+    if v.policy is .Off { fail not_ported("nothing may be verified with --no-verify") }
+    let lines: Option<Vec<str>> = if near is .Some(given) { .Some(given.map({ line => readable(line) })) } else { .None }
+    v.ask(service, readable(secret), lines, mut work)?
+}
+
 /// `analyze_line`: sets `is_verified`.
 fn Verifier.ask_all(v: Verifier, class_name: str, line: str, near: Vec<str>, mut found: Vec<Finding>, mut work: Work)
 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Stop } {

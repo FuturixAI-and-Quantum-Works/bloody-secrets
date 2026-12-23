@@ -35,7 +35,7 @@ needs {
     }
     let argv: Vec<str> = ["detect-secrets"]
     for a in args { argv.push(a.clone()) }
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, detect_secrets.engine.Offline } {
         try {
             let python = detect_secrets.python.start(argv, false, cores)?
             defer python.close()
@@ -67,7 +67,7 @@ fn scan(
     python: detect_secrets.python.Session, plugins: Vec<str>, filters: Vec<str>, files: Vec<str>, string: Option<str>,
     how: detect_secrets.python.How,
 ) -> str
-needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.tasks.Tasks }
+needs { detect_secrets.engine.Checking, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.tasks.Tasks }
 fails { detect_secrets.detect.Error, detect_secrets.filters.Error, detect_secrets.python.Error } {
     let settings = detect_secrets.state.default_settings(.Plain)
     let _ = detect_secrets.state.remove_entry(mut settings.filters, detect_secrets.state.FILTER_VERIFICATION)
