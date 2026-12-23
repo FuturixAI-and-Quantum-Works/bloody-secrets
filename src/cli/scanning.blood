@@ -29,8 +29,7 @@ priv struct Found {
 
 /// Scans, then applies the verification policy.
 priv fn scan(p: Prepared, job: Job) -> Found
-needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
-    require_plugins()?
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
     // Python loads the plugins and compiles the patterns when the first file needs them.
     if job.files.is_empty() { return Found { secrets: detect_secrets.state.Collection.new() } }
     if p.options.verbose > 0 { fail .NotPorted("log output (--verbose) is not ported yet") }
@@ -60,22 +59,16 @@ needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stop, std.sys.IoErr
 }
 
 priv fn look(scanner: detect_secrets.engine.Scanner, job: Job) -> Found
-needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
     let secrets = detect_secrets.state.Collection.new()
     let reached = false
     try {
         match job.how {
-            .Together => {
-                // Not `scan_files`: with `-C`, a secret is filed under another name than its own.
-                for f in move scanner.find_secrets(job.files, job.root, job.cores)? {
-                    let detect_secrets.engine.Finding { file, secret } = move f
-                    secrets.add_as(file, secret)
-                }
-            },
+            .Together => { secrets = scanner.scan_files(job.files, job.root, job.cores)? },
             .OneByOne => { secrets = scanner.scan_each(job.files, job.cores)? },
             .Allowlisted => {
                 let detect_secrets.engine.Allowlisted { findings, reached: any } = move scanner.find_allowlisted(job.files, job.cores)?
-                for f in move findings { secrets.add(move f.secret) }
+                for f in move findings { secrets.add_as(f.file, move f.secret) }
                 reached = any
             },
         }
@@ -98,6 +91,7 @@ priv fn scan_failure(error: detect_secrets.engine.ScanError) -> Stop {
 
 priv fn scanner_for(settings: detect_secrets.model.Settings, inputs: detect_secrets.filters.Inputs)
 -> detect_secrets.engine.Scanner fails { Stop, detect_secrets.filters.Error } {
+    require_filters()?
     detect_secrets.engine.Scanner {
         settings: settings.clone(),
         detectors: detectors_for(settings)?,

@@ -76,19 +76,17 @@ priv enum Shape {
 priv struct Run {
     parser: Parser,
     profile: detect_secrets.model.Profile,
-    /// Plugin names accepted besides the built-in ones.
-    known: Vec<str>,
     /// Bit `n` is set once `ARGS[n]` was given.
     seen: u64,
 }
 
 /// `parser.parse_args(args)`.
 pub fn parse(
-    program: Parser, profile: detect_secrets.model.Profile, args: Vec<str>, known: Vec<str>,
+    program: Parser, profile: detect_secrets.model.Profile, args: Vec<str>,
 ) -> Options needs { std.sys.Fs } fails { Stop } {
     let options = Options {}
     let extras: Vec<str> = []
-    parse_known(program, profile, args, known, mut options, mut extras)?
+    parse_known(program, profile, args, mut options, mut extras)?
     if extras.len() > 0 {
         fail .Usage { parser: program, message: "unrecognized arguments: ${std.text.join(extras, " ")}" }
     }
@@ -97,10 +95,10 @@ pub fn parse(
 
 /// `parser.parse_known_args`. Appends what it doesn't know to `extras`.
 priv fn parse_known(
-    parser: Parser, profile: detect_secrets.model.Profile, args: [str], known: Vec<str>,
+    parser: Parser, profile: detect_secrets.model.Profile, args: [str],
     mut options: Options, mut extras: Vec<str>,
 ) needs { std.sys.Fs } fails { Stop } {
-    let run = Run { parser, profile, known: known.clone(), seen: 0 }
+    let run = Run { parser, profile, seen: 0 }
     // `A` for a value, `O` for an option, `-` for `--`.
     let pattern: Vec<u8> = Vec.with_capacity(args.len())
     let shapes: Vec<Shape> = Vec.with_capacity(args.len())
@@ -315,7 +313,7 @@ needs { std.sys.Fs } fails { Stop } {
         }
     }
     options.action = words[0].clone()
-    parse_known(parser, run.profile, words[1..], run.known, mut options, mut nested)?
+    parse_known(parser, run.profile, words[1..], mut options, mut nested)?
 }
 
 /// `_get_action_name` for an option.
@@ -330,7 +328,7 @@ needs { std.sys.Fs } fails { Stop } {
     let a = ARGS[index]
     let number: f64 = 0.0
     if values.len() > 0 {
-        let checked = try { check_value(a.kind, values[0], run.known)? } catch {
+        let checked = try { check_value(a.kind, values[0])? } catch {
             Stop.Rejected { message } => fail .Usage {
                 parser: run.parser, message: "argument ${display_name(a)}: $message",
             },

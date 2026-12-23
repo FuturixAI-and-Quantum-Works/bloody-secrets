@@ -15,7 +15,7 @@ priv struct Url {
 
 /// Runs an option's `type=` function. Returns the number it gives, or 0 for a text option. Fails
 /// `Rejected` with the part of argparse's message that follows the option's name.
-priv fn check_value(kind: Kind, text: str, known: Vec<str>) -> f64 needs { std.sys.Fs } fails { Stop } {
+priv fn check_value(kind: Kind, text: str) -> f64 needs { std.sys.Fs } fails { Stop } {
     let zero: f64 = 0.0
     match kind {
         .Text | .Command => {},
@@ -42,8 +42,7 @@ priv fn check_value(kind: Kind, text: str, known: Vec<str>) -> f64 needs { std.s
             if !is_file(text) { fail .Rejected("$text is not a valid file.") }
         },
         .PluginName => {
-            if known.is_empty() { require_plugins()? }
-            if !known.contains(text) && !detect_secrets.detect.class_names().contains(text) {
+            if !detect_secrets.detect.class_names().contains(text) {
                 fail .Rejected("Invalid plugin classname: $text")
             }
         },

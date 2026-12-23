@@ -360,12 +360,8 @@ def main() -> int:
             for i, result in zip(chosen, json.loads(target.read_text())):
                 want[i] = result
 
-        plugins = subprocess.run(
-            [str(ROOT / '.venv-plain/bin/detect-secrets'), 'scan', '-n', '--list-all-plugins'],
-            cwd=folder, env=env, check=True, capture_output=True, text=True).stdout
-        (base / 'plugins').write_text(plugins)
         (base / 'cases').write_text(''.join(' '.join(map(field, c)) + '\n' for c in cases))
-        run = subprocess.run([str(probe), str(base / 'cases'), str(base / 'plugins')], cwd=folder, env=env,
+        run = subprocess.run([str(probe), str(base / 'cases')], cwd=folder, env=env,
                              capture_output=True)
         if run.returncode:
             sys.exit(f'the probe failed with {run.returncode}: {run.stderr.decode()}')

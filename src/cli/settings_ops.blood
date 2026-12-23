@@ -3,15 +3,6 @@ namespace detect_secrets.cli
 
 priv const ALLOWLIST: str = "detect_secrets.filters.allowlist.is_line_allowlisted"
 
-/// `default_settings()`. `known` names the plugins while the shared list is still a stub.
-priv fn defaults(profile: detect_secrets.model.Profile, known: Vec<str>) -> detect_secrets.model.Settings {
-    let settings = detect_secrets.state.default_settings(profile)
-    if settings.plugins.is_empty() {
-        for name in known { settings.plugins.push(detect_secrets.model.Entry { name: name.clone() }) }
-    }
-    settings
-}
-
 /// `options.get(key)`.
 priv fn option(entry: detect_secrets.model.Entry, key: str) -> Option<view detect_secrets.pyjson.Value> {
     if detect_secrets.pyjson.find_key(entry.options, key) is .Some(i) { return .Some(entry.options[i].value) }
@@ -20,7 +11,6 @@ priv fn option(entry: detect_secrets.model.Entry, key: str) -> Option<view detec
 
 /// `get_settings().plugins[name]['limit'] = value`, a `KeyError` for a disabled plugin.
 priv fn set_limit(mut settings: detect_secrets.model.Settings, name: str, value: f64) fails { Stop } {
-    if settings.plugins.is_empty() { require_plugins()? }
     if !detect_secrets.state.set_plugin_option(mut settings, name, "limit", .Float(value)) {
         fail .Crash("KeyError: '$name'")
     }

@@ -3,10 +3,9 @@ namespace detect_secrets.cli
 
 priv fn scan_command(p: Prepared) -> u8
 needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
 } fails { Stop, std.sys.IoError } {
     if p.options.list_all_plugins {
-        if p.options.baseline is .None { require_plugins()? }
         let out: str = ""
         for i in 0..p.settings.plugins.len() {
             if i > 0 { out.push("\n") }
@@ -30,7 +29,6 @@ needs {
         },
         .Absent => {},
     }
-    require_plugins()?
     let cores = p.options.cores.unwrap_or(0)
     // More workers than CPUs gain nothing, and each one costs a task.
     let workers: u64 = if cores <= 0 { 0 } else { std.num.min(cores.to_u64(), std.tasks.Tasks.width()) }
@@ -79,7 +77,6 @@ priv fn line_from_stdin() -> str needs { std.sys.Stdio } fails { Stop, std.sys.I
 
 /// `scan_adhoc_string`, with the newline `print` adds.
 priv fn scan_string(p: Prepared, line: str) -> str fails { Stop } {
-    require_plugins()?
     if p.options.verbose > 0 { fail .NotPorted("log output (--verbose) is not ported yet") }
     if p.settings.plugins.is_empty() { fail .Crash("ValueError: max() arg is an empty sequence") }
     // Keeps `is_line_allowlisted`, unlike `--only-allowlisted`: `scan_line` applies it.

@@ -187,7 +187,7 @@ DECLARED = [
 
 def declared(case: Case, name: str, profile: str) -> tuple:
     got = parity.execute(case, profile, parity.BUILD / profile / case.program)
-    if 'plugins are not ported yet' in got['stderr']:
+    if 'filters are not ported yet' in got['stderr']:
         return 'missing', ''
     error = got['stderr']
     if got['status'] == parity.NOT_PORTED and not got['stdout'] and not got['files'] \
