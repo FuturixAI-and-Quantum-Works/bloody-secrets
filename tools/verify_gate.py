@@ -365,6 +365,32 @@ def trip(rng) -> Reply:
     return Reply(b'\r\n'.join([*head, b'Content-Length: 0', b'', b'']), keep=True)
 
 
+CODINGS = [
+    'chunked', 'chunked', 'chunked', 'Chunked', '\tchunked ', 'chunked\r\n folded', 'chunked\r\n folded', 'chunked\r\n ', '\r\n chunked', 'x,\r\n chunked',
+    'gzip, chunked', 'chunked, gzip', 'chunkedx', 'x chunked', 'chunked;q=1', '"chunked"', 'identity', 'x', '', 'x\r\n y',
+    'chunked\r\nTransfer-Encoding: x', 'x\r\nTransfer-Encoding: chunked', 'chunked\r\nTransfer-Encoding: chunked\r\n folded',
+]
+
+
+def frame(rng, reply: Reply) -> None:
+    """Makes it hard to tell where the body ends. curl and Python don't always agree."""
+    head, _, _ = reply.raw.partition(b'\r\n\r\n')
+    lines = [x for x in re.sub(rb'\r\n[ \t]', b' ', head).split(b'\r\n') if not re.match(rb'(?i)(content-(length|encoding)|transfer-encoding|connection):', x)]
+    text = slack_body(rng)
+    size = rng.choice([b'%x', b'%x', b'%x', b'%X', b'00%x', b' %x', b'%x ', b'+%x', b'0x%x', b'0%x_0', b'%xg', b'%x;a=b', b'%x\xa0', b'-%x', b'00000000000000000%x']) % len(text)
+    end = rng.choice([b'0\r\n\r\n'] * 3 + [b'', b'zz\r\n\r\n', b'0', b'0\r\n', b'0\r\nA: b\r\n\r\n', b'0\r\n\r\nmore', b'5\r\nab', b'\r\n', b'-0\r\n\r\n', b'0x0\r\n\r\n'])
+    body = rng.choice([size + b'\r\n' + text + rng.choice([b'\r\n'] * 5 + [b'\n', b'ab', b'']) + end] * 5 + [text, b''])
+    coding = [b'Transfer-Encoding: ' + rng.choice(CODINGS).encode()] if rng.random() < 0.9 else []
+    length = [b'Content-Length: ' + rng.choice([
+        b'%d' % len(body), b'%d' % (len(body) + 3), b'%d' % max(0, len(body) - 3), b'%d\r\n ' % len(body), b'\r\n %d' % len(body), b'%d\r\n 1' % len(body),
+    ])] if not coding or rng.random() < 0.35 else []
+    lines += rng.choice([coding + length, length + coding])
+    reply.raw = b'\r\n'.join([*lines, b'', b'']) + body
+    reply.keep = False
+    if rng.random() < 0.4:
+        reply.pause = rng.randrange(len(reply.raw) - len(body), len(reply.raw) + 1)
+
+
 def script(seed: int, port: int, wildness: float):
     ready = {}
     rng = random.Random(f'{seed} trip')
@@ -378,6 +404,9 @@ def script(seed: int, port: int, wildness: float):
         if i not in ready:
             rng = random.Random(f'{seed} answer {i}')
             ready[i] = answer(rng, port, rng.random() < wildness and i < 40, faulty)
+            rng = random.Random(f'{seed} frame {i}')
+            if i < 40 and not ready[i].fault and rng.random() < wildness / 4:
+                frame(rng, ready[i])
             if faulty:
                 ready[i].keep = False
             # Without a warning, the reference may or may not notice in time that the connection is gone.
@@ -783,6 +812,8 @@ def main() -> int:
         for trouble in [*check_many_files(), *check_orphans()]:
             print(f'  WRONG: {trouble}')
             wrong.append(trouble)
+    # Last, so that `tail` can't hide it.
+    print(f'FAILED: {len(wrong)} wrong' if wrong else 'passed')
     return 1 if wrong else 0
 
 

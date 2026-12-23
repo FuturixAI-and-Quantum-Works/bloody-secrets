@@ -30,27 +30,79 @@ fn Reply.is_chunked(r: Reply) -> bool {
     false
 }
 
-/// `read_chunked`. curl is stricter about how a chunked body ends, so it passes them on as they are.
-fn Reply.join_chunks(mut r: Reply) {
+/// Fails if curl may have read another body than Python would. curl looks only at the first line of each
+/// header, and its versions differ in which lists of codings they take for `chunked`.
+fn Reply.check_framing(r: Reply) fails { Stop } {
+    let mentioned = false
+    let plain = false
+    for h in r.headers {
+        let name = ascii_lower(h.name)
+        if name == "content-length" && std.bytes.find_byte(h.value, 0, h.value.len(), '\n') < h.value.len() {
+            fail not_ported("a server sent a Content-Length on two lines")
+        }
+        if name != "transfer-encoding" { continue }
+        let value = ascii_lower(latin1(h.value))
+        if value.contains("chunked") { mentioned = true }
+        if value == "chunked" { plain = true }
+    }
+    if mentioned && !plain { fail not_ported("a server sent a Transfer-Encoding that curl and Python read differently") }
+    if plain && (r.status == 204 || r.status == 304) { fail not_ported("a server sent a chunked reply that can't have a body") }
+}
+
+/// `read_chunked`. curl passes the chunks on as they are, but stops where they break its rules, which are
+/// stricter than Python's. Fails if Python might have found the end in what curl didn't read.
+fn Reply.join_chunks(mut r: Reply) fails { Stop } {
     let s: [u8] = r.body
     let out: Vec<u8> = []
     let whole = false
     let at: u64 = 0
+    // Whether curl may have stopped before the end of `s`.
+    let odd = false
+    // Whether `s` ended before anything else was wrong.
+    let short = true
     while at < s.len() {
         let end = std.bytes.find_byte(s, at, s.len(), '\n')
-        let size = trim(latin1(s[at..std.bytes.find_byte(s, at, end, ';')]))
-        let .Some(n) = hex_number(size) else { break }
+        let to = std.bytes.find_byte(s, at, end, ';')
+        let from = at
+        while from < to && is_space(s[from]) { from += 1 }
+        if from > at { odd = true }
+        while to > from && is_space(s[to - 1]) { to -= 1 }
+        let size = latin1(s[from..to])
+        if is_odd_number(size) { fail not_ported(ODD_CHUNK) }
+        let .Some(n) = hex_number(size) else {
+            short = size.is_empty() && end == s.len()
+            break
+        }
         if n == 0 {
             whole = true
             break
         }
-        let from = end + 1
-        if from + n + 2 > s.len() { break }
-        add(mut out, s[from..from + n])
-        at = from + n + 2
+        let data = end + 1
+        let next = data + n + 2
+        // Python drops the two bytes after a chunk, whatever they are.
+        if data + n < s.len() && s[data + n] != '\r' || data + n + 1 < s.len() && s[data + n + 1] != '\n' { odd = true }
+        if next > s.len() { break }
+        add(mut out, s[data..data + n])
+        at = next
     }
+    if odd && short && !whole { fail not_ported(ODD_CHUNK) }
     r.body = out
     r.whole = whole
+}
+
+const ODD_CHUNK: str = "a server sent chunks that curl and Python read differently"
+
+/// What `int` strips from bytes.
+fn is_space(c: u8) -> bool { c == ' ' || (c >= '\t' && c <= '\r') }
+
+/// Whether Python's `int(s, 16)` may take this and curl doesn't, like `+3`, `0x3` and `0_3`.
+fn is_odd_number(s: str) -> bool {
+    let odd = s.len() > 12
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '+' || c == '-' || c == '_' || c == 'x' || c == 'X' { odd = true } else if hex_value(c) > 15 { return false }
+    }
+    odd
 }
 
 fn hex_number(s: str) -> Option<u64> {

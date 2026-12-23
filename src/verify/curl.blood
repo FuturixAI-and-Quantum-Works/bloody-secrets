@@ -132,8 +132,11 @@ fn option(mut c: std.bytes.Bytes, name: str, value: [u8]) {
     c.push_str("\"\n")
 }
 
-/// `CURLE_PARTIAL_FILE`: the connection closed too early.
+/// `CURLE_PARTIAL_FILE` and `CURLE_RECV_ERROR`: the connection closed too early, or the body made no sense.
 const PARTIAL: u8 = 18
+const BROKEN: u8 = 56
+/// `CURLE_GOT_NOTHING`, which it also says about half a head.
+const NOTHING: u8 = 52
 
 /// curl gives up on heads of 300 KB. Python has no such limit.
 const MAX_HEAD: u64 = 200_000
@@ -186,17 +189,19 @@ fn parse_reply(head: [u8], move body: std.bytes.Bytes, code: u8) -> Option<Reply
             })
         }
         if status == 100 { continue }
+        if code != 0 && code != PARTIAL && code != BROKEN && code != NOTHING {
+            fail .NotPorted("curl failed with exit status $code during a server's reply; pass --no-verify to do without verification")
+        }
         let reply = Reply { status, headers, body: move body.into_vec(), whole: code == 0 }
         if status < 200 {
             reply.body = []
             reply.whole = true
             return .Some(reply)
         }
+        reply.check_framing()?
         let .Some(length) = reply.length()? else { return .None }
         if !closed { reply.whole = length == 0 }
-        // curl took this for a chunked body, and Python reads until the connection closes.
-        if code == PARTIAL && reply.header("transfer-encoding").is_some() { reply.whole = true }
-        if reply.is_chunked() { reply.join_chunks() }
+        if reply.is_chunked() { reply.join_chunks()? }
         return .Some(reply)
     }
     .None
