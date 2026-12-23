@@ -36,6 +36,8 @@ AWS, Slack or Stripe, to check whether they still work. The original does the sa
 | `.venv-extras/bin/python tools/regex_gate.py` | Compare Blood's regex engine with Python's `re` |
 | `tools/python_gate.py --quick` | Compare runs with custom plugins and filters |
 | `.venv-plain/bin/python tools/verify_gate.py --programs` | Compare verification, against a fake server and with no other network |
+| `tools/fuzz.py --minutes 10 --seed 7` | Compare random runs of both programs and shrink what differs |
+| `tools/fuzz.py --upstream` | Compare runs made of the inputs of upstream's tests |
 | `tools/bench.py` | Time both programs |
 
 - [docs/PLAN.md](docs/PLAN.md): order of work, module map and performance target
