@@ -100,6 +100,8 @@ priv fn parse_known(
     mut options: Options, mut extras: Vec<str>,
 ) needs { std.sys.Fs } fails { Stop } {
     let run = Run { parser, profile, seen: 0 }
+    // One copy to read from: many uses of the constant itself copy all of it, texts included.
+    let table = ARGS
     // `A` for a value, `O` for an option, `-` for `--`.
     let pattern: Vec<u8> = Vec.with_capacity(args.len())
     let shapes: Vec<Shape> = Vec.with_capacity(args.len())
@@ -114,7 +116,7 @@ priv fn parse_known(
             pattern.push('-')
             shapes.push(.Value)
         } else {
-            let shape = classify(run, args[i])?
+            let shape = classify(run, table, args[i])?
             if shape is .Option { .. } { last_option = .Some(i) }
             pattern.push(if shape is .Value { 'A' } else { 'O' })
             shapes.push(shape)
@@ -122,8 +124,8 @@ priv fn parse_known(
     }
 
     let positional: Option<u64> = .None
-    for i in 0..ARGS.len() {
-        if ARGS[i].group == .Positional && has(ARGS[i], parser, profile) { positional = .Some(i) }
+    for i in 0..table.len() {
+        if table[i].group == .Positional && has(table[i], parser, profile) { positional = .Some(i) }
     }
     // A subcommand's leftovers come after this parser's own.
     let nested: Vec<str> = []
@@ -151,25 +153,25 @@ priv fn parse_known(
 }
 
 /// `_parse_optional`.
-priv fn classify(run: Run, text: str) -> Shape fails { Stop } {
+priv fn classify(run: Run, table: [Arg], text: str) -> Shape fails { Stop } {
     if !text.starts_with("-") || text.len() == 1 { return .Value }
-    if find_option(run, text) is .Some(i) {
+    if find_option(run, table, text) is .Some(i) {
         return .Option { arg: .Some(i), name: text.clone(), equals: false, explicit: .None }
     }
     let equals = std.text.find_byte_in(text, 0, text.len(), '=')
     let has_equals = equals < text.len()
     let name: str = text[0..equals].clone()
-    if has_equals && find_option(run, name) is .Some(i) {
+    if has_equals && find_option(run, table, name) is .Some(i) {
         return .Option { arg: .Some(i), name, equals: true, explicit: .Some(text[equals + 1..].clone()) }
     }
     if text.starts_with("--") {
         let found: Vec<u64> = []
-        for i in 0..ARGS.len() {
-            if ARGS[i].long.starts_with(name) && has(ARGS[i], run.parser, run.profile) { found.push(i) }
+        for i in 0..table.len() {
+            if table[i].long.starts_with(name) && has(table[i], run.parser, run.profile) { found.push(i) }
         }
         if found.len() > 1 {
             let names: Vec<str> = []
-            for i in found { names.push(ARGS[i].long.clone()) }
+            for i in found { names.push(table[i].long.clone()) }
             fail .Usage {
                 parser: run.parser,
                 message: "ambiguous option: $text could match ${std.text.join(names, ", ")}",
@@ -177,9 +179,9 @@ priv fn classify(run: Run, text: str) -> Shape fails { Stop } {
         }
         if found.len() == 1 {
             let explicit: Option<str> = if has_equals { .Some(text[equals + 1..].clone()) } else { .None }
-            return .Option { arg: .Some(found[0]), name: ARGS[found[0]].long.clone(), equals: has_equals, explicit }
+            return .Option { arg: .Some(found[0]), name: table[found[0]].long.clone(), equals: has_equals, explicit }
         }
-    } else if text.is_char_boundary(2) && find_option(run, text[0..2]) is .Some(i) {
+    } else if text.is_char_boundary(2) && find_option(run, table, text[0..2]) is .Some(i) {
         return .Option { arg: .Some(i), name: text[0..2].clone(), equals: false, explicit: .Some(text[2..].clone()) }
     }
     if negative_number(text) || text.contains(" ") { return .Value }
@@ -187,9 +189,9 @@ priv fn classify(run: Run, text: str) -> Shape fails { Stop } {
 }
 
 /// The option spelled exactly `name`.
-priv fn find_option(run: Run, name: str) -> Option<u64> {
-    for i in 0..ARGS.len() {
-        if (ARGS[i].short == name || ARGS[i].long == name) && has(ARGS[i], run.parser, run.profile) {
+priv fn find_option(run: Run, table: [Arg], name: str) -> Option<u64> {
+    for i in 0..table.len() {
+        if (table[i].short == name || table[i].long == name) && has(table[i], run.parser, run.profile) {
             return .Some(i)
         }
     }
@@ -245,7 +247,7 @@ priv fn take_option(
         }
         flags.push(index)
         let ascii = joined.is_char_boundary(1)
-        let next: Option<u64> = if ascii { find_option(run, "-${joined[0..1]}") } else { .None }
+        let next: Option<u64> = if ascii { find_option(run, ARGS, "-${joined[0..1]}") } else { .None }
         let .Some(found) = next else {
             extras.push("-$joined")
             for f in flags { store(mut run, f, [], mut options)? }
@@ -326,7 +328,8 @@ priv fn display_name(a: Arg) -> str {
 /// `take_action` for an option: checks the values, then the options it excludes, then stores.
 priv fn store(mut run: Run, index: u64, values: [str], mut options: Options)
 needs { std.sys.Fs } fails { Stop } {
-    let a = ARGS[index]
+    let table = ARGS
+    let a = table[index]
     let number: f64 = 0.0
     if values.len() > 0 {
         let checked = try { check_value(a.kind, values[0])? } catch {
@@ -339,11 +342,11 @@ needs { std.sys.Fs } fails { Stop } {
     }
     run.seen |= 1u64 << index
     if a.rival != .No {
-        for i in 0..ARGS.len() {
-            if i != index && ARGS[i].rival == a.rival && run.seen & (1u64 << i) != 0 {
+        for i in 0..table.len() {
+            if i != index && table[i].rival == a.rival && run.seen & (1u64 << i) != 0 {
                 fail .Usage {
                     parser: run.parser,
-                    message: "argument ${display_name(a)}: not allowed with argument ${display_name(ARGS[i])}",
+                    message: "argument ${display_name(a)}: not allowed with argument ${display_name(table[i])}",
                 }
             }
         }
