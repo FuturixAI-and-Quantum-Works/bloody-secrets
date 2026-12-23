@@ -1,0 +1,202 @@
+/// `JwtTokenDetector`: a shape, then `base64.urlsafe_b64decode` and `json.loads` as Python does them.
+namespace detect_secrets.detect
+
+/// How deep `json.loads` can nest in `detect-secrets scan`. One level more raises `RecursionError`,
+/// which upstream does not catch. Measured by `check_depth` in tools/detect_gate.py.
+priv const MAX_DEPTH: u64 = 9987
+
+/// The answer to `json.loads`.
+@derive(Copy, Eq)
+priv enum Json { Good, Bad, TooDeep }
+
+/// Appends valid tokens. The answer is false when the original would have crashed on one.
+priv fn jwt(t: [u8], mut decoded: std.bytes.Bytes, mut nest: Vec<bool>, mut out: Vec<At>) -> bool {
+    let fine = true
+    let i: u64 = 0
+    while true {
+        i = find(t, i, "eyJ")
+        if i >= t.len() { break }
+        let dot = skip_part(t, i + 3)
+        if dot == i + 3 || !has(t, dot, '.') {
+            i = dot
+            continue
+        }
+        let end = skip_part(t, dot + 1)
+        if end == dot + 1 {
+            i = end
+            continue
+        }
+        // The third part is lazy with nothing after it, so it is always empty.
+        let answer = json_part(t[i..dot], mut decoded, mut nest)
+        if answer == Json.Good { answer = json_part(t[dot + 1..end], mut decoded, mut nest) }
+        let stop = if has(t, end, '.') { end + 1 } else { end }
+        match answer {
+            .Good => out.push(At { lo: i, hi: stop }),
+            .TooDeep => fine = false,
+            .Bad => {}
+        }
+        i = stop
+    }
+    fine
+}
+
+/// The end of `[A-Za-z0-9-_=]*`.
+priv fn skip_part(t: [u8], at: u64) -> u64 {
+    let i = at
+    while i < t.len() && (is(t[i], TOKEN) || t[i] == '=') { i += 1 }
+    i
+}
+
+priv fn json_part(part: [u8], mut decoded: std.bytes.Bytes, mut nest: Vec<bool>) -> Json {
+    if part.len() % 4 == 1 || !decode(part, mut decoded) { return Json.Bad }
+    let text = decoded.view_of()
+    if !text.is_valid_utf8() { return Json.Bad }
+    json(text, mut nest)
+}
+
+/// `binascii.a2b_base64` on `part` with the padding upstream adds.
+priv fn decode(part: [u8], mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    let extra: u64 = if part.len() % 4 == 2 { 2 } else if part.len() % 4 == 3 { 3 } else { 0 }
+    let quad: u64 = 0
+    let pads: u64 = 0
+    let left: u8 = 0
+    for i in 0..part.len() + extra {
+        let c: u8 = if i < part.len() { part[i] } else { '=' }
+        if c == '=' {
+            if quad >= 2 {
+                pads += 1
+                if quad + pads >= 4 { return true }
+            }
+            continue
+        }
+        pads = 0
+        let v = sextet(c)
+        if quad == 0 {
+            left = v
+        } else if quad == 1 {
+            out.push_byte((left << 2) | (v >> 4))
+            left = v & 15
+        } else if quad == 2 {
+            out.push_byte((left << 4) | (v >> 2))
+            left = v & 3
+        } else {
+            out.push_byte((left << 6) | v)
+        }
+        quad = (quad + 1) % 4
+    }
+    quad == 0
+}
+
+@inline
+priv fn sextet(c: u8) -> u8 {
+    if c >= 'a' { return c - 'a' + 26 }
+    if c == '_' { return 63 }
+    if c >= 'A' { return c - 'A' }
+    if c == '-' { 62 } else { c - '0' + 52 }
+}
+
+/// Whether `json.loads` accepts `t`. `nest` is scratch: true for each open object.
+priv fn json(t: [u8], mut nest: Vec<bool>) -> Json {
+    nest.clear()
+    let i = json_space(t, 0)
+    while true {
+        // A value starts here.
+        if i >= t.len() { return Json.Bad }
+        let c = t[i]
+        let open = false
+        if c == '{' || c == '[' {
+            nest.push(c == '{')
+            if nest.len() > MAX_DEPTH { return Json.TooDeep }
+            i = json_space(t, i + 1)
+            if has(t, i, if c == '{' { '}' } else { ']' }) {
+                nest.truncate(nest.len() - 1)
+                i += 1
+            } else {
+                open = true
+            }
+        } else if c == '"' {
+            i = json_string(t, i + 1)
+        } else {
+            i = json_atom(t, i)
+        }
+        if i == NONE { return Json.Bad }
+        // Close what ends here, up to the next value.
+        while !open {
+            if nest.len() == 0 { return if json_space(t, i) == t.len() { Json.Good } else { Json.Bad } }
+            i = json_space(t, i)
+            let object = nest[nest.len() - 1]
+            if has(t, i, ',') {
+                i = json_space(t, i + 1)
+                open = true
+            } else if has(t, i, if object { '}' } else { ']' }) {
+                nest.truncate(nest.len() - 1)
+                i += 1
+            } else {
+                return Json.Bad
+            }
+        }
+        if nest[nest.len() - 1] {
+            if !has(t, i, '"') { return Json.Bad }
+            i = json_string(t, i + 1)
+            if i == NONE { return Json.Bad }
+            i = json_space(t, i)
+            if !has(t, i, ':') { return Json.Bad }
+            i = json_space(t, i + 1)
+        }
+    }
+    Json.Bad
+}
+
+priv fn json_space(t: [u8], at: u64) -> u64 {
+    let i = at
+    while i < t.len() && (t[i] == ' ' || t[i] == '\t' || t[i] == '\n' || t[i] == '\r') { i += 1 }
+    i
+}
+
+/// The end of the string whose opening quote is just before `at`, or `NONE`.
+priv fn json_string(t: [u8], at: u64) -> u64 {
+    let i = at
+    while i < t.len() {
+        let c = t[i]
+        if c == '"' { return i + 1 }
+        if c < 0x20 { return NONE }
+        i += 1
+        if c != '\\' { continue }
+        if i >= t.len() { return NONE }
+        let e = t[i]
+        i += 1
+        if e == 'u' {
+            if !holds(t, i, 4, HEX) { return NONE }
+            i += 4
+        } else if e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f' && e != 'n' && e != 'r' && e != 't' {
+            return NONE
+        }
+    }
+    NONE
+}
+
+/// The end of the number or constant at `at`, or `NONE`.
+priv fn json_atom(t: [u8], at: u64) -> u64 {
+    for name in ["null", "true", "false", "NaN", "Infinity", "-Infinity"] {
+        let end = lit(t, at, name)
+        if end != NONE { return end }
+    }
+    let first = if t[at] == '-' { at + 1 } else { at }
+    let i = if has(t, first, '0') { first + 1 } else { skip(t, first, DIGIT) }
+    if i == first { return NONE }
+    let whole = true
+    if has(t, i, '.') && has_class(t, i + 1, DIGIT) {
+        i = skip(t, i + 1, DIGIT)
+        whole = false
+    }
+    if has(t, i, 'e') || has(t, i, 'E') {
+        let sign = if has(t, i + 1, '+') || has(t, i + 1, '-') { i + 2 } else { i + 1 }
+        if has_class(t, sign, DIGIT) {
+            i = skip(t, sign, DIGIT)
+            whole = false
+        }
+    }
+    // `int` refuses more than 4,300 digits.
+    if whole && i - first > 4300 { NONE } else { i }
+}

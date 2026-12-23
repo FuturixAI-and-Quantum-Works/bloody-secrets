@@ -1,0 +1,190 @@
+/// Plugins built on `RegexBasedDetector.build_assignment_regex`: `name = secret`.
+///
+/// The text from the end of the name to the secret can match in one way only, and it cannot start
+/// inside a name. So each name is tried once, from its end, and the many optional parts before it
+/// are followed as a set of reachable positions.
+namespace detect_secrets.detect
+
+/// The secrets the four plugins look for.
+@derive(Copy, Eq)
+priv enum Secret { Hex64, Letters24, Token44, Hex48, Alnum64 }
+
+/// A secret, and where the whole match ends.
+@derive(Copy)
+priv struct Assigned {
+    priv at: At,
+    priv end: u64,
+}
+
+priv fn cloudant(t: [u8], mut out: Vec<At>) {
+    assigned(t, R_CLOUDANT, .Hex64, mut out)
+    assigned(t, R_CLOUDANT, .Letters24, mut out)
+    cloudant_url(t, .Hex64, mut out)
+    cloudant_url(t, .Letters24, mut out)
+}
+
+priv fn softlayer(t: [u8], mut out: Vec<At>) {
+    assigned(t, R_SOFTLAYER, .Alnum64, mut out)
+    softlayer_url(t, mut out)
+}
+
+priv fn assigned(t: [u8], rule: u32, secret: Secret, mut out: Vec<At>) {
+    let from: u64 = 0
+    let i: u64 = 0
+    while true {
+        i = next_start(t, i, NAMES)
+        if i >= t.len() { break }
+        let c = lower(t[i])
+        if c == 'k' || c == 'p' || c == 't' || c == 0xe2 {
+            for name in ["key", "password", "pass", "pwd", "pw", "token"] {
+                let end = lit_ic(t, i, name)
+                if end == NONE { continue }
+                let found = after_name(t, end, secret)
+                if found.end != NONE && names(t, from, end, rule) {
+                    out.push(found.at)
+                    from = found.end
+                    i = found.end - 1
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Everything after the name: a quote, a bracket, the assignment, a quote and the secret.
+priv fn after_name(t: [u8], at: u64, secret: Secret) -> Assigned {
+    let none = Assigned { at: nowhere(), end: NONE }
+    let lo = secret_start(t, at)
+    if lo == NONE { return none }
+    let hi = match secret {
+        .Hex64 => many_ic(t, lo, 64, HEX, false),
+        .Letters24 => many_ic(t, lo, 24, LOWER | UPPER, true),
+        .Token44 => many_ic(t, lo, 44, TOKEN, true),
+        .Hex48 => many_ic(t, lo, 48, HEX, false),
+        .Alnum64 => many_ic(t, lo, 64, ALNUM, true),
+    }
+    if hi == NONE { return none }
+    if secret == Secret.Token44 && one_ic(t, hi, TOKEN, true) > 0 { return none }
+    if secret == Secret.Hex48 && has_class(t, hi, HEX) { return none }
+    Assigned { at: At { lo, hi }, end: if has(t, hi, '"') || has(t, hi, '\'') { hi + 1 } else { hi } }
+}
+
+/// Where the secret would start, or `NONE`.
+priv fn secret_start(t: [u8], at: u64) -> u64 {
+    let i = at
+    if has(t, i, '"') || has(t, i, '\'') { i += 1 }
+    if has(t, i, ']') { i += 1 }
+    let spaces = i
+    while has(t, i, ' ') { i += 1 }
+    if has(t, i, ':') {
+        i += if has(t, i + 1, '=') || has(t, i + 1, ':') { 2 } else { 1 }
+    } else if has(t, i, '=') {
+        i += if has(t, i + 1, '>') { 2 } else { 1 }
+    } else if i == spaces {
+        return NONE
+    }
+    while has(t, i, ' ') { i += 1 }
+    if has(t, i, '"') || has(t, i, '\'') { i += 1 }
+    if i < t.len() { i } else { NONE }
+}
+
+/// Whether a match can start at `from` or later and have `rule`'s name end at `end`.
+priv fn names(t: [u8], from: u64, end: u64, rule: u32) -> bool {
+    // The longest name, with every fold, is under 63 bytes.
+    let start = if end > from + 63 { end - 63 } else { from }
+    for s in start..end {
+        if t[s] & 0xc0 == 0x80 || word_before(t, s) { continue }
+        if reach(t, s, rule) & (1u64 << (end - s)) != 0 { return true }
+    }
+    false
+}
+
+/// Bit n is set when the pattern up to the end of the name can match exactly n bytes from `s`.
+priv fn reach(t: [u8], s: u64, rule: u32) -> u64 {
+    let m: u64 = 1
+    m |= step(t, s, m, "[")
+    m |= step(t, s, m, "\"") | step(t, s, m, "'")
+    if rule == R_IBM_COS {
+        let cos = dash(t, s, m | step(t, s, m, "ibm"))
+        cos = dash(t, s, step(t, s, cos, "cos"))
+        cos |= step(t, s, cos, "hmac")
+        m = dash(t, s, m | cos)
+        m = dash(t, s, step(t, s, m, "secret"))
+        m |= step(t, s, m, "access")
+        return step(t, s, dash(t, s, m), "key")
+    }
+    if rule == R_IBM_IAM {
+        let ibm = step(t, s, m, "ibm")
+        let next = m | dash(t, s, ibm)
+        let cloud = step(t, s, next, "cloud")
+        let iam = step(t, s, next | dash(t, s, cloud), "iam")
+        m = dash(t, s, m | ibm | cloud | iam)
+    } else if rule == R_CLOUDANT {
+        m = dash(t, s, step(t, s, m, "cl") | step(t, s, m, "clou") | step(t, s, m, "cloudant"))
+    } else {
+        m = dash(t, s, step(t, s, m, "sl") | step(t, s, m, "softlayer"))
+    }
+    m |= step(t, s, m, "api")
+    if rule != R_CLOUDANT { m = dash(t, s, m) }
+    let ends = step(t, s, m, "key") | step(t, s, m, "pwd") | step(t, s, m, "password")
+        | step(t, s, m, "pass") | step(t, s, m, "token")
+    if rule == R_CLOUDANT { ends | step(t, s, m, "pw") } else { ends }
+}
+
+/// `m`, and `m` after one `_` or `-`.
+priv fn dash(t: [u8], s: u64, m: u64) -> u64 { m | step(t, s, m, "_") | step(t, s, m, "-") }
+
+/// Every position in `m` moved past `literal`.
+priv fn step(t: [u8], s: u64, m: u64, literal: [u8]) -> u64 {
+    let out: u64 = 0
+    let rest = m
+    while rest != 0 {
+        let end = lit_ic(t, s + rest.trailing_zeros(), literal)
+        if end != NONE && end - s < 64 { out |= 1u64 << (end - s) }
+        rest = rest & (rest - 1)
+    }
+    out
+}
+
+/// `(?:https?://)[\w\-]+:(SECRET)@[\w\-]+\.cloudant\.com`.
+priv fn cloudant_url(t: [u8], secret: Secret, mut out: Vec<At>) {
+    let from: u64 = 0
+    let i: u64 = 0
+    while true {
+        i = find(t, i, "://")
+        if i >= t.len() { break }
+        let found = cloudant_login(t, i + 3, secret)
+        if found.end != NONE && scheme(t, i, from, false) != NONE {
+            out.push(found.at)
+            from = found.end
+            i = found.end
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn cloudant_login(t: [u8], at: u64, secret: Secret) -> Assigned {
+    let none = Assigned { at: nowhere(), end: NONE }
+    let colon = skip_name(t, at)
+    if colon == at || !has(t, colon, ':') { return none }
+    let lo = colon + 1
+    let hi = if secret == Secret.Hex64 { many_ic(t, lo, 64, HEX, false) } else { many_ic(t, lo, 24, LOWER | UPPER, true) }
+    if hi == NONE || !has(t, hi, '@') { return none }
+    let dot = skip_name(t, hi + 1)
+    if dot == hi + 1 { return none }
+    let end = lit_ic(t, dot, ".cloudant.com")
+    if end == NONE { none } else { Assigned { at: At { lo, hi }, end } }
+}
+
+/// The end of `[\w\-]*`.
+priv fn skip_name(t: [u8], at: u64) -> u64 {
+    let i = at
+    while true {
+        let n = if has(t, i, '-') { 1 } else { word_at(t, i) }
+        if n == 0 { break }
+        i += n
+    }
+    i
+}

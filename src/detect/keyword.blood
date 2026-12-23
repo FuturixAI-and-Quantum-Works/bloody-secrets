@@ -1,0 +1,333 @@
+/// `KeywordDetector`, without backtracking.
+///
+/// Every pattern but one is `KEYWORD\w*` followed by text that cannot start with a word character,
+/// so whether it matches depends only on where the word around the keyword ends. Each pattern
+/// therefore tries each word once. The value itself, `SECRET`, runs to the next quote or `\v`.
+namespace detect_secrets.detect
+
+/// The patterns of `REGEX_BY_FILETYPE`, named after what follows the keyword.
+@derive(Copy, Eq)
+priv enum After {
+    ColonEqual,
+    Colon,
+    ColonQuoted,
+    EqualBrackets,
+    Assign,
+    Equal,
+    EqualQuoted,
+    Semicolon,
+    Arrow,
+    /// The pattern whose value comes before the keyword.
+    Before,
+}
+
+/// The patterns for a kind of file, in order.
+@derive(Copy)
+priv struct Patterns {
+    priv list: [After; 5],
+    priv len: u64,
+}
+
+@inline
+priv fn patterns(kind: detect_secrets.model.FileType) -> Patterns {
+    let none = After.Before
+    match kind {
+        .Go => Patterns { list: [After.ColonEqual, After.Before, After.Equal, After.Semicolon, none], len: 4 },
+        .ObjectiveC | .CSharp | .C => Patterns { list: [After.EqualBrackets, none, none, none, none], len: 1 },
+        .CPlusPlus => Patterns { list: [After.Assign, After.EqualQuoted, none, none, none], len: 2 },
+        .Yaml | .Config | .Ini | .Properties | .Toml => {
+            Patterns { list: [After.Colon, After.Before, After.Equal, After.Semicolon, none], len: 4 }
+        }
+        .Cls | .Java | .JavaScript | .Python | .Swift | .Terraform | .Example | .Php | .Other => {
+            Patterns { list: [After.ColonQuoted, After.Before, After.EqualQuoted, After.Semicolon, After.Arrow], len: 5 }
+        }
+    }
+}
+
+/// Appends `match.group(..)` of each pattern that matches, in pattern order.
+priv fn keyword(t: [u8], kind: detect_secrets.model.FileType, mut out: Vec<At>) {
+    let all = patterns(kind)
+    for n in 0..all.len {
+        let p = all.list[n]
+        let found = if p is .Before { value_before(t) } else { value_after(t, p) }
+        if found.lo != NONE { out.push(found) }
+    }
+}
+
+priv fn value_after(t: [u8], p: After) -> At {
+    // Only the C++ call pattern is case-sensitive.
+    let fold = p != After.Assign
+    let i: u64 = 0
+    while true {
+        i = next_start(t, i, STEMS)
+        if i >= t.len() { break }
+        if is(t[i], STEM) {
+            let end = stem(t, i, fold)
+            if end != NONE {
+                let word_end = skip_word(t, end)
+                let found = after_word(t, word_end, p)
+                if found.lo != NONE { return found }
+                i = word_end
+                continue
+            }
+        }
+        i += 1
+    }
+    nowhere()
+}
+
+/// The end of the `DENYLIST` keyword at `at`, or `NONE`.
+priv fn stem(t: [u8], at: u64, fold: bool) -> u64 {
+    let c = if fold { lower(t[at]) } else { t[at] }
+    if c == 's' || fold && c == 0xc5 {
+        let end = word(t, at, "secret", fold)
+        return if end != NONE { end } else { joined(t, word(t, at, "service", fold), "key", fold) }
+    }
+    if c == 'k' || fold && c == 0xe2 { return joined(t, word(t, at, "key", fold), "pass", fold) }
+    if c == 'a' {
+        let end = joined(t, word(t, at, "api", fold), "key", fold)
+        if end != NONE { return end }
+        end = joined(t, word(t, at, "auth", fold), "key", fold)
+        return if end != NONE { end } else { joined(t, word(t, at, "account", fold), "key", fold) }
+    }
+    if c == 'd' {
+        let name = word(t, at, "db", fold)
+        if name == NONE { name = word(t, at, "database", fold) }
+        let end = joined(t, name, "key", fold)
+        return if end != NONE { end } else { joined(t, name, "pass", fold) }
+    }
+    if c == 'p' {
+        let end = word(t, at, "pass", fold)
+        if end != NONE {
+            let rest = word(t, end, "word", fold)
+            return if rest != NONE { rest } else { word(t, end, "wd", fold) }
+        }
+        end = word(t, at, "pwd", fold)
+        if end != NONE { return end }
+        end = joined(t, word(t, at, "priv", fold), "key", fold)
+        return if end != NONE { end } else { joined(t, word(t, at, "private", fold), "key", fold) }
+    }
+    if c == 'c' {
+        let end = word(t, at, "contrase", fold)
+        if end == NONE { return joined(t, word(t, at, "client", fold), "key", fold) }
+        if end >= t.len() { return NONE }
+        let n = t[end]
+        if n == 'n' || fold && n == 'N' { return word(t, end + 1, "a", fold) }
+        if n == 0xc3 && (has(t, end + 1, 0xb1) || fold && has(t, end + 1, 0x91)) {
+            return word(t, end + 2, "a", fold)
+        }
+    }
+    NONE
+}
+
+@inline
+priv fn word(t: [u8], at: u64, literal: [u8], fold: bool) -> u64 {
+    if fold { lit_ic(t, at, literal) } else { lit(t, at, literal) }
+}
+
+/// The end of `_?` and `literal` at `at`, which may be `NONE`.
+priv fn joined(t: [u8], at: u64, literal: [u8], fold: bool) -> u64 {
+    if at == NONE { return NONE }
+    word(t, if has(t, at, '_') { at + 1 } else { at }, literal, fold)
+}
+
+/// What pattern `p` captures when the word holding the keyword ends at `at`.
+priv fn after_word(t: [u8], at: u64, p: After) -> At {
+    match p {
+        .ColonEqual => {
+            let i = skip_space(t, closing(t, at))
+            if has(t, i, ':') && has(t, i + 1, '=') { value(t, skip_space(t, i + 2), false) } else { nowhere() }
+        }
+        .Colon => {
+            let i = closing(t, at)
+            if has(t, i, ':') { value(t, skip_space(t, i + 1), false) } else { nowhere() }
+        }
+        .ColonQuoted => {
+            let i = closing(t, at)
+            if has(t, i, ':') { value(t, skip_space(t, i + 1), true) } else { nowhere() }
+        }
+        .Equal => value(t, equals(t, skip_space(t, closing(t, at))), false),
+        .EqualQuoted => value(t, equals(t, skip_space(t, closing(t, at))), true),
+        .Arrow => {
+            let i = skip_space(t, closing(t, at))
+            if !has(t, i, '=') { return nowhere() }
+            i += 1
+            if has(t, i, '>') { i += 1 }
+            value(t, skip_space(t, i), true)
+        }
+        .EqualBrackets => {
+            let i = at
+            if has(t, i, '[') {
+                i = skip(t, i + 1, DIGIT)
+                if !has(t, i, ']') { return nowhere() }
+                i += 1
+            }
+            i = skip_space(t, i)
+            let signs = skip_signs(t, i)
+            if signs == i || signs - i > 2 { return nowhere() }
+            i = skip_space(t, signs)
+            if has(t, i, '@') { i += 1 }
+            if has(t, i, '"') { value(t, i, true) } else { nowhere() }
+        }
+        .Assign => {
+            let i = at
+            if !has(t, i, '(') {
+                if i >= t.len() || t[i] == '\n' { return nowhere() }
+                i = lit(t, i + width(t[i]), "assign")
+                if i == NONE || !has(t, i, '(') { return nowhere() }
+            }
+            if has(t, i + 1, '"') { value(t, i + 1, true) } else { nowhere() }
+        }
+        .Semicolon => before_semicolon(t, at),
+        .Before => nowhere(),
+    }
+}
+
+/// `CLOSING`: up to two characters.
+@inline
+priv fn closing(t: [u8], at: u64) -> u64 {
+    if !has_class(t, at, CLOSING) { return at }
+    if has_class(t, at + 1, CLOSING) { at + 2 } else { at + 1 }
+}
+
+/// The end of the run of `!` and `=` at `at`.
+@inline
+priv fn skip_signs(t: [u8], at: u64) -> u64 {
+    let i = at
+    while i < t.len() && (t[i] == '=' || t[i] == '!') { i += 1 }
+    i
+}
+
+/// `(={1,3}|!==?)\s*` at `at`, or `NONE`. A longer run of signs never matches.
+@inline
+priv fn equals(t: [u8], at: u64) -> u64 {
+    if at >= t.len() { return NONE }
+    let i = at
+    let most: u64 = 3
+    if t[i] == '!' {
+        i += 1
+        most = 2
+    }
+    let from = i
+    while has(t, i, '=') { i += 1 }
+    if i == from || i - from > most { return NONE }
+    skip_space(t, i)
+}
+
+/// `QUOTE SECRET QUOTE` at `at`, or a bare `SECRET` unless `quoted`.
+priv fn value(t: [u8], at: u64, quoted: bool) -> At {
+    if at >= t.len() { return nowhere() }
+    if is(t[at], QUOTE) {
+        let end = secret_end(t, at + 1, t[at], false)
+        return if end == NONE { nowhere() } else { At { lo: at + 1, hi: end } }
+    }
+    if quoted || word_at(t, at) == 0 { return nowhere() }
+    let end = quote_or_vtab(t, at)
+    while t[end - 1] == ',' || t[end - 1] == '`' { end -= 1 }
+    At { lo: at, hi: end }
+}
+
+@inline
+priv fn quote_or_vtab(t: [u8], at: u64) -> u64 { std.bytes.find_byte3(t, at, t.len(), '"', '\'', 0x0b) }
+
+/// The end of the `SECRET` at `at` that `quote` closes, or `NONE`. A backtick may also be inside.
+priv fn secret_end(t: [u8], at: u64, quote: u8, semicolon: bool) -> u64 {
+    if word_at(t, at) == 0 { return NONE }
+    let stop = quote_or_vtab(t, at)
+    if quote != '`' {
+        return if closes(t, stop, quote, semicolon) { stop } else { NONE }
+    }
+    let end = stop
+    while end > at + 1 {
+        end -= 1
+        if closes(t, end, quote, semicolon) { return end }
+    }
+    NONE
+}
+
+@inline
+priv fn closes(t: [u8], at: u64, quote: u8, semicolon: bool) -> bool {
+    has(t, at, quote) && t[at - 1] != ',' && t[at - 1] != '`' && (!semicolon || has(t, at + 1, ';'))
+}
+
+/// `[^\s]{0,50}?\s*` and a quoted `SECRET` with a semicolon.
+priv fn before_semicolon(t: [u8], at: u64) -> At {
+    let i = at
+    for _ in 0..51 {
+        if i >= t.len() { break }
+        let space = space_at(t, i)
+        let q = if space > 0 { skip_space(t, i + space) } else { i }
+        if has_class(t, q, QUOTE) {
+            let end = secret_end(t, q + 1, t[q], true)
+            if end != NONE { return At { lo: q + 1, hi: end } }
+        }
+        if space > 0 { break }
+        i += width(t[i])
+    }
+    nowhere()
+}
+
+/// The pattern for `"value" == keyword`, which is case-sensitive.
+priv fn value_before(t: [u8]) -> At {
+    // The last place its tail can match. Quotes after it are no use.
+    let last = last_comparison(t)
+    let i: u64 = 0
+    while i < last {
+        let quote = t[i]
+        i += 1
+        if !is(quote, QUOTE) || word_at(t, i) == 0 { continue }
+        let stop = quote_or_vtab(t, i)
+        if quote != '`' {
+            if closes(t, stop, quote, false) && compared(t, stop + 1) { return At { lo: i, hi: stop } }
+            continue
+        }
+        let end = if stop < last { stop } else { last }
+        while end > i {
+            if closes(t, end, quote, false) && compared(t, end + 1) { return At { lo: i, hi: end } }
+            end -= 1
+        }
+    }
+    nowhere()
+}
+
+/// The last `[!=]{2}`, or 0.
+priv fn last_comparison(t: [u8]) -> u64 {
+    let i = t.len()
+    while i >= 2 {
+        i -= 1
+        if (t[i] == '=' || t[i] == '!') && (t[i - 1] == '=' || t[i - 1] == '!') { return i }
+    }
+    0
+}
+
+/// `\s*[!=]{2,3}\s*\w*KEYWORD` at `at`.
+priv fn compared(t: [u8], at: u64) -> bool {
+    let i = skip_space(t, at)
+    let signs = skip_signs(t, i)
+    if signs < i + 2 || signs > i + 3 { return false }
+    i = skip_space(t, signs)
+    while true {
+        let n = word_at(t, i)
+        if n == 0 { return false }
+        if is(t[i], STEM) && stem(t, i, false) != NONE { return true }
+        i += n
+    }
+    false
+}
+
+/// Whether a keyword ending in the word around `at` can matter to any pattern: exact for the text
+/// after the word, and never wrong to say yes for the text before it.
+priv fn keyword_near(t: [u8], at: u64, word_end: u64, kind: detect_secrets.model.FileType) -> bool {
+    let all = patterns(kind)
+    for n in 0..all.len {
+        let p = all.list[n]
+        if p is .Before {
+            let i = at
+            while i > 0 && (is(t[i - 1], WORD | SPACE) || t[i - 1] >= 0x80) { i -= 1 }
+            if i >= 2 && (t[i - 1] == '=' || t[i - 1] == '!') && (t[i - 2] == '=' || t[i - 2] == '!') { return true }
+        } else if after_word(t, word_end, p).lo != NONE {
+            return true
+        }
+    }
+    false
+}

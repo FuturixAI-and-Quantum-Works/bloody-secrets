@@ -1,0 +1,186 @@
+/// `Base64HighEntropyString` and `HexHighEntropyString`.
+namespace detect_secrets.detect
+
+const B64_ORDER: [u8; 68] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/\\-_="
+const HEX_ORDER: [u8; 22] = b"0123456789abcdefABCDEF"
+
+/// One of the two plugins, set up.
+@derive(Copy)
+priv struct Entropy {
+    priv hex: bool,
+    priv limit: f64,
+    /// Entropy can't exceed the logarithm of the number of distinct characters, so no string with
+    /// fewer than this many can pass `limit`.
+    priv least: u64,
+}
+
+priv fn new_entropy(hex: bool, limit: f64) -> Entropy {
+    // The margin covers rounding in the sum. A limit that isn't a number is never exceeded.
+    let least: u64 = 1
+    let most: u64 = if hex { HEX_ORDER.len() } else { B64_ORDER.len() }
+    while least <= most && !(log(least.to_f64()) / LN2 > limit - 0.000001) { least += 1 }
+    Entropy { hex, limit, least }
+}
+
+/// Whether any string at all can pass the limit.
+priv fn can_match(e: Entropy) -> bool {
+    e.least <= if e.hex { HEX_ORDER.len() } else { B64_ORDER.len() }
+}
+
+priv const LN2: f64 = 0.6931471805599453
+
+/// Appends the quoted strings of the charset. `limited` keeps only those above the limit.
+priv fn quoted(t: [u8], e: Entropy, limited: bool, mut out: Vec<At>) {
+    let class = if e.hex { HEX } else { B64 }
+    let i: u64 = 0
+    while i < t.len() {
+        i = std.bytes.find_byte2(t, i, t.len(), '"', '\'')
+        if i >= t.len() { break }
+        let end = skip(t, i + 1, class)
+        if end == i + 1 || !has(t, end, t[i]) {
+            i = end
+            continue
+        }
+        if !limited || end - i > e.least && passes(e, t[i + 1..end]) { out.push(At { lo: i + 1, hi: end }) }
+        i = end + 1
+    }
+}
+
+/// Appends every run of the charset, whatever its entropy.
+priv fn unquoted(t: [u8], e: Entropy, mut out: Vec<At>) {
+    let class = if e.hex { HEX } else { B64 }
+    let i: u64 = 0
+    while i < t.len() {
+        let end = skip(t, i, class)
+        if end > i { out.push(At { lo: i, hi: end }) }
+        i = end + 1
+    }
+}
+
+@inline
+priv fn passes(e: Entropy, s: [u8]) -> bool { distinct(s) >= e.least && entropy(e, s) > e.limit }
+
+/// How many different bytes ASCII text `s` has.
+priv fn distinct(s: [u8]) -> u64 {
+    let low: u64 = 0
+    let high: u64 = 0
+    for c in s {
+        let bit = 1u64 << (c & 63).to_u64()
+        if c < 64 { low |= bit } else { high |= bit }
+    }
+    low.popcount() + high.popcount()
+}
+
+/// `calculate_shannon_entropy`. The terms are added in the charset's order, as floats need.
+priv fn entropy(e: Entropy, s: [u8]) -> f64 {
+    let counts: [u64; 256] = [0; 256]
+    let chars: u64 = 0
+    for c in s {
+        counts[c.to_u64()] += 1
+        if c & 0xc0 != 0x80 { chars += 1 }
+    }
+    if chars == 0 { return 0.0 }
+    let n = chars.to_f64()
+    let order: [u8] = if e.hex { HEX_ORDER } else { B64_ORDER }
+    let sum: f64 = 0.0
+    // Most characters appear once.
+    let once = term(1.0 / n)
+    for c in order {
+        let count = counts[c.to_u64()]
+        if count == 1 {
+            sum += once
+        } else if count > 1 {
+            sum += term(count.to_f64() / n)
+        }
+    }
+    if !e.hex || chars == 1 || !is_int(s) { return sum }
+    sum - 1.2 / (log(n) / LN2)
+}
+
+@inline
+priv fn term(p: f64) -> f64 { (0.0 - p) * (log(p) / LN2) }
+
+/// Whether `int(s)` works. Python refuses more than 4,300 digits.
+priv fn is_int(s: [u8]) -> bool {
+    if s.len() > 4300 { return false }
+    for c in s {
+        if !is(c, DIGIT) { return false }
+    }
+    true
+}
+
+/// `f'{round(x, 3)}'`, and whether the rounded value is below `limit`.
+priv fn rounded(x: f64, limit: f64) -> (str, bool) {
+    let bits = x.to_bits()
+    let negative = bits >> 63 != 0
+    let exponent = (bits >> 52) & 0x7ff
+    let thousandths: u64 = 0
+    // |x| is under 9, and rounds to 0 when its exponent is this small.
+    if exponent > 1000 {
+        // x * 1000 fits in 64 bits, so the halfway case is exact.
+        let scaled = ((bits & 0xf_ffff_ffff_ffff) | 0x10_0000_0000_0000) * 1000
+        let shift = 1075 - exponent
+        thousandths = if shift >= 64 { 0 } else { scaled >> shift }
+        let rest = if shift >= 64 { scaled } else { scaled - (thousandths << shift) }
+        let half = if shift > 64 { 0xffff_ffff_ffff_ffff } else { 1u64 << (shift - 1) }
+        if rest > half || rest == half && thousandths % 2 == 1 { thousandths += 1 }
+    }
+    let value = thousandths.to_f64() / 1000.0
+    if negative { value = 0.0 - value }
+    let out = std.bytes.Bytes.new()
+    if negative { out.push_byte('-') }
+    out.push_u64(thousandths / 1000)
+    out.push_byte('.')
+    let rest = thousandths % 1000
+    let digit: u64 = 100
+    while true {
+        out.push_byte('0' + (rest / digit).to_u8())
+        rest = rest % digit
+        if rest == 0 { break }
+        digit = digit / 10
+    }
+    (std.text.from_utf8_lossy(out), value < limit)
+}
+
+/// `math.log(x)` for positive `x`, exposed for `tools/detect_gate.py`.
+pub fn c_log(x: f64) -> f64 { log(x) }
+
+/// C's `log` as glibc computes it with FMA, bit for bit, for positive normal `x`. The method and
+/// constants are those of Arm's optimized-routines.
+@overflow(wrap)
+priv fn log(x: f64) -> f64 {
+    let bits = x.to_bits()
+    if bits - 0x3fee_0000_0000_0000 < 0x0003_0900_0000_0000 { return log_near_one(x) }
+    let offset = bits - 0x3fe6_0000_0000_0000
+    let i = (offset >> 45) & 127
+    let k = (offset.to_i64() >> 52).to_f64()
+    let z = std.f64.from_bits(bits - (offset & 0xfff0_0000_0000_0000))
+    let r = std.f64.fma(z, std.f64.from_bits(LOG_TABLE[2 * i]), 0.0 - 1.0)
+    let w = std.f64.fma(k, poly(0), std.f64.from_bits(LOG_TABLE[2 * i + 1]))
+    let hi = r + w
+    let r2 = r * r
+    let lo = std.f64.fma(r2, poly(2), std.f64.fma(k, poly(1), (w - hi) + r))
+    let tail = std.f64.fma(std.f64.fma(r, poly(6), poly(5)), r2, std.f64.fma(r, poly(4), poly(3)))
+    std.f64.fma(r * r2, tail, lo) + hi
+}
+
+@inline(always)
+priv fn poly(i: u64) -> f64 { std.f64.from_bits(LOG_POLY[i]) }
+
+priv fn log_near_one(x: f64) -> f64 {
+    if x == 1.0 { return 0.0 }
+    let r = x - 1.0
+    let r2 = r * r
+    let r3 = r * r2
+    let a = std.f64.fma(r2, poly(10), std.f64.fma(r, poly(9), poly(8)))
+    let b = std.f64.fma(r2, poly(13), std.f64.fma(r, poly(12), poly(11)))
+    let c = std.f64.fma(r3, poly(17), std.f64.fma(r2, poly(16), std.f64.fma(r, poly(15), poly(14))))
+    let y = std.f64.fma(std.f64.fma(c, r3, b), r3, a)
+    let split: f64 = 134217728.0
+    let high = std.f64.fma(0.0 - split, r, std.f64.fma(r, split, r))
+    let high2 = high * high
+    let hi = std.f64.fma(high2, poly(7), r)
+    let lo = std.f64.fma(high2, poly(7), r - hi)
+    lo = std.f64.fma(poly(7) * (r - high), r + high, lo)
+    hi + std.f64.fma(y, r3, lo)
+}
