@@ -1,0 +1,120 @@
+/// Python's `str` whitespace and line rules, on valid UTF-8 bytes. Nothing here allocates.
+namespace detect_secrets.pytext
+
+/// `str.isspace` for one code point.
+pub fn is_space(c: u32) -> bool {
+    if c < 128 { return is_ascii_space(c.to_u8()) }
+    c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// `str.isspace` for one ASCII byte: also true for `\x1c` to `\x1f`. False from 128 up.
+@inline
+pub fn is_ascii_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) }
+
+/// Length of the whitespace character that starts at `at`, or 0. `at` may be the end.
+pub fn space_at(s: [u8], at: u64) -> u64 {
+    if at >= s.len() { return 0 }
+    let c = s[at]
+    if c < 128 { return if is_ascii_space(c) { 1 } else { 0 } }
+    wide_space_at(s, at)
+}
+
+/// Length of the whitespace character that ends just before `end`, or 0.
+pub fn space_before(s: [u8], end: u64) -> u64 {
+    if end == 0 { return 0 }
+    let c = s[end - 1]
+    if c < 128 { return if is_ascii_space(c) { 1 } else { 0 } }
+    if end >= 2 && s[end - 2] == 0xc2 { return wide_space_at(s, end - 2) }
+    if end >= 3 { wide_space_at(s, end - 3) } else { 0 }
+}
+
+/// Every non-ASCII space is `C2 xx`, `E1 9A 80`, `E2 80 xx`, `E2 81 9F` or `E3 80 80`.
+fn wide_space_at(s: [u8], at: u64) -> u64 {
+    let c = s[at]
+    if c == 0xc2 {
+        if at + 1 < s.len() && (s[at + 1] == 0x85 || s[at + 1] == 0xa0) { return 2 }
+        return 0
+    }
+    if c < 0xe1 || c > 0xe3 || at + 2 >= s.len() { return 0 }
+    let b = s[at + 1]
+    let d = s[at + 2]
+    let hit = if c == 0xe2 {
+        (b == 0x80 && (d <= 0x8a || d == 0xa8 || d == 0xa9 || d == 0xaf)) || (b == 0x81 && d == 0x9f)
+    } else if c == 0xe1 { b == 0x9a && d == 0x80 } else { b == 0x80 && d == 0x80 }
+    if hit { 3 } else { 0 }
+}
+
+/// Where `s.lstrip()` starts.
+pub fn strip_start(s: [u8]) -> u64 {
+    let at: u64 = 0
+    while true {
+        let n = space_at(s, at)
+        if n == 0 { break }
+        at += n
+    }
+    at
+}
+
+/// Where `s.rstrip()` ends.
+pub fn strip_end(s: [u8]) -> u64 {
+    let end = s.len()
+    while true {
+        let n = space_before(s, end)
+        if n == 0 { break }
+        end -= n
+    }
+    end
+}
+
+/// `s.lstrip()`.
+pub fn lstrip(s: [u8]) -> [u8] { s[strip_start(s)..s.len()] }
+
+/// `s.rstrip()`.
+pub fn rstrip(s: [u8]) -> [u8] { s[0..strip_end(s)] }
+
+/// `s.strip()`.
+pub fn strip(s: [u8]) -> [u8] {
+    let end = strip_end(s)
+    let from = strip_start(s)
+    if from >= end { return s[0..0] }
+    s[from..end]
+}
+
+/// Length of the line ending that starts at `at`, by the rules of `str.splitlines`, or 0.
+pub fn line_break_at(s: [u8], at: u64) -> u64 {
+    if at >= s.len() { return 0 }
+    let c = s[at]
+    if c < 128 {
+        if c == '\r' && at + 1 < s.len() && s[at + 1] == '\n' { return 2 }
+        return if (c >= 10 && c <= 13) || (c >= 28 && c <= 30) { 1 } else { 0 }
+    }
+    if c == 0xc2 { return if at + 1 < s.len() && s[at + 1] == 0x85 { 2 } else { 0 } }
+    if c == 0xe2 && at + 2 < s.len() && s[at + 1] == 0x80 && (s[at + 2] == 0xa8 || s[at + 2] == 0xa9) {
+        return 3
+    }
+    0
+}
+
+/// One line of `str.splitlines`: text in `lo..hi`, its line ending in `hi..next`.
+@derive(Copy, Eq, Show)
+pub struct Line {
+    pub lo: u64,
+    pub hi: u64,
+    pub next: u64,
+}
+
+/// The line that starts at `from`. Loop with `from = line.next` while `from < s.len()`.
+pub fn next_line(s: [u8], from: u64) -> Line {
+    let at = from
+    while at < s.len() {
+        let c = s[at]
+        // Most bytes can't start a line ending.
+        if c <= 30 || c == 0xc2 || c == 0xe2 {
+            let n = line_break_at(s, at)
+            if n > 0 { return Line { lo: from, hi: at, next: at + n } }
+        }
+        at += 1
+    }
+    Line { lo: from, hi: at, next: at }
+}
