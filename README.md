@@ -3,11 +3,11 @@
 A rewrite of [Yelp/detect-secrets](https://github.com/Yelp/detect-secrets) 1.5.0 in
 [Blood](https://github.com/anomalyco/blood). The goal is the same output, much faster.
 
-**Status: nearly complete.** `scan`, `audit` and the hook work, with custom Python plugins and filters.
-Live verification is being connected; until then, use `-n`. What the port can't do yet ends with
-exit status 70 and a message. See the [known gaps](docs/PARITY.md#known-gaps).
+**Status: nearly complete.** `scan`, `audit` and the hook work, with live verification and with custom
+Python plugins and filters. What the port can't do yet ends with exit status 70 and a message. See the [known gaps](docs/PARITY.md#known-gaps).
 
-Custom plugins and filters need Python 3.8 or newer. Nothing else does, apart from `git` for listing files.
+Custom plugins and filters need Python 3.8 or newer, and verification needs `curl`. Nothing else has to be
+installed, apart from `git` for listing files.
 
 ## Get started
 
