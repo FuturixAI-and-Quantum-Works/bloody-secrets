@@ -1,0 +1,6 @@
+.blood/
+.cache
+.venv-*
+build/
+__pycache__/
+*.o

@@ -1,0 +1,11 @@
+/// `detect_secrets`: a Blood port of Yelp/detect-secrets. Parity target: see docs/PARITY.md.
+///
+/// There is no `entry` on purpose. With one, only that `main` may use the file system and stdio;
+/// this package builds several programs, so each `main` must count as a program root.
+Package {
+    name: "detect_secrets"
+    version: "0.1.0"
+    toolchain: "0.0.19"
+    src: "src"
+    deps: [Dep { name: "regex", source: .Blood }]
+}

@@ -1,0 +1,58 @@
+/// Decides which files, lines and secrets to ignore. Owner: filters.
+namespace detect_secrets.filters
+
+/// The configured filters. Read-only, so every worker can share one.
+pub struct Filters {
+    priv count: u64,
+}
+
+/// One worker's reusable memory, including the regexes it has compiled so far.
+pub struct Work {
+    priv unused: u64,
+}
+
+/// Why the configured filters can't be used.
+@derive(Show)
+pub struct Error { pub message: str }
+
+/// The files some filters need, read by the caller because this package does no I/O.
+pub struct Inputs {
+    /// The word list named by the `wordlist` filter.
+    pub word_list: Option<Vec<u8>> = .None,
+    /// The model named by the `gibberish` filter, or `.None` for the built-in one.
+    pub gibberish_model: Option<Vec<u8>> = .None,
+}
+
+/// What a secret filter may look at.
+pub struct Subject {
+    pub filename: view str,
+    pub line: view [u8],
+    /// `context.previous_line`, empty for the first line.
+    pub previous_line: view [u8],
+    /// The class name of the plugin that found the secret.
+    pub plugin: view str,
+    pub secret: detect_secrets.model.Span,
+}
+
+/// Reads the filters from `settings`. Filters that need the file system, the network or Python
+/// (`is_invalid_file`, verification, custom ones) are the engine's job and are skipped here.
+pub fn Filters.new(settings: detect_secrets.model.Settings, inputs: Inputs) -> Filters fails { Error } {
+    Filters { count: settings.filters.len() }
+}
+
+/// Empty scratch memory for `f`.
+pub fn Work.new(f: Filters) -> Work { Work { unused: f.count } }
+
+/// Whether a filter that looks only at the file name ignores it.
+pub fn Filters.skips_file(f: Filters, filename: str, mut work: Work) -> bool { false }
+
+/// Whether a filter ignores the whole line. `line` has had Python's `rstrip()` applied.
+pub fn Filters.skips_line(
+    f: Filters, filename: str, line: [u8], previous_line: [u8], mut work: Work,
+) -> bool { false }
+
+/// Whether a filter ignores the secret.
+pub fn Filters.skips_secret(f: Filters, subject: Subject, mut work: Work) -> bool { false }
+
+/// `is_line_allowlisted` by itself, for `--only-allowlisted`.
+pub fn is_allowlisted(filename: str, line: [u8], previous_line: [u8], mut work: Work) -> bool { false }

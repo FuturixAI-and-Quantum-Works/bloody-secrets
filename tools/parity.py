@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Run every case against the Python reference and the Blood port, and compare.
+
+    tools/parity.py                 summary of every case
+    tools/parity.py -k scan/yaml    cases whose name contains the text
+    tools/parity.py --show          also print the first difference of each wrong case
+
+Compared: exit status, stdout, stderr and every file the program changed. Ignored: the
+`generated_at` time, and stderr where the reference crashes with a Python traceback. Exits 0 when every selected case matches.
+"""
+import argparse
+import dataclasses
+import difflib
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from cases import Case
+from cases import CASES
+from refenv import build
+from refenv import BUILD
+from refenv import CACHE
+from refenv import check_reference
+from refenv import REF
+from refenv import REF_SHA
+from refenv import reference_bin
+
+NOT_PORTED = 70
+WORK = CACHE / 'work'
+DJANGO = CACHE / 'corpus' / 'django'
+ENTRIES = {
+    'plain': {
+        'detect-secrets': 'detect_secrets.main',
+        'detect-secrets-hook': 'detect_secrets.pre_commit_hook.main',
+    },
+    'extras': {
+        'detect-secrets': 'detect_secrets.extras.main',
+        'detect-secrets-hook': 'detect_secrets.extras_hook.main',
+    },
+}
+TIMESTAMP = re.compile(r'("generated_at": ")[^"]*(")')
+TRACEBACK = b'Traceback (most recent call last)'
+CRASH = '<python traceback>'
+# A closed port, so neither side can send a test secret to a real service.
+BLOCKED = 'http://127.0.0.1:9'
+
+
+def environment(seed: int) -> dict:
+    return {
+        'PATH': '/usr/bin:/bin', 'HOME': str(CACHE / 'home'), 'LANG': 'C.UTF-8',
+        'TERM': 'xterm', 'COLUMNS': '80', 'PYTHONHASHSEED': str(seed),
+        'HTTP_PROXY': BLOCKED, 'HTTPS_PROXY': BLOCKED,
+        'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CEILING_DIRECTORIES': str(CACHE),
+    }
+
+
+def prepare(case: Case, profile: str) -> Path:
+    if case.tree == 'django':
+        return DJANGO
+    shutil.rmtree(WORK, ignore_errors=True)
+    if case.tree == 'repo':
+        subprocess.run(['git', 'clone', '-q', '--shared', str(REF), str(WORK)], check=True)
+    else:
+        WORK.mkdir(parents=True)
+    env = {
+        **environment(0),
+        'REF': str(reference_bin(profile, 'detect-secrets')),
+        'REF_HOOK': str(reference_bin(profile, 'detect-secrets-hook')),
+    }
+    for line in case.setup:
+        subprocess.run(['bash', '-c', line], cwd=WORK, env=env, check=True)
+    return WORK
+
+
+def snapshot(tree: Path) -> dict:
+    """Digest of every file outside `.git`, keyed by path."""
+    files = {}
+    for folder, folders, names in os.walk(tree):
+        if '.git' in folders:
+            folders.remove('.git')
+        for name in names:
+            path = Path(folder, name)
+            if path.is_file() and not path.is_symlink():
+                files[str(path.relative_to(tree))] = path.read_bytes()
+    return files
+
+
+def execute(case: Case, profile: str, program: Path, seed: int = 0) -> dict:
+    tree = prepare(case, profile)
+    before = {} if case.tree == 'django' else snapshot(tree)
+    result = subprocess.run(
+        [str(program), *case.args], cwd=tree, env=environment(seed),
+        input=case.stdin.encode(), capture_output=True,
+    )
+    after = {} if case.tree == 'django' else snapshot(tree)
+
+    def text(data: bytes) -> str:
+        return TIMESTAMP.sub(r'\1\2', data.decode('utf-8', 'backslashreplace'))
+
+    return {
+        'status': result.returncode,
+        'stdout': text(result.stdout),
+        'stderr': CRASH if TRACEBACK in result.stderr else text(result.stderr),
+        'files': {
+            path: text(after[path]) if path in after else None
+            for path in sorted({*before, *after})
+            if '__pycache__' not in path and before.get(path) != after.get(path)
+        },
+    }
+
+
+def reference(case: Case, profile: str) -> list:
+    """Every distinct outcome the reference gives. Cached, because the reference never changes."""
+    key = json.dumps([REF_SHA, profile, dataclasses.astuple(case), environment(0), 3])
+    cached = CACHE / 'reference' / f'{hashlib.sha256(key.encode()).hexdigest()}.json'
+    if cached.exists():
+        return json.loads(cached.read_text())
+    program = reference_bin(profile, case.program)
+    outcomes = []
+    # Two seeds are enough to notice a case that ought to be marked `unstable`.
+    for seed in range(24 if case.unstable else 2):
+        outcome = execute(case, profile, program, seed)
+        if outcome not in outcomes:
+            outcomes.append(outcome)
+    if len(outcomes) > 1 and not case.unstable:
+        sys.exit(f'{case.name}: the reference is not deterministic; mark it unstable\n'
+                 + difference(outcomes[0], outcomes[1]))
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    cached.write_text(json.dumps(outcomes))
+    return outcomes
+
+
+def difference(want: dict, got: dict) -> str:
+    for part in ('status', 'stderr', 'stdout', 'files'):
+        if want[part] != got[part]:
+            as_lines = [
+                value.splitlines() if isinstance(value, str)
+                else json.dumps(value, indent=1).splitlines()
+                for value in (want[part], got[part])
+            ]
+            diff = list(difflib.unified_diff(*as_lines, 'reference', 'blood', lineterm='', n=1))
+            return '\n'.join([f'  {part} differs'] + [f'    {line}' for line in diff[:20]])
+    return ''
+
+
+def verdict(case: Case, profile: str) -> tuple:
+    outcomes = reference(case, profile)
+    got = execute(case, profile, BUILD / profile / case.program)
+    if outcomes[0]['stderr'] == CRASH and got['stderr']:
+        got['stderr'] = CRASH
+    if got in outcomes:
+        return 'same', ''
+    if got['status'] == NOT_PORTED:
+        return 'missing', ''
+    return 'WRONG', difference(outcomes[0], got)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument('-k', metavar='TEXT', default='', help='only cases whose name has TEXT')
+    parser.add_argument('--profile', choices=['plain', 'extras'], default='plain')
+    parser.add_argument('--show', action='store_true', help='print differences')
+    parser.add_argument('--allow-missing', action='store_true',
+                        help='fail only on wrong output, not on unported cases')
+    parser.add_argument('--reference-only', action='store_true', help='fill the cache and stop')
+    args = parser.parse_args()
+    check_reference()
+    (CACHE / 'home').mkdir(parents=True, exist_ok=True)
+
+    selected = [c for c in CASES if args.k in c.name and args.profile in c.profiles]
+    if not selected:
+        sys.exit('no such case')
+    if args.reference_only:
+        for case in selected:
+            first = reference(case, args.profile)
+            print(f"{case.name:34} status {first[0]['status']}, "
+                  f"{len(first[0]['stdout'])} chars, {len(first[0]['files'])} file(s) changed, "
+                  f'{len(first)} outcome(s)')
+        return 0
+
+    for name, entry in ENTRIES[args.profile].items():
+        build(entry, f'{args.profile}/{name}')
+    counts = {'same': 0, 'missing': 0, 'WRONG': 0}
+    for case in selected:
+        result, detail = verdict(case, args.profile)
+        counts[result] += 1
+        print(f'{result:8} {case.name}')
+        if args.show and detail:
+            print(detail)
+    print(f"\n{args.profile}: {counts['same']}/{len(selected)} same, "
+          f"{counts['missing']} missing, {counts['WRONG']} wrong")
+    accepted = counts['same'] + (counts['missing'] if args.allow_missing else 0)
+    return 0 if accepted == len(selected) else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

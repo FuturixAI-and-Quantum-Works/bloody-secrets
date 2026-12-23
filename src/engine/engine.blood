@@ -1,0 +1,43 @@
+/// Finds files, reads them and runs the scan across workers. Owner: engine.
+namespace detect_secrets.engine
+
+/// Everything one scan shares between workers.
+pub struct Scanner {
+    pub settings: detect_secrets.model.Settings,
+    pub detectors: detect_secrets.detect.Detectors,
+    pub filters: detect_secrets.filters.Filters,
+}
+
+/// One worker's reusable memory.
+pub struct Work {
+    priv detect: detect_secrets.detect.Work,
+    priv filters: detect_secrets.filters.Work,
+    priv lines: detect_secrets.model.Lines,
+    priv hits: Vec<detect_secrets.model.Hit>,
+}
+
+/// Empty scratch memory for `s`.
+pub fn Work.new(s: Scanner) -> Work {
+    Work {
+        detect: detect_secrets.detect.Work.new(s.detectors),
+        filters: detect_secrets.filters.Work.new(s.filters),
+        lines: detect_secrets.model.Lines.new(),
+        hits: [],
+    }
+}
+
+/// `scan_file` on a file's bytes, with no I/O. `name` is the path the original would see. This is
+/// what a Python binding will call.
+pub fn Scanner.scan_bytes(
+    s: Scanner, name: str, data: [u8], mut work: Work, mut out: Vec<detect_secrets.model.Secret>,
+) {}
+
+/// `get_files_to_scan`: paths relative to `root`, or to the working directory if it is empty.
+pub fn list_files(paths: Vec<str>, all_files: bool, root: str) -> Vec<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } { [] }
+
+/// `SecretsCollection.scan_files` over `cores` workers; 0 means one per CPU.
+pub fn Scanner.scan_files(s: Scanner, files: Vec<str>, root: str, cores: u64) -> detect_secrets.state.Collection
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    detect_secrets.state.Collection.new()
+}

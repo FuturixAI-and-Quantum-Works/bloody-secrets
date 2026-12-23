@@ -1,0 +1,5 @@
+/// The upstream release this port reproduces.
+namespace detect_secrets
+
+/// Printed by `--version` and written to every baseline.
+pub const VERSION: str = "1.5.0"

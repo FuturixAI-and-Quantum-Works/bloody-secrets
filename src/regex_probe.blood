@@ -1,0 +1,58 @@
+/// Development tool for `tools/regex_gate.py`: runs patterns through `regex.compile_pcre_with`
+/// and prints every match, so Python's `re` can be compared span for span.
+namespace detect_secrets.regex_probe
+
+/// Args: PATTERNS HAYSTACK. PATTERNS has one `i|-<TAB>pattern-as-hex` per line; HAYSTACK is
+/// split on `\n`. Prints `P <pattern> refused <why>`, `P <pattern> budget <line>`, or
+/// `M <pattern> <line> <start>:<end>...` with one span per group and `-` for an unset group.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try { run()? } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("regex-probe: cannot read or write $path"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("regex-probe: input is not valid UTF-8 or hex"); 1 }
+    }
+}
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: regex-probe PATTERNS HAYSTACK")
+        return 2
+    }
+    let specs = std.sys.Fs.read_text(args[0])?
+    let hay = std.sys.Fs.read_text(args[1])?
+    let lines = hay.split("\n")
+    let out = std.bytes.Bytes.new()
+    let index: u64 = 0
+    for spec in specs.lines() {
+        let pattern = std.text.from_utf8(std.enc.hex_decode_vec(spec[2..spec.len()])?)?
+        probe(index, pattern, spec.starts_with("i"), lines, mut out)
+        index += 1
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+fn probe(index: u64, pattern: str, icase: bool, lines: Vec<str>, mut out: std.bytes.Bytes) {
+    let compiled = try regex.compile_pcre_with(pattern, regex.PcreOptions { case_insensitive: icase })
+    match compiled {
+        .Err(e) => out.push_str("P $index refused ${e.why}\n"),
+        .Ok(m) => {
+            let scratch = m.scratch()
+            for n in 0..lines.len() {
+                let at: u64 = 0
+                while at <= lines[n].len() {
+                    let caps = m.captures_at_scratch(lines[n], at, mut scratch)
+                    if scratch.budget_exceeded() { out.push_str("P $index budget $n\n") }
+                    let .Some(groups) = caps else { break }
+                    let .Some(whole) = groups[0] else { break }
+                    out.push_str("M $index $n")
+                    for g in groups {
+                        if g is .Some(s) { out.push_str(" ${s.lo}:${s.hi}") } else { out.push_str(" -") }
+                    }
+                    out.push_str("\n")
+                    at = if whole.hi > whole.lo { whole.hi } else { whole.hi + 1 }
+                }
+            }
+        }
+    }
+}

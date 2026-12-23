@@ -1,0 +1,15 @@
+namespace detect_secrets.model
+
+test "lines keep their own text and can be reused" {
+    let lines = Lines.new()
+    lines.push("one\ntwo")
+    lines.push("")
+    lines.push("three")
+    assert lines.len() == 3
+    assert std.bytes.eq(lines.line(0), "one\ntwo")
+    assert lines.line(1).len() == 0
+    assert std.bytes.eq(lines.bytes(), "one\ntwothree")
+    lines.clear()
+    lines.push("four")
+    assert lines.len() == 1 && std.bytes.eq(lines.line(0), "four")
+}

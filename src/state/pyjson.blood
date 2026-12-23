@@ -1,0 +1,33 @@
+/// JSON as Python's `json` module reads and writes it: key order kept, `1` and `1.0` distinct.
+namespace detect_secrets.pyjson
+
+/// One key and its value.
+pub struct Pair {
+    pub key: str,
+    pub value: Value,
+}
+
+/// A parsed JSON value.
+pub enum Value {
+    Null,
+    Bool { value: bool },
+    /// Digits as written, because Python's integers have no limit.
+    Int { digits: str },
+    Float { value: f64 },
+    Text { value: str },
+    List { items: Vec<Value> },
+    Dict { pairs: Vec<Pair> },
+}
+
+/// Text `json.loads` would refuse.
+@derive(Show)
+pub struct Bad { pub at: u64 }
+
+/// `json.loads`.
+pub fn parse(text: str) -> Value fails { Bad } { fail Bad { at: 0 } }
+
+/// `json.dumps(value, indent=indent, sort_keys=sort_keys)`, without a final newline.
+pub fn dumps(value: Value, indent: u64, sort_keys: bool) -> str { "" }
+
+/// `repr(float)`.
+pub fn float_repr(value: f64) -> str { "" }

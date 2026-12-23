@@ -1,0 +1,51 @@
+/// Finds secrets in lines. Owner: detectors.
+namespace detect_secrets.detect
+
+/// What the configured plugins look for. Read-only, so every worker can share one.
+pub struct Detectors {
+    priv plugins: u64,
+}
+
+/// One worker's reusable memory, including the regexes it has compiled so far.
+pub struct Work {
+    priv unused: u64,
+}
+
+/// Why the configured plugins can't be used.
+@derive(Show)
+pub struct Error { pub message: str }
+
+/// Reads the plugins and their options from `settings`.
+pub fn Detectors.new(settings: detect_secrets.model.Settings) -> Detectors fails { Error } {
+    Detectors { plugins: settings.plugins.len() }
+}
+
+/// Empty scratch memory for `d`.
+pub fn Work.new(d: Detectors) -> Work { Work { unused: d.plugins } }
+
+/// Appends every hit in `lines` to `hits`, ordered by line, then plugin. Runs no filters.
+pub fn Detectors.scan(
+    d: Detectors, lines: detect_secrets.model.Lines, kind: detect_secrets.model.FileType,
+    mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
+) {}
+
+/// Like `scan` for one line and one plugin, with `enable_eager_search=True`.
+pub fn Detectors.scan_eager(
+    d: Detectors, plugin: u32, line: [u8], kind: detect_secrets.model.FileType,
+    mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
+) {}
+
+/// `format_scan_result` when verification is off, such as `True  (4.5)`.
+pub fn Detectors.describe(d: Detectors, plugin: u32, secret: str) -> str { "True" }
+
+/// The `secret_type` of a built-in plugin class, or `.None` for a name that isn't built in.
+pub fn secret_type(class_name: str) -> Option<view str> { .None }
+
+/// The class name for a built-in `secret_type`.
+pub fn class_name(secret_type: str) -> Option<view str> { .None }
+
+/// Built-in class names in the original's order (`--list-all-plugins`).
+pub fn class_names() -> Vec<str> { [] }
+
+/// `determine_file_type`.
+pub fn file_type(filename: str) -> detect_secrets.model.FileType { .Other }

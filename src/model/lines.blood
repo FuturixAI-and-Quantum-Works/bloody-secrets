@@ -1,0 +1,45 @@
+/// The lines a scan looks at, stored in one reusable buffer.
+namespace detect_secrets.model
+
+/// Where one line sits in `Lines.text`. A line may contain `\n`: YAML values can span lines.
+@derive(Copy)
+priv struct LineAt {
+    lo: u64,
+    hi: u64,
+}
+
+/// Lines of valid UTF-8, without their line endings.
+pub struct Lines {
+    priv text: std.bytes.Bytes,
+    priv at: Vec<LineAt>,
+}
+
+/// An empty set of lines.
+pub fn Lines.new() -> Lines {
+    Lines { text: std.bytes.Bytes.new(), at: [] }
+}
+
+/// Forgets every line and keeps the memory.
+pub fn Lines.clear(mut lines: Lines) {
+    lines.text.clear()
+    lines.at.clear()
+}
+
+/// How many lines there are.
+pub fn Lines.len(lines: Lines) -> u64 { lines.at.len() }
+
+/// Line `index`, counted from 0.
+pub fn Lines.line(lines: Lines, index: u64) -> [u8] {
+    let at = lines.at[index]
+    lines.text.view_of()[at.lo..at.hi]
+}
+
+/// Adds one line.
+pub fn Lines.push(mut lines: Lines, line: [u8]) {
+    let lo = lines.text.len()
+    lines.text.push_bytes(line)
+    lines.at.push(LineAt { lo, hi: lines.text.len() })
+}
+
+/// Every line's bytes back to back, for a search over the whole file.
+pub fn Lines.bytes(lines: Lines) -> [u8] { lines.text.view_of() }

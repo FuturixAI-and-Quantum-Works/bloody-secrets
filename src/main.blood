@@ -1,0 +1,21 @@
+/// The `detect-secrets` program.
+namespace detect_secrets
+
+/// Exit status for a command line this port does not handle yet. Upstream never uses it, so the
+/// parity harness can tell "missing" from "wrong".
+pub const NOT_PORTED: u8 = 70
+
+/// Runs `detect-secrets`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    run(.Plain, "detect-secrets", std.os.args())?
+}
+
+/// Runs the program called `name` with `args`, which exclude the program's own name.
+pub fn run(profile: detect_secrets.model.Profile, name: str, args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() == 1 && args[0] == "--version" {
+        std.sys.Stdio.write_out("$VERSION\n")?
+        return 0
+    }
+    std.sys.Stdio.eprintln("$name: not ported yet, see docs/PLAN.md")
+    NOT_PORTED
+}

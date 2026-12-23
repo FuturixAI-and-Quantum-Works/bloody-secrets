@@ -1,0 +1,7 @@
+/// `detect-secrets` as it behaves with the `gibberish` and `word_list` extras installed.
+namespace detect_secrets.extras
+
+/// Runs `detect-secrets`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    detect_secrets.run(.Extras, "detect-secrets", std.os.args())?
+}

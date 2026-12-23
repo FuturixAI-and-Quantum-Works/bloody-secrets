@@ -1,0 +1,62 @@
+/// Types every part of the port shares. Nothing here does I/O.
+namespace detect_secrets.model
+
+/// Which installation of the original to behave like.
+@derive(Copy, Eq, Show)
+pub enum Profile {
+    /// `pip install detect-secrets`.
+    Plain,
+    /// With the `gibberish` and `word_list` extras: their flags exist and the gibberish filter is on.
+    Extras,
+}
+
+/// `FileType` in `util/filetype.py`.
+@derive(Copy, Eq, Show)
+pub enum FileType {
+    Cls, Example, Go, Java, JavaScript, Php, ObjectiveC, Python, Swift, Terraform, Yaml,
+    CSharp, C, CPlusPlus, Config, Ini, Properties, Toml, Other,
+}
+
+/// One configured plugin or filter. `name` is a plugin's class name or a filter's import path;
+/// `options` holds its other keys, in the order the original would write them.
+pub struct Entry {
+    pub name: str,
+    pub options: Vec<detect_secrets.pyjson.Pair> = [],
+}
+
+/// The original's global `Settings`, passed explicitly. Order is insertion order.
+pub struct Settings {
+    pub profile: Profile,
+    pub plugins: Vec<Entry> = [],
+    pub filters: Vec<Entry> = [],
+}
+
+/// A range of bytes inside one line.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+/// Something a plugin found. `line` indexes `Lines`; `plugin` indexes `Settings.plugins`.
+@derive(Copy, Eq, Show)
+pub struct Hit {
+    pub line: u32,
+    pub plugin: u32,
+    pub secret: Span,
+}
+
+/// `PotentialSecret`.
+pub struct Secret {
+    /// The plugin's `secret_type`, such as `AWS Access Key`.
+    pub kind: str,
+    pub filename: str,
+    /// Lowercase hex SHA-1 of the secret.
+    pub hash: str,
+    /// 1-based; 0 when unknown.
+    pub line_number: u64 = 0,
+    pub is_secret: Option<bool> = .None,
+    pub is_verified: bool = false,
+    /// The secret itself. `.None` for one read from a baseline.
+    pub value: Option<str> = .None,
+}

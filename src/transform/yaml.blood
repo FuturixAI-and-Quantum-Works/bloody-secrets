@@ -1,0 +1,6 @@
+/// `YAMLTransformer`: rewrites YAML values as `key: "value"` lines. Owner: yaml.
+namespace detect_secrets.transform.yaml
+
+/// Appends the transformed lines to `out`. Returns false where the original raises
+/// `ParsingError`, leaving `out` empty.
+pub fn transform(text: str, mut out: detect_secrets.model.Lines) -> bool { false }

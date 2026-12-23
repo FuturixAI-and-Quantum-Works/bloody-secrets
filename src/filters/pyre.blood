@@ -1,0 +1,19 @@
+/// Python regular expressions on Blood's engine. Owner: filters.
+namespace detect_secrets.pyre
+
+/// A pattern Python's `re` would refuse, or one this port can't reproduce.
+@derive(Show)
+pub struct Refused { pub why: str }
+
+/// A compiled Python pattern.
+pub struct Regex {
+    priv matcher: regex.PcreMatcher,
+}
+
+/// Compiles Python `re` syntax. `ignore_case` is `re.IGNORECASE`.
+pub fn Regex.compile(pattern: str, ignore_case: bool) -> Regex fails { Refused } {
+    let matcher = regex.compile_pcre_with(pattern, regex.PcreOptions { case_insensitive: ignore_case }) catch {
+        regex.Refused { why, .. } => { fail Refused { why: why.clone() } }
+    }
+    Regex { matcher }
+}

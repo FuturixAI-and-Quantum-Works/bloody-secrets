@@ -1,0 +1,6 @@
+/// `ConfigFileTransformer`: rewrites INI values as `key = "value"` lines. Owner: ini.
+namespace detect_secrets.transform.ini
+
+/// Appends the transformed lines to `out`. Returns false where the original raises
+/// `ParsingError`, leaving `out` empty. `add_header` is the eager variant.
+pub fn transform(text: str, add_header: bool, mut out: detect_secrets.model.Lines) -> bool { false }

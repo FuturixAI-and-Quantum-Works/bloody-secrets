@@ -1,0 +1,7 @@
+/// The `detect-secrets-hook` program.
+namespace detect_secrets.pre_commit_hook
+
+/// Runs `detect-secrets-hook`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    detect_secrets.run(.Plain, "detect-secrets-hook", std.os.args())?
+}
