@@ -11,14 +11,8 @@ needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks,
 } fails { std.sys.IoError } {
     if program == .Main && args.is_empty() { return finish(.Help { parser: program }, program, profile)? }
-    let prepared = try { prepare(program, profile, parse(program, profile, args, [])?, [])? } catch {
-        Stop.Crash { message } => {
-            // The hook turns any `ValueError` from this stage into a silent failure.
-            if program == .Hook && is_value_error(message) { return 1 }
-            return finish(.Crash(message.clone()), program, profile)?
-        },
-        stop => return finish(stop, program, profile)?
-    }
+    let start = ready(program, profile, args, [])?
+    let .Ready(prepared) = start else { return if start is .Ended(status) { status } else { 1 } }
     try {
         if program == .Hook {
             hook_command(prepared)?
@@ -30,6 +24,26 @@ needs {
     } catch {
         std.sys.IoError { path, .. } => finish(.Crash("OSError: cannot read or write $path"), program, profile)?,
         stop => finish(stop, program, profile)?
+    }
+}
+
+/// What reading the command line leads to.
+pub enum Start {
+    Ready { prepared: Prepared },
+    /// Everything has been printed; this is the exit status.
+    Ended { status: u8 },
+}
+
+/// The original's `parse_args`. `known` names plugins accepted besides the built-in ones.
+pub fn ready(program: Parser, profile: detect_secrets.model.Profile, args: Vec<str>, known: Vec<str>) -> Start
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    try { .Ready(prepare(program, profile, parse(program, profile, args, known)?, known)?) } catch {
+        Stop.Crash { message } => {
+            // The hook turns any `ValueError` from this stage into a silent failure.
+            if program == .Hook && is_value_error(message) { return .Ended(1) }
+            .Ended(finish(.Crash(message.clone()), program, profile)?)
+        },
+        stop => .Ended(finish(stop, program, profile)?)
     }
 }
 

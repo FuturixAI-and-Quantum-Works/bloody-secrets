@@ -36,7 +36,7 @@ priv fn is_space(c: u32) -> bool {
 }
 
 /// `repr(str)`.
-priv fn py_repr(text: str) -> str {
+pub fn py_repr(text: str) -> str {
     let quote: str = if text.contains("'") && !text.contains("\"") { "\"" } else { "'" }
     let out = quote.clone()
     for c in text.chars() {
@@ -107,7 +107,7 @@ priv fn without_underscores(text: str) -> Option<str> {
 }
 
 /// `int(text)`, held at the ends of `i64`; `.None` where Python raises `ValueError`.
-priv fn py_int(text: str) -> Option<i64> {
+pub fn py_int(text: str) -> Option<i64> {
     let .Some(clean) = without_underscores(number_text(text)) else { return .None }
     let b: [u8] = clean
     let negative = b.len() > 0 && b[0] == '-'
@@ -124,7 +124,7 @@ priv fn py_int(text: str) -> Option<i64> {
 }
 
 /// `float(text)`; `.None` where Python raises `ValueError`.
-priv fn py_float(text: str) -> Option<f64> {
+pub fn py_float(text: str) -> Option<f64> {
     let .Some(clean) = without_underscores(number_text(text)) else { return .None }
     let b: [u8] = clean
     let negative = b.len() > 0 && b[0] == '-'
@@ -153,7 +153,7 @@ priv fn py_float(text: str) -> Option<f64> {
 }
 
 /// `text.splitlines()[0]`, or `.None` for empty text.
-priv fn first_line(text: str) -> Option<str> {
+pub fn first_line(text: str) -> Option<str> {
     if text.is_empty() { return .None }
     for (at, c) in std.text.char_indices(text) {
         if (c >= 10 && c <= 13) || (c >= 28 && c <= 30) || c == 0x85 || c == 0x2028 || c == 0x2029 {

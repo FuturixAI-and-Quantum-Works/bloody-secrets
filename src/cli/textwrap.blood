@@ -40,7 +40,7 @@ priv fn wrap(text: str, width: i64, first: str, rest: str) -> Vec<str> {
 }
 
 /// `textwrap.fill` with the same arguments as `wrap`.
-priv fn fill(text: str, width: i64, first: str, rest: str) -> str {
+pub fn fill(text: str, width: i64, first: str, rest: str) -> str {
     std.text.join(wrap(text, width, first, rest), "\n")
 }
 
