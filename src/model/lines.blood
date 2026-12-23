@@ -9,8 +9,13 @@ priv struct LineAt {
 }
 
 /// Lines of valid UTF-8, without their line endings.
+///
+/// They live in one of two layouts. Lines added with `push` sit back to back in `text`. Lines taken
+/// from a whole file by `adopt` stay where they are in `file`, each followed by its `\n`.
 pub struct Lines {
     priv text: std.bytes.Bytes,
+    priv file: str = "",
+    priv adopted: bool = false,
     priv at: Vec<LineAt>,
 }
 
@@ -23,6 +28,8 @@ pub fn Lines.new() -> Lines {
 pub fn Lines.clear(mut lines: Lines) {
     lines.text.clear()
     lines.at.clear()
+    lines.file = ""
+    lines.adopted = false
 }
 
 /// How many lines there are.
@@ -31,15 +38,133 @@ pub fn Lines.len(lines: Lines) -> u64 { lines.at.len() }
 /// Line `index`, counted from 0.
 pub fn Lines.line(lines: Lines, index: u64) -> [u8] {
     let at = lines.at[index]
-    lines.text.view_of()[at.lo..at.hi]
+    lines.bytes()[at.lo..at.hi]
 }
 
-/// Adds one line.
+/// Adds one line. Not for lines that came from `adopt`.
 pub fn Lines.push(mut lines: Lines, line: [u8]) {
+    assert !lines.adopted
     let lo = lines.text.len()
     lines.text.push_bytes(line)
     lines.at.push(LineAt { lo, hi: lines.text.len() })
 }
 
-/// Every line's bytes back to back, for a search over the whole file.
-pub fn Lines.bytes(lines: Lines) -> [u8] { lines.text.view_of() }
+/// The memory every line points into, for a search over the whole file.
+///
+/// Lines appear in order and never overlap. What sits between two of them depends on how they were
+/// added: nothing after `push`; after `adopt`, the `\n` and any whitespace `rstrip` would remove
+/// before it. So a match may cross from one line into the next, and must be checked with `line_at`.
+pub fn Lines.bytes(lines: Lines) -> [u8] {
+    if lines.adopted { return lines.file }
+    lines.text.view_of()
+}
+
+/// Where line `index` starts in `bytes()`.
+pub fn Lines.start(lines: Lines, index: u64) -> u64 { lines.at[index].lo }
+
+/// The last line that starts at or before `offset` in `bytes()`, looking from line `from` on.
+/// `offset` may lie past that line's end, in the gap before the next one. Asking for growing
+/// offsets with the previous answer as `from` is cheap.
+pub fn Lines.line_at(lines: Lines, offset: u64, from: u64) -> u64 {
+    // Gallop first, because the next hit is usually near.
+    let lo = from
+    let step: u64 = 1
+    while lo + step < lines.at.len() && lines.at[lo + step].lo <= offset {
+        lo += step
+        step *= 2
+    }
+    let hi = if lo + step < lines.at.len() { lo + step } else { lines.at.len() }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if lines.at[mid].lo <= offset { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The text of the adopted file, or `""`.
+pub fn Lines.file_text(lines: Lines) -> view str { lines.file }
+
+/// Replaces the lines with those of `file`, as Python's `readlines()` splits it, and applies
+/// `rstrip()` to each. `file` must have had its line endings turned into `\n`. Copies no text.
+@overflow(wrap)
+pub fn Lines.adopt(mut lines: Lines, move file: str) {
+    lines.clear()
+    lines.adopted = true
+    lines.file = file
+    let text: [u8] = lines.file
+    let n = text.len()
+    let lo: u64 = 0
+    let at: u64 = 0
+    let newline = std.simd.u8x32.splat('\n')
+    while at + 64 <= n {
+        let a = std.simd.u8x32.load_slice(text, at) == newline
+        let b = std.simd.u8x32.load_slice(text, at + 32) == newline
+        let mask = std.simd.boolx32.bitmask(a).to_u64() | (std.simd.boolx32.bitmask(b).to_u64() << 32)
+        while mask != 0 {
+            let end = at + mask.trailing_zeros()
+            lines.at.push(LineAt { lo, hi: rstrip_end(text, lo, end) })
+            lo = end + 1
+            mask &= mask - 1
+        }
+        at += 64
+    }
+    while at < n {
+        if text[at] == '\n' {
+            lines.at.push(LineAt { lo, hi: rstrip_end(text, lo, at) })
+            lo = at + 1
+        }
+        at += 1
+    }
+    if lo < n { lines.at.push(LineAt { lo, hi: rstrip_end(text, lo, n) }) }
+}
+
+/// Applies `rstrip()` to every line. `unstripped` still answers what was there before.
+pub fn Lines.rstrip(mut lines: Lines) {
+    for i in 0..lines.at.len() {
+        let hi = rstrip_end(lines.bytes(), lines.at[i].lo, lines.at[i].hi)
+        lines.at[i].hi = hi
+    }
+}
+
+/// Line `index` as it was before `rstrip`, without its line ending.
+pub fn Lines.unstripped(lines: Lines, index: u64) -> [u8] {
+    let text = lines.bytes()
+    let last = index + 1 == lines.at.len()
+    let end = if last { text.len() } else { lines.at[index + 1].lo }
+    let lo = lines.at[index].lo
+    if lines.adopted && end > lo && text[end - 1] == '\n' { end -= 1 }
+    text[lo..end]
+}
+
+/// Where `text[lo..hi].rstrip()` ends.
+@inline
+priv fn rstrip_end(text: [u8], lo: u64, hi: u64) -> u64 {
+    if hi > lo && text[hi - 1] > ' ' && text[hi - 1] < 128 { return hi }
+    rstrip_slow(text, lo, hi)
+}
+
+@inline(never)
+priv fn rstrip_slow(text: [u8], lo: u64, end: u64) -> u64 {
+    let hi = end
+    while hi > lo {
+        let c = text[hi - 1]
+        let size: u64 = if c < 128 {
+            if c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) { 1 } else { 0 }
+        } else if hi - lo >= 2 && text[hi - 2] == 0xc2 {
+            if c == 0x85 || c == 0xa0 { 2 } else { 0 }
+        } else if hi - lo >= 3 && is_wide_space(text[hi - 3], text[hi - 2], c) { 3 } else { 0 }
+        if size == 0 { break }
+        hi -= size
+    }
+    hi
+}
+
+/// Whether three bytes of UTF-8 are a character `str.isspace` accepts.
+priv fn is_wide_space(a: u8, b: u8, c: u8) -> bool {
+    match a {
+        0xe1 => b == 0x9a && c == 0x80,
+        0xe2 => (b == 0x80 && (c <= 0x8a || c == 0xa8 || c == 0xa9 || c == 0xaf)) || (b == 0x81 && c == 0x9f),
+        0xe3 => b == 0x80 && c == 0x80,
+        _ => false,
+    }
+}
