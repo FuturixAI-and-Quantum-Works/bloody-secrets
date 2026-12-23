@@ -1,19 +1,163 @@
 /// Python regular expressions on Blood's engine. Owner: filters.
+///
+/// `pyre_parse` is a port of CPython 3.12's `re._parser`, so it accepts and refuses the same
+/// patterns with the same words. `pyre_emit` writes the tree as PCRE, naming every character set
+/// outright so that nothing depends on how PCRE reads `\w` or folds case.
 namespace detect_secrets.pyre
 
 /// A pattern Python's `re` would refuse, or one this port can't reproduce.
 @derive(Show)
-pub struct Refused { pub why: str }
+pub struct Refused {
+    pub why: str,
+    /// Python accepts the pattern; this port can't run it.
+    pub ours: bool = false,
+}
+
+/// The engine's work limit was reached. Python has no such limit, so there is no answer.
+@derive(Copy, Show)
+pub struct OutOfSteps {}
 
 /// A compiled Python pattern.
 pub struct Regex {
     priv matcher: regex.PcreMatcher,
+    /// PCRE's group for each Python group.
+    priv groups: Vec<u64>,
+    priv lowers: bool,
+}
+
+/// Reusable memory for searches. One can serve any number of patterns.
+pub struct Scratch {
+    priv engine: Option<regex.PcreScratch>,
+    /// The lowered subject, and where each of its bytes came from if that isn't one to one.
+    priv lowered: std.bytes.Bytes,
+    priv origin: Vec<u32>,
+}
+
+/// Empty scratch memory.
+pub fn Scratch.new() -> Scratch {
+    Scratch { engine: .None, lowered: std.bytes.Bytes.new(), origin: [] }
 }
 
 /// Compiles Python `re` syntax. `ignore_case` is `re.IGNORECASE`.
 pub fn Regex.compile(pattern: str, ignore_case: bool) -> Regex fails { Refused } {
-    let matcher = regex.compile_pcre_with(pattern, regex.PcreOptions { case_insensitive: ignore_case }) catch {
-        regex.Refused { why, .. } => { fail Refused { why: why.clone() } }
+    let e = translate(pattern, ignore_case)?
+    if e.problem is .Some(why) { fail Refused { why: why.clone(), ours: true } }
+    if e.lowers && e.exact {
+        fail Refused {
+            why: "a case-insensitive back reference mixed with case-sensitive parts is not supported",
+            ours: true,
+        }
     }
-    Regex { matcher }
+    let matcher = regex.compile_pcre_with(resolve(e), regex.PcreOptions {}) catch {
+        regex.Refused { why, .. } => { fail Refused { why: "the regex engine refused it: $why", ours: true } }
+    }
+    Regex { matcher, groups: e.groups.clone(), lowers: e.lowers }
+}
+
+/// The PCRE pattern `Regex.compile` runs, for the comparison tool.
+pub fn to_pcre(pattern: str, ignore_case: bool) -> str fails { Refused } {
+    resolve(translate(pattern, ignore_case)?)
+}
+
+priv fn translate(pattern: str, ignore_case: bool) -> Emitter fails { Refused } {
+    let text: Vec<u32> = []
+    let at: u64 = 0
+    while at < pattern.len() {
+        let s = step(pattern, at)
+        text.push(s.c)
+        at = s.next
+    }
+    let p = Parser {
+        text: move text, index: 0, next: .End, flags: if ignore_case { FLAG_I } else { 0 },
+        groups: [GroupInfo { closed: false, lo: 0, hi: 0 }], names: [], lookbehind_groups: .None, ref_pos: [],
+        conditions: [], has_ref: false,
+    }
+    let tree = parse(mut p)?
+    let n = p.groups.len()
+    let e = Emitter {
+        out: "", groups: Vec.filled(n, 0u64), marks: Vec.filled(n, 0u64), count: 0, lowers: false, exact: false,
+        has_ref: p.has_ref, loose: false, unsure: Vec.filled(n, false), used: Vec.filled(n, false), problem: .None,
+    }
+    for gid in p.conditions { e.marks[gid] = 1 }
+    emit(mut e, tree, p.flags)?
+    e
+}
+
+/// `pattern.search(hay[:end], from)`: the span of the leftmost match. `hay` must be valid UTF-8,
+/// and `from` and `end` must be character boundaries.
+pub fn Regex.search(
+    r: Regex, hay: [u8], from: u64, end: u64, mut scratch: Scratch,
+) -> Option<detect_secrets.model.Span> fails { OutOfSteps } {
+    if from > end { return .None }
+    let start = r.prepare(hay[..end], from, mut scratch)
+    let Scratch { engine, lowered, origin } = scratch
+    let .Some(sc) = engine else { return .None }
+    let subject: [u8] = if r.lowers { lowered.view_of() } else { hay[..end] }
+    let hit = r.matcher.try_find_at_scratch(subject, start, mut sc) catch {
+        regex.MatchLimitExceeded { .. } => { fail OutOfSteps {} }
+    }
+    let .Some(span) = hit else { return .None }
+    .Some(back(origin, span))
+}
+
+/// `pattern.search(hay) is not None`.
+pub fn Regex.matches(r: Regex, hay: [u8], mut scratch: Scratch) -> bool fails { OutOfSteps } {
+    r.search(hay, 0, hay.len(), mut scratch)?.is_some()
+}
+
+/// Like `search`, with the span of every group; entry 0 is the whole match.
+///
+/// CPython has bugs that leave odd spans in groups inside a possessive repeat, or a repeat of
+/// something that can be empty. This gives the right ones, so there the two can differ.
+pub fn Regex.captures(
+    r: Regex, hay: [u8], from: u64, end: u64, mut scratch: Scratch,
+) -> Option<Vec<Option<detect_secrets.model.Span>>> fails { OutOfSteps } {
+    if from > end { return .None }
+    let start = r.prepare(hay[..end], from, mut scratch)
+    let Scratch { engine, lowered, origin } = scratch
+    let .Some(sc) = engine else { return .None }
+    let subject: [u8] = if r.lowers { lowered.view_of() } else { hay[..end] }
+    let hit = r.matcher.try_captures_at_scratch(subject, start, mut sc) catch {
+        regex.MatchLimitExceeded { .. } => { fail OutOfSteps {} }
+    }
+    let .Some(found) = hit else { return .None }
+    let out: Vec<Option<detect_secrets.model.Span>> = Vec.with_capacity(r.groups.len())
+    for g in r.groups {
+        match found[g] {
+            .Some(span) => out.push(.Some(back(origin, span))),
+            .None => out.push(.None),
+        }
+    }
+    .Some(move out)
+}
+
+/// Sets up `scratch` for this pattern and returns where in the subject to start.
+priv fn Regex.prepare(r: Regex, hay: [u8], from: u64, mut scratch: Scratch) -> u64 {
+    if scratch.engine.is_none() { scratch.engine = .Some(r.matcher.scratch()) }
+    scratch.origin.clear()
+    if !r.lowers { return from }
+    // `re` lowers one character at a time, unlike `str.lower`.
+    scratch.lowered.clear()
+    let start = from
+    let moved = false
+    let at: u64 = 0
+    while at < hay.len() {
+        if at == from { start = scratch.lowered.len() }
+        let s = step(hay, at)
+        let width = scratch.lowered.push_scalar(lower_char(s.c))
+        for _i in 0..width { scratch.origin.push(at.to_u32()) }
+        if width != s.next - at { moved = true }
+        at = s.next
+    }
+    if from == hay.len() { start = scratch.lowered.len() }
+    scratch.origin.push(at.to_u32())
+    if !moved { scratch.origin.clear() }
+    start
+}
+
+priv fn back(origin: Vec<u32>, span: regex.Span) -> detect_secrets.model.Span {
+    if origin.len() == 0 {
+        return detect_secrets.model.Span { lo: span.lo.to_u32(), hi: span.hi.to_u32() }
+    }
+    detect_secrets.model.Span { lo: origin[span.lo], hi: origin[span.hi] }
 }

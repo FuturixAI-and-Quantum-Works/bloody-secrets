@@ -1,0 +1,43 @@
+namespace detect_secrets.pyre
+
+fn finds(pattern: str, ignore_case: bool, text: str) -> bool fails { Refused, OutOfSteps } {
+    let scratch = Scratch.new()
+    Regex.compile(pattern, ignore_case)?.matches(text, mut scratch)?
+}
+
+fn why(pattern: str) -> str {
+    let result = try Regex.compile(pattern, false)
+    if result is .Err(e) { e.why.clone() } else { "accepted" }
+}
+
+test "Python's meaning wins over PCRE's" {
+    assert finds("^\\w+$", false, "caf\u{e9}\n")?
+    assert !finds("\\w", false, "\u{203f}")?
+    assert !finds("a\\Z", false, "a\n")?
+    assert finds("\\s", false, "\u{1c}")?
+    assert finds("i", true, "\u{130}")?
+    assert !finds("\\B", false, "")?
+}
+
+test "errors read like Python's" {
+    assert why("a**") == "multiple repeat at position 2"
+    assert why("(?<=a*)b") == "look-behind requires fixed-width pattern"
+    assert why("[z-a]") == "bad character range z-a at position 1"
+    assert why("a\n(") == "missing ), unterminated subpattern at position 2 (line 2, column 1)"
+}
+
+test "groups and conditions" {
+    let r = Regex.compile("(<)?(a)(?(1)>|$)", false)?
+    let scratch = Scratch.new()
+    let .Some(found) = r.captures("-<a>", 0, 4, mut scratch)? else { assert false; return }
+    assert found[0] == .Some(detect_secrets.model.Span { lo: 1, hi: 4 })
+    assert found[2] == .Some(detect_secrets.model.Span { lo: 2, hi: 3 })
+    assert r.matches("a", mut scratch)?
+}
+
+test "a hopeless pattern runs out of steps instead of answering no" {
+    let r = Regex.compile("(a|aa)+$", false)?
+    let scratch = Scratch.new()
+    let hit = try r.matches("${"a".repeat(60)}b", mut scratch)
+    assert hit is .Err(_)
+}
