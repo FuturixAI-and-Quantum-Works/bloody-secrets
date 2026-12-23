@@ -1,0 +1,216 @@
+/// Development tool for `tools/verify_gate.py`: verification before the engine and the command line use it.
+///
+/// `scan` is also the recipe for that: it does what `core/scan.py` does, in its order.
+namespace detect_secrets.verify_probe
+
+/// The time from `VERIFY_NOW`, in seconds since 1970, so that signatures can be compared.
+pub layer At(seconds: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: seconds * 1_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// Args: `LEVEL MODE ...`, where LEVEL is JSON for `min_level`, or `off`, or `missing`.
+///
+/// - `line CLASS AT FILE` verifies what CLASS finds on line AT of FILE, counted from 0.
+/// - `file FILE...` scans files, `allowed FILE...` does so for `--only-allowlisted`.
+/// - `string TEXT` is `scan --string TEXT`.
+///
+/// `VERIFY_PROFILE` is `extras` for the defaults of that installation.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    let extras = (std.sys.Env.var("VERIFY_PROFILE") ?? "") == "extras"
+    let settings = detect_secrets.state.default_settings(if extras { .Extras } else { .Plain })
+    if extras { detect_secrets.state.set_gibberish(mut settings, .Float(3.7), .None) }
+    let _ = detect_secrets.state.remove_entry(mut settings.filters, detect_secrets.state.FILTER_VERIFICATION)
+    if args[0] != "off" {
+        let options: Vec<detect_secrets.pyjson.Pair> = []
+        if args[0] != "missing" {
+            let level = try { detect_secrets.pyjson.parse(args[0])? } catch { detect_secrets.pyjson.Bad { .. } => return 2 }
+            options.push(detect_secrets.pyjson.Pair { key: "min_level", value: level })
+        }
+        detect_secrets.state.set_entry(mut settings.filters, detect_secrets.state.FILTER_VERIFICATION, options)
+    }
+    let seconds = std.sys.Env.var("VERIFY_NOW") ?? "0"
+    provide { At(std.num.parse_i64(seconds) ?? 0) } {
+        try {
+            let v = detect_secrets.verify.Verifier.new(settings)
+            match args[1] {
+                "line" => line(v, args)?,
+                "string" => string(v, settings, args[2])?,
+                _ => scan(v, settings, args)?,
+            }
+            0
+        } catch {
+            detect_secrets.verify.Stop.EndFile { message } => { std.sys.Stdio.eprintln("end of file: $message"); 3 }
+            detect_secrets.verify.Stop.Crash { message } => { std.sys.Stdio.eprintln("crash: $message"); 1 }
+            detect_secrets.verify.Stop.NotPorted { message } => { std.sys.Stdio.eprintln("not ported: $message"); 70 }
+            detect_secrets.detect.Error { message } | detect_secrets.filters.Error { message } => { std.sys.Stdio.eprintln(message); 2 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot use $path"); 2 }
+        }
+    }
+}
+
+fn lines_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?.replace("\r\n", "\n").replace("\r", "\n")) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
+
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+fn line(v: detect_secrets.verify.Verifier, args: Vec<str>)
+needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { detect_secrets.verify.Stop, std.sys.IoError } {
+    let lines = detect_secrets.model.Lines.new()
+    lines.adopt(lines_of(args[4]) ?? "")
+    let work = detect_secrets.verify.Work.new()
+    let at = std.num.parse_u64(args[3]) ?? 0
+    let only = detect_secrets.model.Settings { profile: .Plain, plugins: [detect_secrets.model.Entry { name: args[2].clone() }] }
+    let detectors = try { detect_secrets.detect.Detectors.new(only)? } catch {
+        detect_secrets.detect.Error { .. } => return std.sys.Stdio.eprintln("no such plugin")
+    }
+    let scratch = detect_secrets.detect.Work.new(detectors)
+    let hits: Vec<detect_secrets.model.Hit> = []
+    detectors.scan_eager(0, lines.line(at), .Other, mut scratch, mut hits)
+    let found: Vec<detect_secrets.verify.Finding> = []
+    for h in hits { found.push(detect_secrets.verify.Finding { secret: h.secret, keep: true }) }
+    v.verify_line(args[2], lines, at, true, mut found, mut work)?
+    for f in found {
+        let text = std.text.from_utf8_lossy(lines.line(at)[f.secret.lo.to_u64()..f.secret.hi.to_u64()])
+        say("${detect_secrets.state.sha1_hex(text)} ${f.is_verified} ${f.keep}")?
+    }
+}
+
+struct Scan {
+    settings: detect_secrets.model.Settings,
+    detectors: detect_secrets.detect.Detectors,
+    filters: detect_secrets.filters.Filters,
+    allowlisted: bool,
+}
+
+/// Prints the results as `scan` does, or its table for `--string`.
+fn scan(v: detect_secrets.verify.Verifier, settings: detect_secrets.model.Settings, args: Vec<str>)
+needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+fails { detect_secrets.verify.Stop, detect_secrets.detect.Error, detect_secrets.filters.Error, std.sys.IoError } {
+    let allowlisted = args[1] == "allowed"
+    let used = settings.clone()
+    if allowlisted { used.filters.retain({ f => f.name != "detect_secrets.filters.allowlist.is_line_allowlisted" }) }
+    let s = Scan {
+        detectors: detect_secrets.detect.Detectors.new(used)?,
+        filters: detect_secrets.filters.Filters.new(used, detect_secrets.filters.Inputs {})?, settings: used, allowlisted,
+    }
+    let all = detect_secrets.state.Collection.new()
+    let work = detect_secrets.verify.Work.new()
+    for i in 2..args.len() {
+        let out: Vec<detect_secrets.model.Secret> = []
+        try { scan_file(v, s, args[i], mut work, mut out)? } catch {
+            detect_secrets.verify.Stop.EndFile { message } => std.sys.Stdio.eprintln("end of ${args[i]}: $message"),
+            _ => ?
+        }
+        for secret in move out { all.add(move secret) }
+    }
+    say(detect_secrets.pyjson.dumps(all.json(), 2, false))?
+}
+
+/// `scan_file`: the eager INI pass runs only if nothing survived, verification included.
+fn scan_file(
+    v: detect_secrets.verify.Verifier, s: Scan, name: str, mut work: detect_secrets.verify.Work,
+    mut out: Vec<detect_secrets.model.Secret>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { detect_secrets.verify.Stop } {
+    let .Some(text) = lines_of(name) else { return }
+    let kind = detect_secrets.detect.file_type(name)
+    let lines = detect_secrets.model.Lines.new()
+    let made = detect_secrets.transform.ini.transform(text, false, mut lines)
+    if !made && kind is .Yaml {
+        lines.clear()
+        made = detect_secrets.transform.yaml.parse_file(text, mut lines) is .Lines { .. }
+    }
+    if made && lines.len() > 0 { lines.rstrip() } else {
+        lines.clear()
+        lines.adopt(text.clone())
+    }
+    scan_lines(v, s, name, lines, mut work, mut out)?
+    if out.len() > 0 || s.allowlisted || !(kind is .Other) { return }
+    lines.clear()
+    if detect_secrets.transform.ini.transform(text, true, mut lines) {
+        lines.rstrip()
+        scan_lines(v, s, name, lines, mut work, mut out)?
+    }
+}
+
+fn scan_lines(
+    v: detect_secrets.verify.Verifier, s: Scan, name: str, lines: detect_secrets.model.Lines,
+    mut work: detect_secrets.verify.Work, mut out: Vec<detect_secrets.model.Secret>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { detect_secrets.verify.Stop } {
+    let hits: Vec<detect_secrets.model.Hit> = []
+    let scratch = detect_secrets.detect.Work.new(s.detectors)
+    let filtering = detect_secrets.filters.Work.new(s.filters)
+    s.detectors.scan(lines, detect_secrets.detect.file_type(name), mut scratch, mut hits)
+    let i: u64 = 0
+    while i < hits.len() {
+        let from = i
+        while i < hits.len() && hits[i].line == hits[from].line && hits[i].plugin == hits[from].plugin { i += 1 }
+        let at = hits[from].line.to_u64()
+        let line = lines.line(at)
+        let previous = if at == 0 { line[0..0] } else if s.allowlisted { lines.line(at - 1) } else { lines.unstripped(at - 1) }
+        if s.allowlisted && !detect_secrets.filters.is_allowlisted(name, line, previous, mut filtering) { continue }
+        if s.filters.skips_line(name, line, previous, mut filtering) { continue }
+        let plugin: view str = s.settings.plugins[hits[from].plugin.to_u64()].name
+        let found: Vec<detect_secrets.verify.Finding> = []
+        for k in from..i {
+            let subject = detect_secrets.filters.Subject { filename: name, line, previous_line: previous, plugin, secret: hits[k].secret }
+            let keep = !s.filters.skips_secret(subject, mut filtering)
+            found.push(detect_secrets.verify.Finding { secret: hits[k].secret, keep })
+        }
+        v.verify_line(plugin, lines, at, !s.allowlisted, mut found, mut work)?
+        for f in found {
+            if !f.keep { continue }
+            let value = std.text.from_utf8_lossy(line[f.secret.lo.to_u64()..f.secret.hi.to_u64()])
+            out.push(detect_secrets.model.Secret {
+                kind: (detect_secrets.detect.secret_type(plugin) ?? plugin).to_owned(), filename: name.clone(),
+                hash: detect_secrets.state.sha1_hex(value), line_number: at + 1, is_verified: f.is_verified, value: .Some(value),
+            })
+        }
+    }
+}
+
+/// `scan --string`.
+fn string(v: detect_secrets.verify.Verifier, settings: detect_secrets.model.Settings, text: str)
+needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+fails { detect_secrets.verify.Stop, detect_secrets.detect.Error, detect_secrets.filters.Error, std.sys.IoError } {
+    let detectors = detect_secrets.detect.Detectors.new(settings)?
+    let filters = detect_secrets.filters.Filters.new(settings, detect_secrets.filters.Inputs {})?
+    let filtering = detect_secrets.filters.Work.new(filters)
+    let scratch = detect_secrets.detect.Work.new(detectors)
+    let work = detect_secrets.verify.Work.new()
+    let lines = detect_secrets.model.Lines.new()
+    lines.push(text)
+    let table: Vec<str> = []
+    let widest: u64 = 0
+    for p in settings.plugins { widest = std.num.max(widest, p.name.len()) }
+    for i in 0..settings.plugins.len() {
+        let name = settings.plugins[i].name
+        let hits: Vec<detect_secrets.model.Hit> = []
+        detectors.scan_eager(i.to_u32(), text, .Other, mut scratch, mut hits)
+        let line = lines.line(0)
+        let allowed = detect_secrets.filters.is_allowlisted("adhoc-string-scan", line, line[0..0], mut filtering)
+        let found: Vec<detect_secrets.verify.Finding> = []
+        for h in hits {
+            let subject = detect_secrets.filters.Subject {
+                filename: "adhoc-string-scan", line, previous_line: line[0..0], plugin: name, secret: h.secret,
+            }
+            found.push(detect_secrets.verify.Finding { secret: h.secret, keep: !allowed && !filters.skips_secret(subject, mut filtering) })
+        }
+        let answers = v.verify_string(name, text, mut found, mut work)?
+        let answer = "False"
+        for k in 0..found.len() {
+            if !found[k].keep { continue }
+            let value = text[found[k].secret.lo.to_u64()..found[k].secret.hi.to_u64()].clone()
+            answer = if name.ends_with("HighEntropyString") { detectors.describe(i.to_u32(), value) } else { answers[k].clone() }
+        }
+        let row = name.clone()
+        while row.len() < widest { row.push(" ") }
+        table.push("$row: $answer")
+    }
+    table.sort()
+    for row in table { say(row)? }
+}
