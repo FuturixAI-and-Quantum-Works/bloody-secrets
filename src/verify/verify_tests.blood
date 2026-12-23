@@ -139,3 +139,13 @@ test "a redirect is prepared before the limit applies" {
 test "a proxy in brackets needs both of them" {
     assert parse_proxy("http://[::1") is .None && parse_proxy("http://[::1]:3128") is .Some(_)
 }
+
+test "one byte isn't enough to call a compressed body broken" {
+    for (coding, body) in [("gzip", "x"), ("deflate", "x"), ("gzip", "\u{1f}")] {
+        let r = reply(200, body)
+        r.headers = [Header { name: "Content-Encoding", value: bytes_of(coding) }]
+        assert r.unpacked()? is .Some(_)
+        r.body = bytes_of("xx")
+        if coding == "gzip" { assert r.unpacked()? is .None }
+    }
+}
