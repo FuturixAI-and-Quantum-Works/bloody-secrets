@@ -1,0 +1,99 @@
+/// Development tool for `tools/python_gate.py --probe`: scans with custom code, without the command line.
+namespace detect_secrets.python_probe
+
+const ALLOWLIST: str = "detect_secrets.filters.allowlist.is_line_allowlisted"
+
+/// Args, a subset of the original's: `[-c N] scan -n [-p FILE]... [-f PATH]... [--string TEXT]
+/// [--only-allowlisted] FILE...`. Prints what the original prints. Exits with 70 for what can't be done,
+/// and with 2 for other arguments.
+pub fn main() -> u8
+needs {
+    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio,
+} fails { std.sys.IoError } {
+    let args = std.os.args()
+    let plugins: Vec<str> = []
+    let filters: Vec<str> = []
+    let files: Vec<str> = []
+    let string: Option<str> = .None
+    let how: detect_secrets.python.How = .Together
+    let cores: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if word == "scan" || word == "-n" { continue }
+        if word == "--only-allowlisted" { how = .Allowlisted; continue }
+        if !word.starts_with("-") { files.push(word); continue }
+        if i == args.len() { return usage() }
+        let value = args[i].clone()
+        i += 1
+        if word == "-c" { cores = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => return usage() } }
+        else if word == "-p" { plugins.push(value) }
+        else if word == "-f" { filters.push(if value.contains("::") && !value.starts_with("file://") { "file://$value" } else { value }) }
+        else if word == "--string" { string = .Some(value) }
+        else { return usage() }
+    }
+    let argv: Vec<str> = ["detect-secrets"]
+    for a in args { argv.push(a.clone()) }
+    provide { std.tasks.PoolTasks } {
+        try {
+            let python = detect_secrets.python.start(argv, false, cores)?
+            defer python.close()
+            std.sys.Stdio.write_out(scan(python, plugins, filters, files, string, how)?)?
+            0
+        } catch {
+            detect_secrets.python.Error.Crash { message } => fatal(message, 1),
+            detect_secrets.python.Error.Rejected { message } => fatal("error: $message", 1),
+            detect_secrets.python.Error.Unsupported { message } => fatal(message, 70),
+            detect_secrets.python.Error.Exit { status } => status,
+            detect_secrets.detect.Error { message } => fatal(message, 70),
+            detect_secrets.filters.Error { message } => fatal(message, 70),
+            _ => ?
+        }
+    }
+}
+
+fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: python-probe [-c N] scan -n [-p FILE]... [-f PATH]... [--string TEXT] [--only-allowlisted] FILE...")
+    2
+}
+
+fn fatal(message: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("detect-secrets: $message")
+    status
+}
+
+fn scan(
+    python: detect_secrets.python.Session, plugins: Vec<str>, filters: Vec<str>, files: Vec<str>, string: Option<str>,
+    how: detect_secrets.python.How,
+) -> str
+needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.tasks.Tasks }
+fails { detect_secrets.detect.Error, detect_secrets.filters.Error, detect_secrets.python.Error } {
+    let settings = detect_secrets.state.default_settings(.Plain)
+    let _ = detect_secrets.state.remove_entry(mut settings.filters, detect_secrets.state.FILTER_VERIFICATION)
+    for file in plugins { python.add_plugins(mut settings, file)? }
+    for path in filters {
+        if !detect_secrets.python.is_known(path) { python.check_filter(settings, path)? }
+        detect_secrets.state.set_entry(mut settings.filters, path, [])
+    }
+    let inputs = detect_secrets.filters.Inputs {}
+    let own = detect_secrets.python.without_custom(settings)
+    if how == .Allowlisted { let _ = detect_secrets.state.remove_entry(mut own.filters, ALLOWLIST) }
+    let scanner = detect_secrets.engine.Scanner {
+        detectors: detect_secrets.detect.Detectors.new(own)?,
+        filters: detect_secrets.filters.Filters.new(own, inputs)?,
+        settings: own,
+    }
+    if string is .Some(line) {
+        let text = python.scan_string(settings, scanner, inputs, line)?
+        return "$text\n"
+    }
+    let list = python.list_files(settings, files, false, "")?
+    let found = python.scan(settings, scanner, inputs, detect_secrets.python.Job { how, files: list })?
+    let secrets = detect_secrets.state.Collection.new()
+    for f in found.findings { secrets.add_as(f.file, f.secret.clone()) }
+    if found.reached { let _ = detect_secrets.state.remove_entry(mut settings.filters, ALLOWLIST) }
+    let ns = std.sys.Clock.wall().ns
+    let now = std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1_000_000_000 })
+    detect_secrets.state.to_file(detect_secrets.state.format(secrets, python.recorded(settings)?, .Some(now)))
+}
