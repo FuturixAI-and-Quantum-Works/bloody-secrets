@@ -56,6 +56,8 @@ pub fn abspath(cwd: str, path: str) -> str {
 
 /// `os.path.relpath(path, start)`. Python fails on an empty `path`; the caller must not pass one.
 pub fn relpath(cwd: str, path: str, start: str) -> str {
+    // Both begin at `cwd`, and nothing in `path` needs resolving.
+    if start.is_empty() && !path.is_empty() && !path.starts_with("/") && is_normal(path) { return path.clone() }
     let from = abspath(cwd, start)
     let to = abspath(cwd, path)
     let a = parts(from)
