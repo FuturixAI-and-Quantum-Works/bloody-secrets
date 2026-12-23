@@ -32,8 +32,12 @@ priv fn scan(p: Prepared, job: Job) -> Found
 needs {
     std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.tasks.Tasks,
 } fails { Stop, std.sys.IoError } {
-    // Python loads the plugins and compiles the patterns when the first file needs them.
-    if job.files.is_empty() && p.python.is_none() { return Found { secrets: detect_secrets.state.Collection.new() } }
+    // Python loads the filters when the first file needs them, and the plugins too in the hook. A scan
+    // needs the plugins to pass on or print its settings.
+    if job.files.is_empty() && p.python.is_none() {
+        if job.how != .OneByOne { let _ = detectors_for(p.settings)? }
+        return Found { secrets: detect_secrets.state.Collection.new() }
+    }
     let settings = p.settings.clone()
     let inputs = p.inputs.clone()
     if job.how == .Together && job.files.len() != 1 {
