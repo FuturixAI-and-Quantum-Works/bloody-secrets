@@ -78,7 +78,8 @@ Each step ends with its cases passing in `tools/parity.py`.
 
 - **`import detect_secrets`** comes after the command line. Until then, keep `model`, `detect`,
   `filters`, `transform` and `Scanner.scan_bytes` free of I/O and global state, so a C ABI library can
-  wrap them.
+  wrap them. A scan verifies through the service `Checking`. `scan_bytes` provides a layer that refuses, so
+  it needs nothing; a binding that verifies calls `scan_owned` with a layer of its own, or with `Network`.
 - **Verification sends live credentials over TLS**, and Blood's TLS is unaudited. Proposal: use the
   system's `curl` until that changes.
 - **Static linking** would save about 75 us on every start, and only there: a scan of Django did not

@@ -91,6 +91,9 @@ pub fn file_type(filename: str) -> detect_secrets.model.FileType {
     else if filename.ends_with(".go") { .Go } else { .Other }
 }
 
+/// Never called: only `--string` says anything about a secret, and the gate looks at the secrets.
+pub fn Detectors.describe(_d: Detectors, _plugin: u32, _secret: str) -> str { "" }
+
 namespace detect_secrets.filters
 
 pub struct Filters {
@@ -226,4 +229,40 @@ pub fn parse_file(text: str, mut out: detect_secrets.model.Lines) -> Outcome {
         out.push(made)
     }
     .Lines(text.contains("LONE"))
+}
+
+/// Nothing is verified here: `tools/verify_gate.py` compares that.
+namespace detect_secrets.verify
+
+@derive(Copy)
+pub struct Finding {
+    pub secret: detect_secrets.model.Span,
+    pub keep: bool,
+    pub is_verified: bool = false,
+    pub decided: bool = false,
+}
+
+pub enum Stop {
+    EndFile { message: str },
+    Crash { message: str },
+    NotPorted { message: str },
+}
+
+pub struct Work { priv unused: u64 }
+
+pub fn Work.new() -> Work { Work { unused: 0 } }
+
+pub struct Verifier { priv unused: u64 }
+
+pub fn Verifier.verify_line(
+    _v: Verifier, _class_name: str, _lines: detect_secrets.model.Lines, _at: u64, _use_policy: bool,
+    mut _found: Vec<Finding>, mut _work: Work,
+) fails { Stop } {
+    fail .NotPorted("not part of this comparison")
+}
+
+pub fn Verifier.verify_string(
+    _v: Verifier, _class_name: str, _text: str, mut _found: Vec<Finding>, mut _work: Work,
+) -> Vec<str> fails { Stop } {
+    fail .NotPorted("not part of this comparison")
 }
