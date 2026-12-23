@@ -173,7 +173,13 @@ CASES = [
     hook('verifiable', 'a.py'),
 ]
 
+ODD_KIND = f"echo 'x = \"{GITHUB}\"' > a.txt; git add ."
 DECLARED = [
+    # The original reads these again as INI, where it could find something to verify.
+    (scan('only-verified-second-look', '--only-verified', 'a.txt', setup=(*START, ODD_KIND)), 'a.txt'),
+    (scan('only-verified-second-look-two', '--only-verified', 'a.txt', 'clean.py', setup=(*START, ODD_KIND)), 'a.txt'),
+    (hook('only-verified-second-look', '--only-verified', 'a.txt', setup=(*START, ODD_KIND)), 'a.txt'),
+] + [
     (case, name) for name, setup in (('endless.yaml', ENDLESS), ('odd.yaml', ODD_KEY)) for case in (
         scan(f'one/{name}', '-n', name, setup=(*START, setup)),
         scan(f'among-others/{name}', '-n', '--all-files', setup=(*START, setup)),
@@ -187,8 +193,6 @@ DECLARED = [
 
 def declared(case: Case, name: str, profile: str) -> tuple:
     got = parity.execute(case, profile, parity.BUILD / profile / case.program)
-    if 'filters are not ported yet' in got['stderr']:
-        return 'missing', ''
     error = got['stderr']
     if got['status'] == parity.NOT_PORTED and not got['stdout'] and not got['files'] \
             and name in error and error.count('\n') == 1 and error.endswith('\n'):
