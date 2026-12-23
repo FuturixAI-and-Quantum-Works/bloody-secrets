@@ -81,7 +81,6 @@ priv fn scan_failure(error: detect_secrets.engine.ScanError) -> Stop {
 
 priv fn scanner_for(settings: detect_secrets.model.Settings, inputs: detect_secrets.filters.Inputs)
 -> detect_secrets.engine.Scanner fails { Stop } {
-    require_sound_patterns(settings, inputs)?
     detect_secrets.engine.Scanner {
         settings: settings.clone(),
         detectors: detectors_for(settings)?,

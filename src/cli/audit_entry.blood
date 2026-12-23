@@ -2,7 +2,17 @@
 namespace detect_secrets.cli
 
 /// Runs the audit command. `options.paths` holds one baseline, or two with `--diff`; none has been
-/// checked or read. Returns the exit status.
-pub fn audit(options: Options, profile: detect_secrets.model.Profile) -> u8 fails { Stop } {
-    fail .NotPorted("audit is not ported yet")
+/// read. Returns the exit status.
+pub fn audit(options: Options, profile: detect_secrets.model.Profile) -> u8
+needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let flags = detect_secrets.audit.Flags {
+        diff: options.diff, stats: options.stats, json: options.json, report: options.report,
+        only_real: options.only_real, only_false: options.only_false,
+    }
+    try { detect_secrets.audit.run(options.paths, flags, profile)? } catch {
+        detect_secrets.audit.Stop.Crash { message } => fail .Crash(message.clone()),
+        detect_secrets.audit.Stop.NotPorted { message } => fail .NotPorted(message.clone()),
+        _ => ?
+    }
+    0
 }
