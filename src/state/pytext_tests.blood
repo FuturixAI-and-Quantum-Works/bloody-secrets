@@ -1,0 +1,17 @@
+namespace detect_secrets.pytext
+
+test "strip follows str.strip" {
+    assert std.bytes.eq(strip(" \t\x1c\u{a0}a b\u{3000}\u{2028}\n"), "a b")
+    assert std.bytes.eq(rstrip(" a\u{200a}\u{85}"), " a")
+    assert std.bytes.eq(lstrip("\u{1680}a "), "a ")
+    assert strip("\u{2003} ").len() == 0
+    assert strip("").len() == 0
+    assert std.bytes.eq(strip("\u{200b}a\u{feff}"), "\u{200b}a\u{feff}")
+}
+
+test "lines end where str.splitlines ends them" {
+    let s = "a\r\nb\u{2028}\x1c"
+    assert next_line(s, 0) == Line { lo: 0, hi: 1, next: 3 }
+    assert next_line(s, 3) == Line { lo: 3, hi: 4, next: 7 }
+    assert next_line(s, 7) == Line { lo: 7, hi: 7, next: 8 }
+}
