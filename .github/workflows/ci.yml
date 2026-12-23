@@ -49,4 +49,5 @@ jobs:
           for profile in plain extras; do
             .venv-$profile/bin/python tools/verify_gate.py --cases 300
             .venv-$profile/bin/python tools/verify_gate.py --programs --cases 300
+            .venv-$profile/bin/python tools/verify_gate.py --programs --custom --cases 150
           done

@@ -60,10 +60,11 @@ PROFILE = 'extras' if wordlist.is_feature_enabled() else 'plain'
 # Seconds for one program on one case. The server gives up on a silent client after 20.
 PATIENCE = 60
 # Hash seeds to try before a difference counts.
-ORDERS = 40
+ORDERS = 400
 CERTIFICATES = CACHE / 'verify-certificates'
 JAIL = [sys.executable, str(ROOT / 'tools/verify_jail.py')]
 BASELINE = 'known.json'
+SAMPLES = ROOT / 'tools/python_samples'
 PROGRAMS = {
     'plain': {'detect-secrets': 'detect_secrets.main', 'detect-secrets-hook': 'detect_secrets.pre_commit_hook.main'},
     'extras': {'detect-secrets': 'detect_secrets.extras.main', 'detect-secrets-hook': 'detect_secrets.extras_hook.main'},
@@ -340,7 +341,7 @@ def answer(rng, port: int, wild: bool, faulty: bool) -> Reply:
     line = b'HTTP/1.1 %d %s' % (status, rng.choice([b'OK', b'', b'Not So Fast', b'\xe9']))
     if wild and rng.random() < 0.04:
         line = rng.choice([b'HTTP/1.0 200 OK', b'HTTP/1.1 200', b'200 OK', b'ICY 200 OK', b'HTTP/1.1 20 OK', b'HTTP/1.1 2000 OK', b'HTTP/2.0 200 OK',
-                           b'HTTP/1.1 abc', b'', b'http/1.1 200 OK', b'HTTP/1.1 099 X', b'HTTP/3 200 OK'])
+                           b'HTTP/1.1 abc', b'', b'HTTP/1.9 200 OK', b'HTTP/1.1\t200 OK', b'HTTP/1.1 0200 OK', b'HTTP/1.1  200 OK', b'http/1.1 200 OK', b'HTTP/1.1 099 X', b'HTTP/3 200 OK'])
         keep = False
     if not keep and rng.random() < 0.5:
         headers.append(b'Connection: close')
@@ -546,6 +547,22 @@ def make_program(seed: int, folder: Path, port: int, only: str) -> dict:
     return job
 
 
+def add_custom(job: dict, folder: Path, always: bool) -> None:
+    """Custom code, next to which built-in plugins still verify what they find."""
+    rng = random.Random(f'{job["seed"]} custom')
+    if not always and rng.random() > 0.15:
+        return
+    options = []
+    for name in rng.choice([['simple'], ['verified'], ['several'], [], ['simple', 'verified']]):
+        options += ['-p', str(SAMPLES / f'{name}.py')]
+    for name in rng.sample(['by_secret', 'by_line', 'by_context', 'by_secret_context', 'type_error', 'by_all'], rng.choice([0, 1, 2]) if options else 1):
+        options += ['-f', f'{SAMPLES}/acme_filters.py::{name}']
+    job['argv'] += options
+    job['custom'] = True
+    # Python runs on both sides, so both can have the same order in their sets.
+    job['env'].update(PYTHONHASHSEED='1', DS_TRACE=str(folder / 'trace'), PYTHONPATH=str(SAMPLES))
+
+
 def write(job: dict, folder: Path, name: str, lines: list) -> None:
     (folder / name).write_text('\n'.join(lines) + '\n', 'utf-8')
     job['files'].append(name)
@@ -573,7 +590,8 @@ def tidy(log: list, real_clock: bool = False) -> list:
 
 
 class Worker:
-    def __init__(self, program: Path, programs: bool = False):
+    def __init__(self, program: Path, programs: bool = False, custom: bool = False):
+        self.custom = custom
         self.program = str(program)
         self.programs = programs
         self.server = Server(CERTIFICATES)
@@ -609,6 +627,9 @@ class Worker:
         answer = {'status': done.returncode, 'stdout': out, 'stderr': err}
         if done.returncode == 70:
             return {'refused': err.splitlines()[-1]}
+        if 'custom' in job:
+            # Where in the custom code it happened.
+            err = re.sub(r'(?<=\n)(?:  .*\n)+\Z', '', err)
         last = re.search(r'^detect-secrets(?:-hook)?: (?:\'[^\']*\': |"[^"]*": )?(?:[\w.]+\.)?(\w+)(?::.*)?\n\Z', err, re.M)
         if done.returncode == 1 and last:
             answer.update(stderr=err[:last.start()], crash=last[1], text=last[0])
@@ -651,7 +672,10 @@ class Worker:
                 ask_port, ask_reference = self.ask_program, self.ask_real_reference
                 if 'baseline' in job:
                     self.write_baseline(job, folder)
+                add_custom(job, folder, self.custom)
             got = self.observe(job, ask_port)
+            if 'custom' in job:
+                return self.judge(job, self.observe(job, lambda job: ask_reference(job, 1)), got)
             first = self.judge(job, self.observe(job, ask_reference), got)
             if first['kind'] != 'wrong':
                 return first
@@ -672,6 +696,10 @@ class Worker:
         if before is not None:
             answer['baseline'] = GENERATED.sub(r'\1\2', known.read_text())
             known.write_text(before)
+        trace = Path(job['folder'], 'trace')
+        if trace.exists():
+            answer['trace'] = trace.read_text()
+            trace.unlink()
         with self.server.lock:
             return answer, tidy(self.server.log, self.programs), self.server.connects
 
@@ -702,18 +730,19 @@ class Worker:
         out = {
             'seed': job['seed'], 'mode': job['mode'], 'requests': requests, 'ours': sum('request' in e for e in got[1]),
             'connects': (want[2], got[2]), 'kind': 'same', 'hosts': [(e['tunnel'] or 'plain').split(':')[0] for e in want[1] if 'request' in e],
-            'verified': json.dumps(want[0]).count('true'), 'crash': want[0].get('crash', [''])[0],
+            'custom': 'custom' in job, 'verified': json.dumps(want[0]).count('true'), 'crash': want[0].get('crash', [''])[0],
         }
         if 'refused' in got[0]:
             return {**out, 'kind': 'refused', 'text': f'{got[0]["refused"]} (reference: {want[0]})'[:600]}
-        rest = ('status', 'stdout', 'stderr', 'baseline')
+        rest = ('status', 'stdout', 'stderr', 'baseline', 'trace')
         if job.get('program') == 'detect-secrets' and len(job['files']) > 1 and 'crash' in want[0] and 'crash' in got[0]:
             # After a crash, the original's worker may start on another file before it is stopped.
-            if want[0]['stderr'].startswith(got[0]['stderr']):
-                want[0]['stderr'] = got[0]['stderr']
+            for part in ('stderr', 'trace'):
+                if want[0].get(part, '').startswith(got[0].get(part, '')):
+                    want[0][part] = got[0].get(part, '')
             if want[1][:len(got[1])] == got[1]:
                 want = (want[0], got[1], want[2])
-        same = want[1] == got[1] and all(want[0].get(k) == got[0].get(k) for k in rest) and (
+        same = want[1] == got[1] and all(want[0].get(k, '') == got[0].get(k, '') for k in rest) and (
             got[0].get('crash') in [*want[0]['crash'], want[0]['text'].startswith('Failed to parse') and 'UnicodeError'] if 'crash' in want[0] else want[0] == got[0])
         if not same:
             text = [f'seed {job["seed"]} {job["mode"]} level {job["level"]} wildness {job["wildness"]} env '
@@ -729,8 +758,8 @@ class Worker:
         return out
 
 
-def work(program: Path, programs: bool, only: str, inbox, outbox) -> None:
-    worker = Worker(program, programs)
+def work(program: Path, programs: bool, custom: bool, only: str, inbox, outbox) -> None:
+    worker = Worker(program, programs, custom)
     while (seed := inbox.get()) is not None:
         try:
             outbox.put(worker.compare(seed, only))
@@ -744,6 +773,7 @@ def main() -> int:
     parser.add_argument('--seed', type=int, default=1)
     parser.add_argument('--jobs', type=int, default=os.cpu_count())
     parser.add_argument('--programs', action='store_true', help='run the real programs')
+    parser.add_argument('--custom', action='store_true', help='with --programs: load custom plugins or filters in every run')
     parser.add_argument('--only', default='', choices=['', 'line', 'file', 'hook', 'allowed', 'string'])
     parser.add_argument('--case', type=int, help='run one case, by the seed that a failure prints')
     parser.add_argument('--show', type=int, default=5)
@@ -763,7 +793,7 @@ def main() -> int:
     seeds = [args.case] if args.case is not None else [args.seed * 1_000_000 + i for i in range(args.cases)]
     inbox, outbox = multiprocessing.Queue(), multiprocessing.Queue()
     jobs = min(args.jobs, len(seeds))
-    workers = [multiprocessing.Process(target=work, args=(program, args.programs, args.only, inbox, outbox)) for _ in range(jobs)]
+    workers = [multiprocessing.Process(target=work, args=(program, args.programs, args.custom, args.only, inbox, outbox)) for _ in range(jobs)]
     for each in workers:
         each.start()
     for seed in [*seeds, *[None] * jobs]:
@@ -785,6 +815,7 @@ def main() -> int:
         total['our connections'] += r['connects'][1]
         total['reordered'] += r.get('reordered', False)
         total['verified'] += bool(r['verified'])
+        total['custom'] += r['custom']
         hosts.update(r['hosts'])
         if r['crash']:
             crashes[r['crash']] += 1
@@ -799,7 +830,7 @@ def main() -> int:
     print(f'{PROFILE}: {total["same"]} same, {total["wrong"]} wrong, {total["refused"]} refused loudly; {total["reordered"]} in another order of the set')
     print('  modes:', {m: total[m] for m in ('line', 'file', 'hook', 'allowed', 'string')})
     print(f'  requests: reference {total["requests"]}, port {total["our requests"]};',
-          f'tunnels: reference {total["connections"]}, port {total["our connections"]}; cases with a verified secret: {total["verified"]}')
+          f'tunnels: reference {total["connections"]}, port {total["our connections"]}; cases with a verified secret: {total["verified"]}, with custom code: {total["custom"]}')
     print(f'  of these, in cases the port refused: reference {total["refused requests"]}, port {total["our refused requests"]}')
     print('  reference ended with:', dict(crashes))
     print('  hosts:', dict(hosts.most_common(16)))

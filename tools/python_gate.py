@@ -6,8 +6,8 @@
 
 Compares exit status, stdout, stderr (for a traceback, its exception), the baseline, and the trace: every
 call the samples get, with its arguments, in order. Both programs run in the same place, one after the
-other, the port with a Python that has no third-party packages. `declared` counts runs the port refuses where the original waits forever or would verify a
-built-in plugin's finding over the network, which the environment blocks. With --probe, runs `detect_secrets.python_probe` instead
+other, the port with a Python that has no third-party packages. `declared` counts runs the port refuses where the original waits forever. The
+environment blocks the network; `verify_gate.py --programs --custom` compares verification. With --probe, runs `detect_secrets.python_probe` instead
 of the programs, on the cases it has options for. --quick runs a part of the cases.
 Before the cases, `endings` checks that nothing is lost and no process stays behind however a run ends.
 """
@@ -354,7 +354,7 @@ def judge(case: Case, expected, got):
     if expected is None:
         return ('declared', '') if refused and 'waits' in got['stderr'] else ('WRONG', f'  the original hangs: {got}')
     if refused:
-        return ('declared', '') if 'verifying' in got['stderr'] else ('refused', f'  {got["stderr"]}')
+        return 'refused', f'  {got["stderr"]}'
     expected, got = dict(expected), dict(got)
     if case.args[0] == 'audit':
         # Audit never loads custom code. It names exceptions in its own words.

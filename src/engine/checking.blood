@@ -13,6 +13,10 @@ pub shareable service Checking {
     fn text(
         class_name: str, text: str, mut found: Vec<detect_secrets.verify.Finding>, mut work: detect_secrets.verify.Work,
     ) -> Vec<str> fails { detect_secrets.verify.Stop };
+    /// `Verifier.verify_secret`.
+    fn secret(
+        class_name: str, secret: str, near: Option<Vec<str>>, mut work: detect_secrets.verify.Work,
+    ) -> detect_secrets.verify.Verdict fails { detect_secrets.verify.Stop };
 }
 
 /// Asks the services themselves.
@@ -27,6 +31,11 @@ pub layer Network(v: detect_secrets.verify.Verifier): Checking needs { std.sys.C
         class_name: str, text: str, mut found: Vec<detect_secrets.verify.Finding>, mut work: detect_secrets.verify.Work,
     ) -> Vec<str> fails { detect_secrets.verify.Stop } {
         v.verify_string(class_name, text, mut found, mut work)?
+    }
+    fn secret(
+        class_name: str, secret: str, near: Option<Vec<str>>, mut work: detect_secrets.verify.Work,
+    ) -> detect_secrets.verify.Verdict fails { detect_secrets.verify.Stop } {
+        v.verify_secret(class_name, secret, near, mut work)?
     }
 }
 
@@ -43,6 +52,11 @@ pub layer Offline: Checking {
     fn text(
         _class_name: str, _text: str, mut _found: Vec<detect_secrets.verify.Finding>, mut _work: detect_secrets.verify.Work,
     ) -> Vec<str> fails { detect_secrets.verify.Stop } {
+        fail .NotPorted(OFFLINE.clone())
+    }
+    fn secret(
+        _class_name: str, _secret: str, _near: Option<Vec<str>>, mut _work: detect_secrets.verify.Work,
+    ) -> detect_secrets.verify.Verdict fails { detect_secrets.verify.Stop } {
         fail .NotPorted(OFFLINE.clone())
     }
 }
