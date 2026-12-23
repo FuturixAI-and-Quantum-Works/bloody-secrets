@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import traceback
 from collections import Counter
 from pathlib import Path
 
@@ -244,9 +245,10 @@ def check_listing(probe: Path, trees: int, rng: random.Random, only: Path = None
         for cwd, paths in ((only / 'django', ['.']), (only / 'docs', ['..'])):
             compare(cwd, '', paths, False)
     for _ in range(trees):
-        # Deep enough that `..` in a test stays inside.
+        # Deep enough that `..` in a test stays inside, even from a link that leads up to `top`. Outside,
+        # other processes change what there is to list.
         box = Path(tempfile.mkdtemp(prefix='engine-gate-')).resolve()
-        base = box / 'x/y/z'
+        base = box / '/'.join('xyz' * 6)
         base.mkdir(parents=True)
         make(rng, base)
         before = bad
@@ -328,6 +330,7 @@ def check_scan(probe: Path, trees, mode: str) -> bool:
     for tree in trees:
         os.chdir(tree)
         names = subprocess.run(['git', 'ls-files', '-z'], capture_output=True, check=True).stdout.decode().split('\0')[:-1]
+        assert names, f'{tree} has no files to scan'
         with multiprocessing.get_context('fork').Pool(4) as pool:
             answers = dict(zip(names, pool.map(scan_one, names, chunksize=20)))
         files += len(names)
@@ -459,19 +462,36 @@ def main() -> int:
     probe = build('detect_secrets.engine_probe.main', 'engine-probe')
     django = (CACHE / 'corpus/django').resolve()
     corpus = [p.read_bytes() for p in sorted(django.glob('tests/**/*')) if p.is_file() and '.git' not in p.parts]
+    if not corpus:
+        sys.exit(f'{django} is missing; see tools/setup.sh')
     rng = random.Random(args.seed)
-    ok = check_paths(probe, 20_000, rng)
-    ok = check_lines(probe, 20_000, rng, corpus) and ok
     troubles = Path(tempfile.mkdtemp(prefix='engine-troubles-')).resolve()
     make_troubles(troubles)
-    ok = check_scan(probe, [troubles, REF, django], 'bare') and ok
-    ok = check_scan(probe, [troubles, REF, django], 'hook') and ok
-    for broken in ('file', 'line', 'secret', 'file+line', 'line+secret'):
-        ok = check_scan(probe, [troubles, REF], f'hook+{broken}') and ok
+    parts = [
+        lambda: check_paths(probe, 20_000, rng),
+        lambda: check_lines(probe, 20_000, rng, corpus),
+        lambda: check_scan(probe, [troubles, REF, django], 'bare'),
+        lambda: check_scan(probe, [troubles, REF, django], 'hook'),
+        *(
+            lambda broken=broken: check_scan(probe, [troubles, REF], f'hook+{broken}')
+            for broken in ('file', 'line', 'secret', 'file+line', 'line+secret')
+        ),
+        lambda: check_listing(probe, args.trees, rng, django),
+        lambda: check_listing(probe, args.trees * 2, rng, make=make_loops),
+    ]
+    home, passed = os.getcwd(), 0
+    for part in parts:
+        os.chdir(home)
+        try:
+            passed += part()
+        except Exception:
+            # The other parts can still tell something, but this one has checked nothing.
+            print('FAIL a part of this gate stopped early:')
+            traceback.print_exc(file=sys.stdout)
+        sys.stdout.flush()
     shutil.rmtree(troubles)
-    ok = check_listing(probe, args.trees, rng, django) and ok
-    ok = check_listing(probe, args.trees * 2, rng, make=make_loops) and ok
-    return 0 if ok else 1
+    print(f'{passed} of {len(parts)} parts passed')
+    return 0 if passed == len(parts) else 1
 
 
 if __name__ == '__main__':

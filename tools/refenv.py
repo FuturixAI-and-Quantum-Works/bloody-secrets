@@ -1,4 +1,5 @@
 """Where the Python reference lives, and the checks that it is the pinned one."""
+import fcntl
 import os
 import subprocess
 import sys
@@ -11,9 +12,26 @@ REF = Path(os.environ.get('DS_REF', ROOT.parent / 'detect-secrets')).resolve()
 CACHE = ROOT / '.cache'
 BUILD = ROOT / 'build'
 BLOOD = Path(os.environ.get('BLOOD', Path.home() / '.blood/bin/blood'))
+HELD = []
+
+
+def lock_cache() -> None:
+    """Waits until no other gate uses this cache. They share its files and `work`, where parity cases run."""
+    if HELD:
+        return
+    CACHE.mkdir(exist_ok=True)
+    held = open(CACHE / 'gate.lock', 'w')
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('waiting for another gate in this worktree', file=sys.stderr, flush=True)
+        fcntl.flock(held, fcntl.LOCK_EX)
+    HELD.append(held)
 
 
 def check_reference() -> None:
+    lock_cache()
+
     def git(*args: str) -> str:
         return subprocess.run(
             ['git', '-C', str(REF), *args], check=True, capture_output=True, text=True,
