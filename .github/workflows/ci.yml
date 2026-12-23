@@ -33,6 +33,7 @@ jobs:
       - run: tools/setup.sh
       - run: blood check
       - run: blood test
+      - run: tools/libc_gate.py
       - run: .venv-extras/bin/python tools/regex_gate.py
       - run: tools/parity.py --allow-missing --show
       - run: tools/parity.py --allow-missing --show --profile extras

@@ -2,7 +2,7 @@ namespace detect_secrets.cli
 
 test "--version prints the upstream version" {
     provide {
-        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
         std.sys.Tty.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks,
     } {
         assert run(.Main, .Plain, ["--version"])? == 0
@@ -12,7 +12,7 @@ test "--version prints the upstream version" {
 
 test "an unported command line is reported, not guessed at" {
     provide {
-        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
         std.sys.Tty.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks,
     } {
         assert run(.Main, .Plain, ["scan", "-n", "-f", "a.b"])? == NOT_PORTED

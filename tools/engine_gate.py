@@ -424,7 +424,8 @@ def check_damage(probe: Path, count: int, rng: random.Random) -> bool:
         want = subprocess.run(['git', '-C', str(top), 'ls-files'], capture_output=True)
         counts['read' if got.returncode == 0 else 'left to git'] += 1
         counts['git refuses'] += want.returncode != 0
-        if got.returncode != 3 and (got.returncode or want.returncode or got.stdout != want.stdout):
+        answer = os.fsencode(top) + b'\0' + (want.stdout if got.returncode == 0 else b'')
+        if got.returncode not in (0, 4) or got.stdout != answer or got.returncode == 0 and want.returncode:
             bad += 1
             if bad <= 5:
                 print(f'FAIL {data.hex()}: engine {got.returncode} {got.stdout}, git {want.returncode} {want.stdout} {want.stderr}')
@@ -516,19 +517,22 @@ def check_index(probe: Path, trees: int, rng: random.Random) -> bool:
                     continue
                 env = {**os.environ, **extra}
                 got = subprocess.run([probe, 'index', str(top)], cwd=base / 'top', env=env, capture_output=True)
-                want = subprocess.run(['git', '-C', str(top), 'ls-files'], cwd=base / 'top', env=env, capture_output=True)
-                # The engine always asks git for the top first, and stops if git refuses.
                 asked = subprocess.run(
                     ['git', '-C', str(top), 'rev-parse', '--show-toplevel'], cwd=base / 'top', env=env, capture_output=True,
                 )
-                if asked.returncode or os.fsdecode(asked.stdout).strip() != str(top):
-                    counts['another top or none'] += 1
-                    continue
-                counts['read' if got.returncode == 0 else 'left to git'] += 1
-                counts['quoted names'] += want.stdout.count(b'\n"') if got.returncode == 0 else 0
-                if got.returncode == 3 and not got.stdout and not got.stderr:
-                    counts['git refuses'] += want.returncode != 0
-                elif got.returncode or want.returncode or got.stdout != want.stdout:
+                found = os.fsdecode(asked.stdout).strip()
+                want = subprocess.run(['git', '-C', found or '/', 'ls-files'], cwd=base / 'top', env=env, capture_output=True)
+                counts[{0: 'read', 4: 'only the top'}.get(got.returncode, 'left to git')] += 1
+                counts['git refuses'] += (asked.returncode or want.returncode) != 0
+                if got.returncode == 0:
+                    counts['quoted names'] += want.stdout.count(b'\n"')
+                    same = not (asked.returncode or asked.stderr or want.returncode)
+                    same = same and got.stdout == os.fsencode(found) + b'\0' + want.stdout
+                elif got.returncode == 4:
+                    same = not (asked.returncode or asked.stderr) and got.stdout == os.fsencode(found) + b'\0'
+                else:
+                    same = got.returncode == 3 and not got.stdout and not got.stderr
+                if not same:
                     bad += 1
                     if bad <= 5:
                         print(f'FAIL {top} after {done}, {extra}: engine {got.returncode}, git {want.returncode} {want.stderr[:200]}')
