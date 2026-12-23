@@ -37,7 +37,7 @@ fn send(w: Wire, ca: str, ca_folder: bool) -> Option<Reply> needs { std.sys.Proc
         fail .NotPorted("curl failed with exit status $code; pass --no-verify to do without verification")
     }
     // Python takes status lines like `HTTP/1.9 200`, and curl doesn't show what it refused.
-    if code == 1 && head.is_empty() { fail not_ported("a server's reply starts in a way that curl doesn't accept") }
+    if code == 1 { fail not_ported("a server's reply starts in a way that curl doesn't accept") }
     if code == 8 { fail not_ported("a server's reply is too malformed for curl; pass --no-verify to do without verification") }
     if code == 56 && head.len() > MAX_HEAD { fail not_ported("a server's reply has a head too large for curl") }
     parse_reply(head, move body, code)?

@@ -553,12 +553,17 @@ def add_custom(job: dict, folder: Path, always: bool) -> None:
     if not always and rng.random() > 0.15:
         return
     options = []
-    for name in rng.choice([['simple'], ['verified'], ['several'], [], ['simple', 'verified']]):
+    for name in rng.choice([['simple'], ['verified'], ['several'], [], ['simple', 'verified'], ['inherits'], ['inherits', 'several']]):
         options += ['-p', str(SAMPLES / f'{name}.py')]
     for name in rng.sample(['by_secret', 'by_line', 'by_context', 'by_secret_context', 'type_error', 'by_all'], rng.choice([0, 1, 2]) if options else 1):
         options += ['-f', f'{SAMPLES}/acme_filters.py::{name}']
     job['argv'] += options
     job['custom'] = True
+    # Without third-party packages, so the port can't lean on any.
+    python = folder / 'python'
+    python.write_text('#!/bin/sh\nexec /usr/bin/python3 -S "$@"\n')
+    python.chmod(0o755)
+    job['env']['DETECT_SECRETS_PYTHON'] = str(python)
     # Python runs on both sides, so both can have the same order in their sets.
     job['env'].update(PYTHONHASHSEED='1', DS_TRACE=str(folder / 'trace'), PYTHONPATH=str(SAMPLES))
 
