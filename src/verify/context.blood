@@ -1,0 +1,165 @@
+/// The plugins' own patterns, and the ones they look around a secret with.
+namespace detect_secrets.verify
+
+/// Lines of context on each side.
+const AROUND: u64 = 5
+
+/// `get_code_snippet`.
+fn nearby(lines: detect_secrets.model.Lines, at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = if at > AROUND { at - AROUND } else { 0 }
+    for i in from..std.num.min(at + AROUND + 1, lines.len()) { out.push(readable(lines.line(i))) }
+    out
+}
+
+/// Each service's patterns, compiled when first needed.
+struct Patterns {
+    ready: Vec<Compiled>,
+    scratch: detect_secrets.pyre.Scratch,
+}
+
+struct Compiled {
+    service: Service,
+    /// Whether these look around the secret, not for it.
+    context: bool,
+    regexes: Vec<Pattern>,
+}
+
+struct Pattern {
+    regex: detect_secrets.pyre.Regex,
+    groups: bool,
+}
+
+fn new_patterns() -> Patterns { Patterns { ready: [], scratch: detect_secrets.pyre.Scratch.new() } }
+
+/// `analyze_string`: every match on the line in the original's order, repeats included.
+fn Patterns.matches(mut p: Patterns, service: Service, line: str) -> Vec<str> fails { Stop } {
+    let i = p.find(service, false)?
+    let out: Vec<str> = []
+    for k in 0..p.ready[i].regexes.len() { find_all(p.ready[i].regexes[k], line, mut p.scratch, mut out)? }
+    out
+}
+
+/// What the service's plugin finds near the secret, line by line.
+fn Patterns.around(mut p: Patterns, service: Service, near: Vec<str>) -> Vec<str> fails { Stop } {
+    let i = p.find(service, true)?
+    let out: Vec<str> = []
+    for line in near {
+        for k in 0..p.ready[i].regexes.len() { find_all(p.ready[i].regexes[k], line, mut p.scratch, mut out)? }
+    }
+    out
+}
+
+/// `regex.findall(line)`. No pattern here can match nothing.
+fn find_all(p: Pattern, line: str, mut scratch: detect_secrets.pyre.Scratch, mut out: Vec<str>) fails { Stop } {
+    let at: u64 = 0
+    try {
+        while true {
+            let .Some(found) = p.regex.captures(line, at, line.len(), mut scratch)? else { return }
+            let .Some(whole) = found[0] else { return }
+            if !p.groups {
+                out.push(text_at(line, whole))
+            } else {
+                for g in 1..found.len() { if found[g] is .Some(span) { out.push(text_at(line, span)); break } }
+            }
+            at = whole.hi.to_u64()
+        }
+    } catch {
+        detect_secrets.pyre.OutOfSteps {} => fail not_ported("a pattern took too many steps on one line")
+    }
+}
+
+fn Patterns.find(mut p: Patterns, service: Service, context: bool) -> u64 fails { Stop } {
+    if p.ready.find_index({ c => c.service == service && c.context == context }) is .Some(i) { return i }
+    let regexes: Vec<Pattern> = []
+    for s in if context { context_sources(service) } else { sources(service) } {
+        let regex = try { detect_secrets.pyre.Regex.compile(s.pattern, s.fold)? } catch {
+            detect_secrets.pyre.Refused { why, .. } => fail .NotPorted("a built-in pattern was refused: $why")
+        }
+        regexes.push(Pattern { regex, groups: s.groups })
+    }
+    p.ready.push(Compiled { service, context, regexes })
+    p.ready.len() - 1
+}
+
+struct Source {
+    pattern: str,
+    fold: bool,
+    groups: bool,
+}
+
+fn plain(pattern: str) -> Source { Source { pattern: pattern.clone(), fold: false, groups: false } }
+
+fn folded(pattern: str) -> Source { Source { pattern: pattern.clone(), fold: true, groups: true } }
+
+/// `build_assignment_regex`.
+fn assignment(prefix: str, keyword: str, secret: str) -> Source {
+    let quote = "(?:\"|'|)"
+    folded("(?:(?<=\\W)|(?<=^))(?:\\[|)$quote$prefix(?:_|-|)$keyword$quote(?:\\]|)(?: *)(?:=|:|:=|=>| +|::)(?: *)$quote$secret$quote")
+}
+
+const KEY_OR_PASS: str = "(?:key|pwd|password|pass|token)"
+const CLOUDANT: str = "(?:cloudant|cl|clou)"
+const COS_PREFIX: str = "(?:(?:ibm)?[-_]?cos[-_]?(?:hmac)?|)"
+const SOFTLAYER: str = "(?:softlayer|sl)(?:_|-|)(?:api|)"
+
+/// The plugin's `denylist`.
+fn sources(service: Service) -> Vec<Source> {
+    match service {
+        .Aws => [
+            plain("(?:A3T[A-Z0-9]|ABIA|ACCA|AKIA|ASIA)[0-9A-Z]{16}"),
+            folded("aws.{0,20}?(?:key|pwd|pw|password|pass|token).{0,20}?['\"]([0-9a-zA-Z/+]{40})['\"]"),
+        ],
+        .Cloudant => [
+            assignment(CLOUDANT, "(?:api|)(?:key|pwd|pw|password|pass|token)", "([0-9a-f]{64})"),
+            assignment(CLOUDANT, "(?:api|)(?:key|pwd|pw|password|pass|token)", "([a-z]{24})"),
+            folded("(?:https?\\:\\/\\/)[\\w\\-]+\\:([0-9a-f]{64})\\@[\\w\\-]+\\.cloudant\\.com"),
+            folded("(?:https?\\:\\/\\/)[\\w\\-]+\\:([a-z]{24})\\@[\\w\\-]+\\.cloudant\\.com"),
+        ],
+        .IbmIam => [assignment(
+            "(?:ibm(?:_|-|)cloud(?:_|-|)iam|cloud(?:_|-|)iam|ibm(?:_|-|)cloud|ibm(?:_|-|)iam|ibm|iam|cloud|)(?:_|-|)(?:api|)",
+            KEY_OR_PASS, "([a-zA-Z0-9_\\-]{44}(?![a-zA-Z0-9_\\-]))",
+        )],
+        .IbmCos => [assignment(COS_PREFIX, "(?:secret[-_]?(?:access)?[-_]?key)", "([a-f0-9]{48}(?![a-f0-9]))")],
+        .Mailchimp => [plain("[0-9a-z]{32}-us[0-9]{1,2}")],
+        .Slack => [
+            Source { pattern: "xox(?:a|b|p|o|s|r)-(?:\\d+-)+[a-z0-9]+", fold: true, groups: false },
+            Source {
+                pattern: "https://hooks\\.slack\\.com/services/T[a-zA-Z0-9_]+/B[a-zA-Z0-9_]+/[a-zA-Z0-9_]+", fold: true, groups: false,
+            },
+        ],
+        .Softlayer => [
+            assignment(SOFTLAYER, KEY_OR_PASS, "([a-z0-9]{64})"),
+            folded("(?:http|https)://api.softlayer.com/soap/(?:v3|v3.1)/([a-z0-9]{64})"),
+        ],
+        .Stripe => [plain("(?:r|s)k_live_[0-9a-zA-Z]{24}")],
+        .Telegram => [plain("^\\d{8,10}:[0-9A-Za-z_-]{35}$$")],
+    }
+}
+
+/// What `verify` looks for around the secret.
+fn context_sources(service: Service) -> Vec<Source> {
+    match service {
+        // `get_secret_access_keys`, with its back reference to the opening quote written out.
+        .Aws => {
+            let key = "([a-zA-Z0-9+/=]{40})"
+            [Source { pattern: "(?:=|,|\\() *(?:'$key'|\"$key\"|$key)(?:\\))?", fold: false, groups: true }]
+        }
+        // `find_account`.
+        .Cloudant => [
+            assignment(
+                CLOUDANT,
+                "(?:hostname|host|username|id|user|userid|user-id|user-name|name|user_id|user_name|uname|account)",
+                "(\\w[\\w\\-]*)",
+            ),
+            folded("(?:https?\\:\\/\\/)(?:[\\w\\-:%]*\\@)?(\\w[\\w\\-]*)\\.cloudant\\.com"),
+        ],
+        // `find_access_key_id`.
+        .IbmCos => [assignment(COS_PREFIX, "(?:access[-_]?(?:key)?[-_]?(?:id)?|key[-_]?id)", "([a-f0-9]{32})")],
+        // `find_username`.
+        .Softlayer => [assignment(
+            SOFTLAYER, "(?:username|id|user|userid|user-id|user-name|name|user_id|user_name|uname)", "(\\w(?:\\w|_|@|\\.|-)+)",
+        )],
+        _ => [],
+    }
+}

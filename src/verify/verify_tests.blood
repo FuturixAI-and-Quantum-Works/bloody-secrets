@@ -1,0 +1,98 @@
+namespace detect_secrets.verify
+
+fn times(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+// 2020-02-29 23:59:59. The signatures come from the original.
+const LEAP_DAY: i64 = 1583020799
+
+test "AWS requests are signed like the original's" {
+    let q = Question { service: .Aws, secret: "AKIA${times("Q7", 8)}", other: times("a/B+", 10) }
+    let r = q.request(LEAP_DAY)
+    assert r.post && r.url == "https://sts.amazonaws.com" && r.body == "Action=GetCallerIdentity&Version=2011-06-15"
+    assert std.bytes.eq(r.headers[1].value, "20200229T235959Z")
+    let want = "AWS4-HMAC-SHA256 Credential=${q.secret}/20200229/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, "
+    assert std.bytes.eq(r.headers[2].value, "${want}Signature=a8ce21cb89b6f98dbd49d9789bf5e9e934f923531c250d47d64f232bfff66137")
+}
+
+test "IBM COS requests are signed like the original's" {
+    let q = Question { service: .IbmCos, secret: times("1b", 24), other: times("0a", 16) }
+    let r = q.request(LEAP_DAY)
+    let want = "AWS4-HMAC-SHA256 Credential=${q.other}/20200229/us-standard/s3/aws4_request, SignedHeaders=host;x-amz-date, "
+    assert !r.post && std.bytes.eq(r.headers[1].value, "${want}Signature=2aac0a804ae0bf7fca12a24a8398d67698846529f979928e57fb02de536cf567")
+}
+
+test "URLs join and quote like urllib and requests" {
+    assert join_url("https://a.test/x/y?q", "../up")? == "https://a.test/up"
+    assert join_url("https://a.test/x/y?q", "?z=1")? == "https://a.test/x/y?z=1"
+    assert join_url("https://a.test", "b;c")? == "https://a.test/b;c"
+    assert join_url("https://a.test/x/", ".//a/../b/./c")? == "https://a.test/x/b/c"
+    assert requote("https://a.test/a b\"c\\d") == "https://a.test/a%20b%22c%5Cd"
+    assert requote("https://a.test/%7Euser/%zz/%41") == "https://a.test/%257Euser/%25zz/%2541"
+    assert requote("https://a.test/%7Euser/%41") == "https://a.test/~user/A"
+}
+
+fn reply(status: u32, body: [u8]) -> Reply { Reply { status, headers: [], body: body.to_vec(), whole: true } }
+
+fn verdict(service: Service, secret: str, status: u32, body: str) -> Option<Verdict> fails { Stop } {
+    Question { service, secret: secret.clone(), other: "" }.judge(.Reply(reply(status, body)))?
+}
+
+test "answers mean what the plugins make of them" {
+    assert verdict(.Aws, "", 500, "")? == .Some(.Confirmed) && verdict(.Aws, "", 403, "")? == .None
+    assert verdict(.Telegram, "", 500, "")? == .Some(.Refuted) && verdict(.Telegram, "", 200, "")? == .Some(.Confirmed)
+    assert verdict(.Stripe, "rk_live", 401, "")? == .Some(.Unknown) && verdict(.Stripe, "sk_live", 401, "")? == .Some(.Refuted)
+    assert verdict(.Slack, "xoxb", 500, "{\"ok\": true}")? == .Some(.Confirmed)
+    assert verdict(.Slack, "xoxb", 200, "{\"ok\": false}")? == .Some(.Refuted)
+    assert verdict(.Slack, "xoxb", 200, "<html>")? == .Some(.Unknown)
+    assert (try verdict(.Slack, "xoxb", 200, "{}")) is .Err(_)
+    assert verdict(.Slack, HOOK, 400, "no_text")? == .Some(.Confirmed)
+    assert Question { service: .Aws, secret: "", other: "" }.judge(.Broken)? == .Some(.Unknown)
+}
+
+test "values can't break out of curl's configuration" {
+    let c = std.bytes.Bytes.new()
+    option(mut c, "url", "a\"\nproxy = \"b\\\r\t")
+    assert std.bytes.eq(c, "url = \"a\\\"\\nproxy = \\\"b\\\\\\r\\t\"\n")
+}
+
+test "a chunked body ends where Python's does" {
+    let r = reply(200, "3;x=1\r\nabc\r\n2\r\nde\r\n0\r\n")
+    r.join_chunks()
+    assert r.whole && std.bytes.eq(r.body, "abcde")
+    let cut = reply(200, "3\r\nabc\r\n5\r\nde")
+    cut.join_chunks()
+    assert !cut.whole && std.bytes.eq(cut.body, "abc")
+}
+
+test ".netrc entries are found by host, or by default" {
+    let entries = parse_netrc("# x\nmachine a.test login \"m e\" # y\npassword p\\\"w\nmacdef m\n junk\n\ndefault login d password e\n")
+    let .Some(logins) = entries else { fail not_ported("no entries") }
+    let env = Environment { proxies: [], no_proxy: "", bypass: "", ca: "", logins }
+    let .Some(a) = env.login_for("a.test:443") else { fail not_ported("no login") }
+    assert a.user == "m e" && a.password == "p\"w"
+    let .Some(d) = env.login_for("b.test") else { fail not_ported("no default") }
+    assert d.user == "d"
+    assert parse_netrc("machine a.test oops\n") is .None
+}
+
+test "the exceptions to a proxy match by the end of the name or by network" {
+    let env = Environment { proxies: [], no_proxy: "stripe.com, 10.0.0.0/8", bypass: ".slack.com", ca: "", logins: [] }
+    assert env.bypasses(parse_url("https://api.stripe.com/")?)? && env.bypasses(parse_url("https://xstripe.com/")?)?
+    assert env.bypasses(parse_url("http://10.1.2.3/")?)? && !env.bypasses(parse_url("http://11.1.2.3/")?)?
+    assert env.bypasses(parse_url("https://slack.com/")?)? && !env.bypasses(parse_url("https://xslack.com/")?)?
+}
+
+test "cookies keep the order of Python's tables, and a secure one stays off http" {
+    let u = parse_url("https://a.test/x/y")?
+    let jar: Vec<Cookie> = []
+    for text in ["a=1; Domain=a.test", "b=2", "c=3; Domain=a.test; Secure"] { store_cookie(mut jar, text, "a.test", u, 0, true)? }
+    store_cookie(mut jar, "a=; Domain=a.test; Max-Age=0", "a.test", u, 0, false)?
+    settle(mut jar)
+    assert jar.len() == 2
+    assert std.bytes.eq(cookie_header(jar, "a.test", parse_url("https://a.test/x/")?, 0), "c=3; b=2")
+    assert std.bytes.eq(cookie_header(jar, "a.test", parse_url("http://a.test/x/")?, 0), "b=2")
+}

@@ -1,0 +1,204 @@
+/// Sends one request with the system's `curl`. The only file here that reaches the network.
+///
+/// Everything secret goes in through standard input, because other users can read arguments.
+namespace detect_secrets.verify
+
+/// The reply, or `.None` if there was none: no connection, no trust in the certificate, or something that
+/// isn't HTTP. `ca` is a file, or a directory if `ca_folder` says so, or `""`.
+fn send(w: Wire, ca: str, ca_folder: bool) -> Option<Reply> needs { std.sys.Process } fails { Stop } {
+    let config = config_of(w, ca, ca_folder)?
+    let body = std.bytes.Bytes.new()
+    let head = std.bytes.Bytes.new()
+    let status = try { run(config, mut body, mut head)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail not_ported("verifying secrets needs the curl program, which isn't installed; install it or pass --no-verify")
+        std.sys.IoError { .. } => fail not_ported("curl could not be run; pass --no-verify to do without verification")
+    }
+    let .Code(code) = status else { fail not_ported("curl was stopped by a signal") }
+    // Its own trouble says nothing about the secret: bad options, a missing feature, no memory.
+    if code == 2 || code == 4 || code == 26 || code == 27 || code == 43 || code == 48 {
+        fail .NotPorted("curl failed with exit status $code; pass --no-verify to do without verification")
+    }
+    if code == 8 { fail not_ported("a server's reply is too malformed for curl; pass --no-verify to do without verification") }
+    if code == 56 && head.len() > MAX_HEAD { fail not_ported("a server's reply has a head too large for curl") }
+    parse_reply(head, move body, code)?
+}
+
+fn run(config: [u8], mut body: std.bytes.Bytes, mut head: std.bytes.Bytes) -> std.sys.Exit
+needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("curl")
+    // The first option keeps the user's own `.curlrc` out.
+    command.args = ["--disable", "--config", "-"]
+    let options = std.sys.SpawnOptions.piped()
+    // Ctrl-C has to reach it too.
+    options.own_group = false
+    let child = std.sys.spawn_io(command, options)?
+    let trouble: Option<std.sys.IoError> = .None
+    let told = try {
+        child.write_all(config)?
+        true
+    } catch {
+        // It stopped reading, and its exit status says why.
+        std.sys.IoError { kind: .BrokenPipe, .. } => false
+        e => {
+            trouble = .Some(e)
+            false
+        }
+    }
+    child.close_stdin()
+    try {
+        while child.read_stdout_some(mut body)? > 0 {}
+        while child.read_stderr_some(mut head)? > 0 {}
+    } catch { e => { trouble = .Some(e) } }
+    if trouble is .Some(e) {
+        child.abort()
+        fail e.clone()
+    }
+    let status = child.wait()?
+    if !told && status == .Code(0) { fail std.sys.io(.BrokenPipe, "curl") }
+    status
+}
+
+fn config_of(w: Wire, ca: str, ca_folder: bool) -> std.bytes.Bytes fails { Stop } {
+    let c = std.bytes.Bytes.new()
+    // Without these, curl would rewrite the URL, or read more from it than `requests` does.
+    for flag in ["silent", "globoff", "path-as-is", "raw", "http1.1", "suppress-connect-headers"] {
+        c.push_str(flag)
+        c.push_byte('\n')
+    }
+    option(mut c, "proto", "=http,https")
+    // In effect never, like the original. The default is five minutes.
+    option(mut c, "connect-timeout", "1000000")
+    option(mut c, "dump-header", "/dev/stderr")
+    option(mut c, "url", w.url)
+    // An empty value keeps curl from looking at the environment, which has been done already.
+    option(mut c, "noproxy", "")
+    option(mut c, "proxy", w.proxy)
+    if w.proxy_login is .Some(login) && login.user.len() > 0 {
+        option(mut c, "proxy-header", "Proxy-Authorization: ${login.basic()?}")
+    }
+    if ca.len() > 0 {
+        let .Some(path) = detect_secrets.pystr.to_os(ca) else { fail crash("UnicodeEncodeError: the name of the CA bundle") }
+        option(mut c, if ca_folder { "capath" } else { "cacert" }, path)
+        // Otherwise the system's own certificates stay trusted as well.
+        if !ca_folder { option(mut c, "capath", "/dev/null") }
+        if w.proxy.starts_with("https") { option(mut c, if ca_folder { "proxy-capath" } else { "proxy-cacert" }, path) }
+    }
+    // curl adds this one on its own.
+    option(mut c, "header", "Proxy-Connection:")
+    for h in w.headers {
+        let line = std.bytes.Bytes.new()
+        line.push_str(h.name)
+        line.push_str(": ")
+        line.push_bytes(h.value)
+        option(mut c, "header", line)
+    }
+    if w.post { option(mut c, "request", "POST") }
+    // Never `data`, which reads a file if the text starts with `@`.
+    if w.body.len() > 0 { option(mut c, "data-raw", w.body) } else if w.post { option(mut c, "data-raw", "") }
+    c
+}
+
+/// `name = "value"`, with the escapes that curl's configuration files have.
+fn option(mut c: std.bytes.Bytes, name: str, value: [u8]) {
+    c.push_str(name)
+    c.push_str(" = \"")
+    for b in value {
+        match b {
+            '"' => c.push_str("\\\""),
+            '\\' => c.push_str("\\\\"),
+            '\n' => c.push_str("\\n"),
+            '\r' => c.push_str("\\r"),
+            '\t' => c.push_str("\\t"),
+            _ => c.push_byte(b),
+        }
+    }
+    c.push_str("\"\n")
+}
+
+/// `CURLE_PARTIAL_FILE`: the connection closed too early.
+const PARTIAL: u8 = 18
+
+/// curl gives up on heads of 300 KB. Python has no such limit.
+const MAX_HEAD: u64 = 200_000
+
+/// Python's limits on a reply's head.
+const MAX_LINE: u64 = 65536
+const MAX_HEADERS: u64 = 99
+
+/// Reads the header blocks curl wrote. The first that isn't `100 Continue` counts: Python takes even
+/// `103 Early Hints` for the final answer.
+fn parse_reply(head: [u8], move body: std.bytes.Bytes, code: u8) -> Option<Reply> fails { Stop } {
+    let at: u64 = 0
+    while at < head.len() {
+        let headers: Vec<Header> = []
+        let status: u32 = 0
+        let count: u64 = 0
+        let first = true
+        let closed = false
+        while at < head.len() {
+            let end = std.bytes.find_byte(head, at, head.len(), '\n')
+            if end + 1 - at > MAX_LINE { return .None }
+            let line = head[at..(if end > at && head[end - 1] == '\r' { end - 1 } else { end })]
+            at = std.num.min(end + 1, head.len())
+            if line.is_empty() {
+                closed = true
+                break
+            }
+            if first {
+                first = false
+                let .Some(given) = status_of(line) else { return .None }
+                status = given
+                continue
+            }
+            count += 1
+            if status != 100 && count > MAX_HEADERS { return .None }
+            if (line[0] == ' ' || line[0] == '\t') && headers.len() > 0 {
+                let last = headers.len() - 1
+                add(mut headers[last].value, "\r\n")
+                add(mut headers[last].value, line)
+                continue
+            }
+            let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+            if colon == 0 { continue }
+            // Python takes the rest of the head for the body here, and curl doesn't.
+            if colon == line.len() || !is_header_name(line[0..colon]) || std.bytes.find_byte(line, 0, line.len(), '\r') < line.len() {
+                fail not_ported("a server sent a malformed header")
+            }
+            headers.push(Header {
+                name: std.text.from_utf8_lossy(line[0..colon]), value: detect_secrets.pytext.strip(line[colon + 1..line.len()]).to_vec(),
+            })
+        }
+        if status == 100 { continue }
+        let reply = Reply { status, headers, body: move body.into_vec(), whole: code == 0 }
+        if status < 200 {
+            reply.body = []
+            reply.whole = true
+            return .Some(reply)
+        }
+        let .Some(length) = reply.length()? else { return .None }
+        if !closed { reply.whole = length == 0 }
+        // curl took this for a chunked body, and Python reads until the connection closes.
+        if code == PARTIAL && reply.header("transfer-encoding").is_some() { reply.whole = true }
+        if reply.is_chunked() { reply.join_chunks() }
+        return .Some(reply)
+    }
+    .None
+}
+
+/// `_read_status`, or `.None` for a `BadStatusLine`.
+fn status_of(line: [u8]) -> Option<u32> {
+    if !line.starts_with("HTTP/1.") { return .None }
+    let space = std.bytes.find_byte(line, 0, line.len(), ' ')
+    if space + 4 > line.len() || (space + 4 < line.len() && line[space + 4] != ' ') { return .None }
+    let status: u32 = 0
+    for c in line[space + 1..space + 4] {
+        if !is_digit(c) { return .None }
+        status = status * 10 + (c - '0').to_u32()
+    }
+    if status < 100 { .None } else { .Some(status) }
+}
+
+fn is_header_name(s: [u8]) -> bool {
+    for c in s { if c <= ' ' || c > '~' { return false } }
+    true
+}

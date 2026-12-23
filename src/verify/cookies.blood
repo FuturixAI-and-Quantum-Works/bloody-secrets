@@ -1,0 +1,227 @@
+/// Cookies between the redirects of one request, by the rules of Python's `http.cookiejar`.
+namespace detect_secrets.verify
+
+struct Cookie {
+    name: str,
+    /// `.None` for a cookie without `=`.
+    value: Option<str>,
+    domain: str,
+    path: str,
+    secure: bool,
+    /// In seconds since 1970; `.None` if it lasts as long as the session.
+    expires: Option<i64>,
+    /// Removed, but its domain and path keep their place until the next `settle`.
+    gone: bool = false,
+}
+
+/// The host that cookies are matched with. A plugin's own `Host` header wins, even after a redirect.
+fn Exchange.cookie_host(x: Exchange, u: Url) -> str {
+    let netloc = if find_header(x.headers, "Host") is .Some(i) {
+        std.text.from_utf8_lossy(x.headers[i].value)
+    } else { u.netloc.clone() }
+    let end = netloc.len()
+    while end > 0 && is_digit(netloc.byte(end - 1)) { end -= 1 }
+    if end > 0 && end < netloc.len() && netloc.byte(end - 1) == ':' { netloc = part(netloc, 0, end - 1) }
+    ascii_lower(netloc)
+}
+
+/// `request_path`.
+fn cookie_path(u: Url) -> str {
+    let path = u.path.clone()
+    if u.params.len() > 0 { path = "$path;${u.params}" }
+    path = quote(path, "%/;:@&=+$$,!~*'()")
+    if path.starts_with("/") { path } else { "/$path" }
+}
+
+/// Follows `parse_ns_headers` and `_cookie_from_cookie_tuple` for one `Set-Cookie` header.
+/// Removes what it expires, or if `storing`, stores it.
+fn store_cookie(mut jar: Vec<Cookie>, text: [u8], host: str, u: Url, now: i64, storing: bool) fails { Stop } {
+    let raw = latin1(text)
+    let name = ""
+    let value: Option<str> = .None
+    let domain: Option<str> = .None
+    let path: Option<str> = .None
+    let expires: Option<i64> = .None
+    let max_age = false
+    let secure: Option<bool> = .None
+    let version: Option<i64> = .None
+    let first = true
+    for item in raw.split(";") {
+        let trimmed = std.text.from_utf8_lossy(detect_secrets.pytext.strip(item))
+        let eq = find_byte(trimmed, 0, '=')
+        let key = trim(trimmed[0..eq ?? trimmed.len()])
+        let val: Option<str> = .None
+        if eq is .Some(i) { val = .Some(trim(trimmed[i + 1..trimmed.len()])) }
+        if first {
+            if key.is_empty() { return }
+            first = false
+            name = key
+            value = val
+            continue
+        }
+        // The first of each attribute counts. One without its value spoils the cookie.
+        match ascii_lower(key) {
+            "domain" => if domain.is_none() {
+                let .Some(d) = val else { return }
+                domain = .Some(ascii_lower(d))
+            },
+            "path" => if path.is_none() {
+                let .Some(p) = val else { return }
+                path = .Some(p)
+            },
+            "secure" => if secure.is_none() { secure = .Some(!(val is .Some(v) && v.is_empty())) },
+            "expires" => if !max_age && expires.is_none() && val is .Some(v) { expires = http_date(unquoted(v), now) },
+            "max-age" => {
+                let .Some(v) = val else { return }
+                let .Some(n) = whole_number(v) else { return }
+                // The last one counts, also over an earlier `Expires`.
+                expires = .Some(now + n)
+                max_age = true
+            }
+            "version" => if version.is_none() {
+                let .Some(v) = val else { return }
+                let .Some(n) = whole_number(unquoted(v)) else { return }
+                version = .Some(n)
+            },
+            "port" => fail not_ported("a cookie for certain ports"),
+            _ => {}
+        }
+    }
+    let plain = (version ?? 0) == 0
+    let effective = if host.contains(".") { host.clone() } else { "$host.local" }
+    let place = cookie_path(u)
+    let where_ = if path is .Some(p) && p.len() > 0 { quote(p, "%/;:@&=+$$,!~*'()") } else {
+        let cut: u64 = 0
+        for i in 0..place.len() { if place.byte(i) == '/' { cut = i } }
+        if !plain { cut += 1 }
+        if cut == 0 { "/" } else { part(place, 0, cut) }
+    }
+    let target = effective.clone()
+    if domain is .Some(d) {
+        target = if d.starts_with(".") { d.clone() } else { ".$d" }
+    }
+    if domain.is_some() {
+        let bare = part(target, 1, target.len())
+        if !bare.contains(".") && !effective.ends_with(".local") { return }
+        if !effective.ends_with(target) && !effective.ends_with("$bare.local") && !".$effective".ends_with(target) { return }
+    }
+    if !plain && version != .Some(1) { return }
+    if expires is .Some(at) && at <= now {
+        // At this point Python still turns down cookies with a version.
+        if !storing && plain && find_cookie(jar, target, where_, name) is .Some(i) { jar[i].gone = true }
+        return
+    }
+    if !storing { return }
+    // `requests` drops the backslashes in a quoted value.
+    if value is .Some(v) && v.len() > 1 && v.starts_with("\"") && v.ends_with("\"") { value = .Some(v.replace("\\\"", "")) }
+    let cookie = Cookie { name: name.clone(), value, domain: target.clone(), path: where_.clone(), secure: secure ?? false, expires }
+    match find_cookie(jar, target, where_, name) {
+        .Some(i) => jar[i] = cookie,
+        .None => jar.push(cookie),
+    }
+}
+
+fn find_cookie(jar: Vec<Cookie>, domain: str, path: str, name: str) -> Option<u64> {
+    jar.find_index({ c => !c.gone && c.domain == domain && c.path == path && c.name == name })
+}
+
+/// Brings the cookies in the order of Python, which keeps them by domain, then path, then name, and
+/// copies them for every request.
+fn settle(mut jar: Vec<Cookie>) {
+    let order: Vec<u64> = []
+    for i in 0..jar.len() {
+        for j in i..jar.len() {
+            if order.contains(j) || jar[j].domain != jar[i].domain { continue }
+            for k in j..jar.len() {
+                if !order.contains(k) && jar[k].domain == jar[j].domain && jar[k].path == jar[j].path { order.push(k) }
+            }
+        }
+    }
+    let out: Vec<Cookie> = []
+    for i in order { if !jar[i].gone { out.push(jar[i].clone()) } }
+    jar = out
+}
+
+fn trim(s: str) -> str { std.text.from_utf8_lossy(detect_secrets.pytext.strip(s)) }
+
+fn unquoted(s: str) -> str {
+    let out = s.clone()
+    if out.starts_with("\"") { out = part(out, 1, out.len()) }
+    if out.ends_with("\"") { out = part(out, 0, out.len() - 1) }
+    out
+}
+
+fn latin1(s: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for c in s { let _ = out.push_scalar(c.to_u32()) }
+    std.text.from_utf8_lossy(out)
+}
+
+fn whole_number(s: str) -> Option<i64> {
+    let from: u64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
+    if s.len() == from || s.len() > 15 { return .None }
+    let n: i64 = 0
+    for i in from..s.len() { if is_digit(s.byte(i)) { n = n * 10 + (s.byte(i) - '0').to_i64() } else { return .None } }
+    .Some(if s.starts_with("-") { -n } else { n })
+}
+
+const MONTHS: str = "janfebmaraprmayjunjulaugsepoctnovdec"
+
+/// `http2time` for `Wed, 09 Feb 1994 22:23:32 GMT` and `Wednesday, 09-Feb-94 22:23:32 GMT`. A date in
+/// another form counts as none.
+fn http_date(text: str, now: i64) -> Option<i64> {
+    let words: Vec<str> = []
+    let from = if find_byte(text, 0, ',') is .Some(i) { i + 1 } else { 0 }
+    for w in part(text, from, text.len()).replace("-", " ").split(" ") { if w.len() > 0 { words.push(w.clone()) } }
+    if words.len() < 4 { return .None }
+    let at = std.bytes.find(MONTHS, 0, MONTHS.len(), ascii_lower(words[1]))
+    if words[1].len() != 3 || at == MONTHS.len() || at % 3 != 0 { return .None }
+    let .Some(day) = whole_number(words[0]) else { return .None }
+    let .Some(year) = whole_number(words[2]) else { return .None }
+    if year < 100 {
+        // The century that comes closest to now.
+        let this = std.time.utc(std.time.Timestamp { ns: now * 1_000_000_000 }).date.year.to_i64()
+        let ahead = this % 100 - year
+        year += this - this % 100
+        if ahead > 50 { year += 100 } else if ahead < -50 { year -= 100 }
+    }
+    let clock: Vec<i64> = []
+    for c in words[3].split(":") {
+        let .Some(n) = whole_number(c) else { return .None }
+        clock.push(n)
+    }
+    if clock.len() != 3 || day < 1 || day > 31 || year < 1970 || year > 9999 { return .None }
+    // Days since 1970 of a year that starts in March.
+    let month = (at / 3).to_i64() + 1
+    let y = if month <= 2 { year - 1 } else { year }
+    let m = if month > 2 { month - 3 } else { month + 9 }
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719468
+    .Some(days * 86400 + clock[0] * 3600 + clock[1] * 60 + clock[2])
+}
+
+/// The `Cookie` header for a request, or nothing.
+fn cookie_header(jar: Vec<Cookie>, host: str, u: Url, now: i64) -> Vec<u8> {
+    let effective = if host.contains(".") { host.clone() } else { "$host.local" }
+    let path = cookie_path(u)
+    // The longest path goes first.
+    let order: Vec<u64> = []
+    for i in 0..jar.len() { order.push(i) }
+    order.sort_by { (a: u64, b: u64) -> Ordering => jar[b].path.len().cmp(jar[a].path.len()) }
+    let out = std.bytes.Bytes.new()
+    for i in order {
+        let c = jar[i]
+        let dotted = if c.domain.starts_with(".") { c.domain.clone() } else { ".${c.domain}" }
+        if !".$effective".ends_with(dotted) || (c.secure && u.scheme != "https") { continue }
+        if c.expires is .Some(at) && at <= now { continue }
+        let inside = path == c.path || (path.starts_with(c.path)
+            && (c.path.ends_with("/") || (path.len() > c.path.len() && path.byte(c.path.len()) == '/')))
+        if !inside { continue }
+        if out.len() > 0 { out.push_str("; ") }
+        for ch in c.name.chars() { out.push_byte(ch.to_u8()) }
+        if c.value is .Some(v) {
+            out.push_byte('=')
+            for ch in v.chars() { out.push_byte(ch.to_u8()) }
+        }
+    }
+    out.into_vec()
+}

@@ -1,0 +1,178 @@
+/// What each plugin asks its service, and what the answer means. Nothing here does I/O.
+namespace detect_secrets.verify
+
+/// The plugins with a `verify` method of their own.
+@derive(Copy, Eq)
+enum Service { Aws, Cloudant, IbmIam, IbmCos, Mailchimp, Slack, Softlayer, Stripe, Telegram }
+
+fn service_of(class_name: str) -> Option<Service> {
+    match class_name {
+        "AWSKeyDetector" => .Some(.Aws),
+        "CloudantDetector" => .Some(.Cloudant),
+        "IbmCloudIamDetector" => .Some(.IbmIam),
+        "IbmCosHmacDetector" => .Some(.IbmCos),
+        "MailchimpDetector" => .Some(.Mailchimp),
+        "SlackDetector" => .Some(.Slack),
+        "SoftlayerDetector" => .Some(.Softlayer),
+        "StripeDetector" => .Some(.Stripe),
+        "TelegramBotTokenDetector" => .Some(.Telegram),
+        _ => .None,
+    }
+}
+
+/// One request to make. The next one is only made if this doesn't settle it.
+struct Question {
+    service: Service,
+    secret: str,
+    /// What the context added: AWS's secret key, IBM COS's key ID, or an account or user name.
+    other: str,
+}
+
+/// Fills `questions`, or says what the original knows without asking anybody. `near` is what surrounds the
+/// secret. Without it, plugins that need it fail, and the caller takes that for `.Unknown`.
+fn Patterns.plan(
+    mut p: Patterns, service: Service, secret: str, near: Option<Vec<str>>, mut questions: Vec<Question>,
+) -> Option<Verdict> fails { Stop } {
+    match service {
+        .Aws | .Cloudant | .IbmCos | .Softlayer => {
+            let .Some(lines) = near else { return .Some(.Unknown) }
+            // Only a key ID can be asked about, together with a secret key from nearby.
+            if service == .Aws && !starts_with_key_id(secret) { return .Some(.Unknown) }
+            let others = p.around(service, lines)?
+            if others.is_empty() { return .Some(.Unknown) }
+            for other in others {
+                questions.push(Question { service, secret: secret.clone(), other: other.clone() })
+                // These two never get to the second account they find.
+                if service == .Cloudant || service == .Softlayer { break }
+            }
+        }
+        _ => questions.push(Question { service, secret: secret.clone(), other: "" }),
+    }
+    .None
+}
+
+/// `denylist[0].match(secret)`: `(?:A3T[A-Z0-9]|ABIA|ACCA|AKIA|ASIA)[0-9A-Z]{16}`.
+fn starts_with_key_id(secret: str) -> bool {
+    let s: [u8] = secret
+    if s.len() < 20 { return false }
+    for c in s[3..20] { if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')) { return false } }
+    s.starts_with("A3T") || s.starts_with("ABIA") || s.starts_with("ACCA") || s.starts_with("AKIA") || s.starts_with("ASIA")
+}
+
+/// A request as a plugin hands it to `requests`.
+struct Request {
+    post: bool = false,
+    url: str,
+    headers: Vec<Header> = [],
+    /// Empty for none.
+    body: str = "",
+    content_type: str = "",
+    /// `auth=(user, password)`.
+    auth: Option<Login> = .None,
+}
+
+const STS_HOST: str = "sts.amazonaws.com"
+const STS_BODY: str = "Action=GetCallerIdentity&Version=2011-06-15"
+const COS_HOST: str = "s3.us.cloud-object-storage.appdomain.cloud"
+const FORM: str = "application/x-www-form-urlencoded"
+const HOOK: str = "https://hooks.slack.com/services/T"
+
+/// `now` is in seconds since 1970 and only used in signatures.
+fn Question.request(q: Question, now: i64) -> Request {
+    match q.service {
+        .Aws => {
+            let what = Signing {
+                method: "POST", host: STS_HOST, payload: STS_BODY, area: "us-east-1", product: "sts", key_id: q.secret.clone(),
+                secret: q.other.clone(),
+            }
+            let signed = what.sign(now)
+            Request {
+                post: true, url: "https://sts.amazonaws.com", body: STS_BODY, content_type: FORM,
+                headers: [header("Host", STS_HOST), header("X-Amz-Date", signed.date), header("Authorization", signed.authorization)],
+            }
+        }
+        .IbmCos => {
+            let what = Signing {
+                method: "GET", host: COS_HOST, payload: "", area: "us-standard", product: "s3", key_id: q.other.clone(),
+                secret: q.secret.clone(),
+            }
+            let signed = what.sign(now)
+            Request {
+                url: "https://s3.us.cloud-object-storage.appdomain.cloud//",
+                headers: [header("x-amz-date", signed.date), header("Authorization", signed.authorization)],
+            }
+        }
+        .Cloudant => Request {
+            url: "https://${q.other}:${q.secret}@${q.other}.cloudant.com", headers: [header("Content-type", "application/json")],
+        },
+        .Softlayer => Request {
+            url: "https://api.softlayer.com/rest/v3/SoftLayer_Account.json", headers: [header("Content-type", "application/json")],
+            auth: .Some(Login { user: q.other.clone(), password: q.secret.clone() }),
+        },
+        .IbmIam => Request {
+            post: true, url: "https://iam.cloud.ibm.com/identity/token",
+            headers: [header("Content-Type", FORM), header("Accept", "application/json")],
+            body: "grant_type=urn%3Aibm%3Aparams%3Aoauth%3Agrant-type%3Aapikey&apikey=${quote_plus(q.secret)}",
+        },
+        .Mailchimp => {
+            let at = std.bytes.find(q.secret, 0, q.secret.len(), "-us")
+            let center: view str = q.secret[at + 3..q.secret.len()]
+            Request {
+                url: "https://us$center.api.mailchimp.com/3.0/", headers: [header("Authorization", basic_header("any_user:${q.secret}"))],
+            }
+        }
+        .Stripe => Request {
+            url: "https://api.stripe.com/v1/charges", headers: [header("Authorization", basic_header("${q.secret}:"))],
+        },
+        .Telegram => Request { url: "https://api.telegram.org/bot${q.secret}/getMe" },
+        .Slack => if q.secret.starts_with(HOOK) {
+            Request { post: true, url: q.secret.clone(), body: "{\"text\": \"\"}", content_type: "application/json" }
+        } else {
+            Request {
+                post: true, url: "https://slack.com/api/auth.test", body: "token=${quote_plus(q.secret)}", content_type: FORM,
+            }
+        },
+    }
+}
+
+fn basic_header(credentials: [u8]) -> str { "Basic ${std.enc.base64_str(credentials, .Standard)}" }
+
+/// What came of a request, redirects included.
+enum Answer {
+    Reply { reply: Reply },
+    /// Any `requests.exceptions.RequestException`.
+    Broken,
+}
+
+/// The verdict, or `.None` if the next question decides. After the last one that means `.Refuted`.
+fn Question.judge(q: Question, answer: Answer) -> Option<Verdict> fails { Stop } {
+    let .Reply(reply) = answer else { return .Some(.Unknown) }
+    let ok = reply.status == 200
+    match q.service {
+        // Any other answer, even a server error, counts as a working key.
+        .Aws => if reply.status == 403 { .None } else { .Some(.Confirmed) },
+        .IbmCos => if ok { .Some(.Confirmed) } else { .None },
+        .Stripe => if ok { .Some(.Confirmed) } else if q.secret.starts_with("rk_live") {
+            // A restricted key may work elsewhere.
+            .Some(.Unknown)
+        } else { .Some(.Refuted) },
+        .Slack => .Some(slack_verdict(reply, q.secret.starts_with(HOOK))?),
+        _ => .Some(if ok { .Confirmed } else { .Refuted }),
+    }
+}
+
+fn slack_verdict(reply: Reply, hook: bool) -> Verdict fails { Stop } {
+    if hook {
+        let text = reply.text()?
+        return if text == "missing_text_or_fallback_or_attachments" || text == "no_text" { .Confirmed } else { .Refuted }
+    }
+    let value = try { detect_secrets.pyjson.parse(reply.json_text()?)? } catch {
+        detect_secrets.pyjson.Bad { kind: .Syntax, .. } => return .Unknown
+        detect_secrets.pyjson.Bad { kind: .TooManyDigits, .. } => fail crash("ValueError: Exceeds the limit (4300 digits) for integer string conversion")
+        detect_secrets.pyjson.Bad { kind: .TooDeep, .. } => fail crash("RecursionError: maximum recursion depth exceeded")
+        _ => ?
+    }
+    if !(value is .Dict(_)) { fail crash("TypeError: Slack's answer is not an object") }
+    let .Some(valid) = value.get("ok") else { fail crash("KeyError: 'ok'") }
+    if valid.truthy() { .Confirmed } else { .Refuted }
+}

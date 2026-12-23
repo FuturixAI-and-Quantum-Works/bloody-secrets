@@ -1,0 +1,155 @@
+/// `.netrc`, as Python's `netrc` module reads it and `requests` uses it.
+namespace detect_secrets.verify
+
+/// A `machine` entry, or `default`.
+struct Machine {
+    host: str,
+    login: Login,
+}
+
+/// `get_netrc_auth`. `netloc` is a URL's part between `//` and `/`. The original looks up what is before
+/// its first colon, which is the user name if there is a login.
+fn Environment.login_for(env: Environment, netloc: str) -> Option<Login> {
+    let host = part(netloc, 0, find_byte(netloc, 0, ':') ?? netloc.len())
+    let at = env.logins.find_index({ m => m.host == host }) ?? { env.logins.find_index({ m => m.host == "default" }) ?? env.logins.len() }
+    if at == env.logins.len() { return .None }
+    let l = env.logins[at].login
+    .Some(Login { user: l.user.clone(), password: l.password.clone() })
+}
+
+/// The entries of the first file that exists. A file that can't be read or parsed counts as empty.
+fn read_netrc(vars: Vec<Var>) -> Vec<Machine> needs { std.sys.Fs } fails { Stop } {
+    let home = value_of(vars, "HOME")
+    let paths: Vec<str> = []
+    if vars.find_index({ v => v.name == "NETRC" }) is .Some(i) {
+        let path = vars[i].value.clone()
+        paths.push(if path == "~" || path.starts_with("~/") { "$home${part(path, 1, path.len())}" } else { path })
+    } else {
+        paths.push("$home/.netrc")
+        paths.push("$home/_netrc")
+    }
+    for path in paths {
+        if !exists(path) { continue }
+        let .Some(data) = read_bytes(path) else { return [] }
+        let text = try { std.text.from_utf8_slice(data)? } catch {
+            std.Malformed { .. } => fail crash("UnicodeDecodeError: .netrc is not UTF-8")
+        }
+        return parse_netrc(text.replace("\r\n", "\n").replace("\r", "\n")) ?? []
+    }
+    []
+}
+
+struct Lexer {
+    text: Vec<u32>,
+    at: u64,
+    line: u64,
+    pushed: Option<str>,
+}
+
+fn Lexer.char(mut x: Lexer) -> Option<u32> {
+    if x.at == x.text.len() { return .None }
+    let c = x.text[x.at]
+    x.at += 1
+    if c == '\n' { x.line += 1 }
+    .Some(c)
+}
+
+fn blank(c: u32) -> bool { c == '\n' || c == '\t' || c == '\r' || c == ' ' }
+
+/// `""` at the end, and for a token that is empty in quotes.
+fn Lexer.token(mut x: Lexer) -> str {
+    if x.pushed is .Some(t) {
+        let token = t.clone()
+        x.pushed = .None
+        return token
+    }
+    let out = std.bytes.Bytes.new()
+    let started = false
+    let quoted = false
+    while x.char() is .Some(c) {
+        if !started {
+            if blank(c) { continue }
+            started = true
+            if c == '"' {
+                quoted = true
+                continue
+            }
+        } else if (quoted && c == '"') || (!quoted && blank(c)) {
+            break
+        }
+        if c != '\\' {
+            let _ = out.push_scalar(c)
+        } else if x.char() is .Some(escaped) {
+            let _ = out.push_scalar(escaped)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `readline()`: how many characters it took. It doesn't count lines.
+fn Lexer.skip_line(mut x: Lexer) -> u64 {
+    let from = x.at
+    while x.at < x.text.len() {
+        x.at += 1
+        if x.text[x.at - 1] == '\n' { break }
+    }
+    x.at - from
+}
+
+/// `.None` for a syntax error, which makes `requests` ignore the whole file.
+fn parse_netrc(text: str) -> Option<Vec<Machine>> {
+    let x = Lexer { text: [], at: 0, line: 1, pushed: .None }
+    for c in text.chars() {
+        let code: u32 = c
+        x.text.push(code)
+    }
+    let out: Vec<Machine> = []
+    while true {
+        let line = x.line
+        let top = x.token()
+        if top.is_empty() { return .Some(out) }
+        if top.starts_with("#") {
+            if x.line == line && top.len() == 1 { let _ = x.skip_line() }
+            continue
+        }
+        let host = ""
+        if top == "default" { host = "default" } else if top == "machine" { host = x.token() } else if top == "macdef" {
+            let _ = x.token()
+            while true {
+                let from = x.at
+                let n = x.skip_line()
+                if n == 0 { return .None }
+                if n == 1 && x.text[from] == '\n' { break }
+            }
+            continue
+        } else { return .None }
+        if host.is_empty() { return .None }
+        let login = ""
+        let account = ""
+        let password = ""
+        while true {
+            let before = x.line
+            let word = x.token()
+            if word.starts_with("#") {
+                if x.line == before { let _ = x.skip_line() }
+                continue
+            }
+            match word {
+                "" | "machine" | "default" | "macdef" => {
+                    x.pushed = .Some(word)
+                    break
+                }
+                "login" | "user" => login = x.token(),
+                "account" => account = x.token(),
+                "password" => password = x.token(),
+                _ => return .None,
+            }
+        }
+        let entry = Machine { host: host.clone(), login: Login { user: if login.is_empty() { account } else { login }, password } }
+        match out.find_index({ m => m.host == host }) {
+            .Some(i) => out[i] = entry,
+            .None => out.push(entry),
+        }
+    }
+    .None
+}

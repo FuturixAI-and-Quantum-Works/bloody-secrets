@@ -1,0 +1,318 @@
+/// A server's reply, read the way `requests` and `urllib3` read it.
+namespace detect_secrets.verify
+
+struct Reply {
+    status: u32,
+    headers: Vec<Header>,
+    body: Vec<u8>,
+    /// Whether all of the body arrived.
+    whole: bool,
+}
+
+/// `resp.headers[name]`: repeated headers are joined.
+fn Reply.header(r: Reply, name: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let found = false
+    for h in r.headers {
+        if ascii_lower(h.name) != name { continue }
+        if found { add(mut out, ", ") }
+        found = true
+        add(mut out, h.value)
+    }
+    if found { .Some(out) } else { .None }
+}
+
+fn add(mut out: Vec<u8>, s: [u8]) { for c in s { out.push(c) } }
+
+fn Reply.is_chunked(r: Reply) -> bool {
+    let .Some(codings) = r.header("transfer-encoding") else { return false }
+    for coding in ascii_lower(latin1(codings)).split(",") { if trim(coding) == "chunked" { return true } }
+    false
+}
+
+/// `read_chunked`. curl is stricter about how a chunked body ends, so it passes them on as they are.
+fn Reply.join_chunks(mut r: Reply) {
+    let s: [u8] = r.body
+    let out: Vec<u8> = []
+    let whole = false
+    let at: u64 = 0
+    while at < s.len() {
+        let end = std.bytes.find_byte(s, at, s.len(), '\n')
+        let size = trim(latin1(s[at..std.bytes.find_byte(s, at, end, ';')]))
+        let .Some(n) = hex_number(size) else { break }
+        if n == 0 {
+            whole = true
+            break
+        }
+        let from = end + 1
+        if from + n + 2 > s.len() { break }
+        add(mut out, s[from..from + n])
+        at = from + n + 2
+    }
+    r.body = out
+    r.whole = whole
+}
+
+fn hex_number(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 12 { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let v = hex_value(s.byte(i))
+        if v > 15 { return .None }
+        n = n * 16 + v.to_u64()
+    }
+    .Some(n)
+}
+
+/// How much the body should be, 0 if that isn't said, or `.None` if the reply contradicts itself.
+fn Reply.length(r: Reply) -> Option<u64> fails { Stop } {
+    let .Some(raw) = r.header("content-length") else { return .Some(0) }
+    if r.is_chunked() { return .Some(1) }
+    let found: Option<u64> = .None
+    for item in latin1(raw).split(",") {
+        let n = trim(item)
+        // Python then reads until the connection closes, but curl has read something else.
+        let .Some(length) = whole_number(n) else { fail not_ported("a server sent a malformed Content-Length") }
+        if length < 0 || !is_digit(n.byte(0)) { fail not_ported("a server sent a malformed Content-Length") }
+        if found is .Some(other) && other != length.to_u64() { return .None }
+        found = .Some(length.to_u64())
+    }
+    found
+}
+
+/// `get_redirect_target`, or `""`.
+fn Reply.redirect(r: Reply) -> str fails { Stop } {
+    if r.status != 301 && r.status != 302 && r.status != 303 && r.status != 307 && r.status != 308 { return "" }
+    let .Some(target) = r.header("location") else { return "" }
+    try { std.text.from_utf8_slice(target)? } catch {
+        std.Malformed { .. } => fail crash("UnicodeDecodeError: a Location header is not UTF-8")
+    }
+}
+
+/// The body without its `Content-Encoding`, or `.None` if it can't be unpacked.
+fn Reply.unpacked(r: Reply) -> Option<Vec<u8>> {
+    let body = r.body.clone()
+    let .Some(names) = r.header("content-encoding") else { return .Some(body) }
+    let list = ascii_lower(latin1(names))
+    // An unknown coding is passed on as it is, but next to a known one it is taken for `deflate`.
+    if !r.is_packed() { return .Some(body) }
+    let codings: Vec<str> = []
+    for name in list.split(",") { codings.push(trim(name)) }
+    let i = codings.len()
+    while i > 0 {
+        i -= 1
+        if body.is_empty() { continue }
+        let .Some(next) = (if codings[i] == "gzip" || codings[i] == "x-gzip" { gunzip(body) } else { inflate(body) }) else { return .None }
+        body = next
+    }
+    .Some(body)
+}
+
+/// Reads the body of a redirect, which may be broken, but not in every way: `requests` gives up on it and
+/// asks `urllib3` for the rest undecoded.
+fn Reply.discard_body(r: Reply) fails { Stop } {
+    if r.whole || r.is_chunked() || !r.is_packed() { return }
+    let .Some(body) = r.unpacked() else { fail crash("ProtocolError: Connection broken: IncompleteRead") }
+    if body.is_empty() && r.body.len() > 0 { fail not_ported("a redirect with half a compressed body") }
+    // It reads in blocks of this size, and complains if part of one was decoded.
+    if body.len() % 10240 != 0 { fail crash("RuntimeError: Calling read(decode_content=False) is not supported") }
+}
+
+/// Whether reading the body again fails again. It doesn't if nothing came out the first time.
+fn Reply.is_cut_off(r: Reply) -> bool {
+    !r.whole && !r.is_chunked() && r.body.len() > 0 && (!r.is_packed() || (r.unpacked() ?? []).len() > 0)
+}
+
+fn is_known(coding: str) -> bool { coding == "gzip" || coding == "x-gzip" || coding == "deflate" }
+
+fn Reply.is_packed(r: Reply) -> bool {
+    let .Some(names) = r.header("content-encoding") else { return false }
+    for name in ascii_lower(latin1(names)).split(",") { if is_known(trim(name)) { return true } }
+    false
+}
+
+const ROOM: std.compress.deflate.Options = std.compress.deflate.Options { max_out: 1_073_741_824 }
+
+/// zlib, or the same without its header.
+fn inflate(data: Vec<u8>) -> Option<Vec<u8>> {
+    let s: [u8] = data
+    let wrapped = zlib_header(s)
+    let from: u64 = if wrapped { 2 } else { 0 }
+    let found = try { std.compress.deflate.inflate_consumed(s[from..s.len()], ROOM, 32768)? } catch {
+        // What did arrive can't settle anything: it is neither whole JSON nor a known word.
+        std.compress.deflate.Error.Truncated => return .Some([])
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => return .None
+    }
+    // Python ignores what follows, and doesn't miss the checksum.
+    let end = from + found.consumed
+    if wrapped && s.len() >= end + 4 && big(s, end) != std.compress.deflate.adler32(found.bytes) { return .None }
+    .Some(found.bytes)
+}
+
+fn big(s: [u8], at: u64) -> u32 {
+    (s[at].to_u32() << 24) | (s[at + 1].to_u32() << 16) | (s[at + 2].to_u32() << 8) | s[at + 3].to_u32()
+}
+
+fn zlib_header(s: [u8]) -> bool { s.len() > 1 && s[0] & 15 == 8 && s[0] >> 4 <= 7 && s[1] & 32 == 0 && (s[0].to_u32() * 256 + s[1].to_u32()) % 31 == 0 }
+
+/// Every member of a gzip file. What follows the first is ignored if it isn't one.
+fn gunzip(data: Vec<u8>) -> Option<Vec<u8>> {
+    let s: [u8] = data
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let bad: Option<Vec<u8>> = if at == 0 { .None } else { .Some(out.clone()) }
+        let from = gzip_body(s, at)
+        if from == 0 { return bad }
+        if from > s.len() { return .Some(out) }
+        let member = try { std.compress.deflate.inflate_consumed(s[from..s.len()], ROOM, 32768)? } catch {
+            std.compress.deflate.Error.Truncated => return .Some(out)
+            std.compress.deflate.Error.Malformed | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => return bad
+        }
+        let end = from + member.consumed
+        if s.len() >= end + 4 && little(s, end) != std.hash.crc32(member.bytes) { return bad }
+        if s.len() >= end + 8 && little(s, end + 4).to_u64() != member.bytes.len() & 0xffff_ffff { return bad }
+        add(mut out, member.bytes)
+        at = end + 8
+    }
+    .Some(out)
+}
+
+fn little(s: [u8], at: u64) -> u32 {
+    s[at].to_u32() | (s[at + 1].to_u32() << 8) | (s[at + 2].to_u32() << 16) | (s[at + 3].to_u32() << 24)
+}
+
+/// Where the data of the member at `at` starts: 0 if this is no member, past the end if it is cut off.
+fn gzip_body(s: [u8], at: u64) -> u64 {
+    let magic: [u8] = [0x1f, 0x8b, 8]
+    for i in 0..3 { if at + i < s.len() && s[at + i] != magic[i] { return 0 } }
+    if at + 10 > s.len() { return s.len() + 1 }
+    let flags = s[at + 3]
+    if flags & 0xe0 != 0 { return 0 }
+    let from = at + 10
+    if flags & 4 != 0 {
+        if from + 2 > s.len() { return s.len() + 1 }
+        from += 2 + s[from].to_u64() + s[from + 1].to_u64() * 256
+    }
+    for bit in [8u8, 16u8] {
+        if flags & bit == 0 { continue }
+        while from < s.len() && s[from] != 0 { from += 1 }
+        from += 1
+    }
+    if flags & 2 != 0 { from += 2 }
+    from
+}
+
+/// `get_encoding_from_headers`, which every reply goes through.
+fn Reply.charset(r: Reply) -> Option<str> fails { Stop } {
+    let .Some(raw) = r.header("content-type") else { return .None }
+    let kind = latin1(raw)
+    if kind.is_empty() { return .None }
+    let found: Option<str> = .None
+    let first = true
+    let main = ""
+    for item in kind.split(";") {
+        let text = trim(item)
+        if first {
+            first = false
+            main = text
+            continue
+        }
+        let eq = find_byte(text, 0, '=') ?? text.len()
+        if ascii_lower(strip_marks(part(text, 0, eq))) != "charset" { continue }
+        if eq == text.len() { fail crash("AttributeError: 'bool' object has no attribute 'strip'") }
+        found = .Some(strip_marks(part(text, eq + 1, text.len())))
+    }
+    if found.is_some() { return found }
+    if main.contains("text") { return .Some("iso-8859-1") }
+    if main.contains("application/json") { return .Some("utf-8") }
+    .None
+}
+
+fn strip_marks(s: str) -> str {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && (s.byte(from) == '"' || s.byte(from) == '\'' || s.byte(from) == ' ') { from += 1 }
+    while to > from && (s.byte(to - 1) == '"' || s.byte(to - 1) == '\'' || s.byte(to - 1) == ' ') { to -= 1 }
+    part(s, from, to)
+}
+
+/// `response.text`. Characters outside ASCII may come out wrong in encodings other than Unicode's, which
+/// no verdict depends on.
+fn Reply.text(r: Reply) -> str fails { Stop } {
+    let charset = r.charset()?
+    let name = ascii_lower(charset ?? "").replace("_", "-").replace(" ", "-")
+    let body: [u8] = r.body
+    if charset.is_none() {
+        if !has_mark(body) && std.bytes.find_byte(body, 0, body.len(), 0) < body.len() {
+            fail not_ported("an answer from Slack in an encoding that it doesn't name")
+        }
+        return decode_guess(body)
+    }
+    match name {
+        "utf-16" | "utf16" | "u16" => {
+            let big = body.starts_with([0xfeu8, 0xff])
+            let marked = big || body.starts_with([0xffu8, 0xfe])
+            wide(body[(if marked { 2u64 } else { 0u64 })..body.len()], 2, big)
+        }
+        "utf-16le" | "utf-16-le" => wide(body, 2, false),
+        "utf-16be" | "utf-16-be" => wide(body, 2, true),
+        "utf-32" | "utf32" | "u32" => {
+            let big = body.starts_with([0u8, 0, 0xfe, 0xff])
+            let marked = big || body.starts_with([0xffu8, 0xfe, 0, 0])
+            wide(body[(if marked { 4u64 } else { 0u64 })..body.len()], 4, big)
+        }
+        "utf-32le" | "utf-32-le" => wide(body, 4, false),
+        "utf-32be" | "utf-32-be" => wide(body, 4, true),
+        "utf-8-sig" => std.text.from_utf8_lossy(without_mark(body)),
+        _ => {
+            for odd in ["utf-7", "utf7", "u7", "cp037", "cp273", "cp424", "cp500", "cp875", "cp1026", "cp1140", "ebcdic", "ibm0", "ibm5", "iso-2022", "iso2022", "hz"] {
+                if name.starts_with(odd) { fail .NotPorted("an answer from Slack in the encoding $name") }
+            }
+            std.text.from_utf8_lossy(body)
+        }
+    }
+}
+
+fn has_mark(body: [u8]) -> bool {
+    body.starts_with([0xffu8, 0xfe]) || body.starts_with([0xfeu8, 0xff]) || body.starts_with([0u8, 0, 0xfe, 0xff])
+        || body.starts_with("\u{feff}")
+}
+
+/// What a guess at the encoding comes to, as long as only ASCII matters.
+fn decode_guess(body: [u8]) -> str {
+    if body.starts_with([0xffu8, 0xfe, 0, 0]) { return wide(body[4..body.len()], 4, false) }
+    if body.starts_with([0u8, 0, 0xfe, 0xff]) { return wide(body[4..body.len()], 4, true) }
+    if body.starts_with([0xffu8, 0xfe]) { return wide(body[2..body.len()], 2, false) }
+    if body.starts_with([0xfeu8, 0xff]) { return wide(body[2..body.len()], 2, true) }
+    std.text.from_utf8_lossy(without_mark(body))
+}
+
+fn without_mark(body: [u8]) -> [u8] { if body.starts_with("\u{feff}") { body[3..body.len()] } else { body } }
+
+/// UTF-16 or UTF-32 in units of `size` bytes. Halves of a pair become U+FFFD.
+fn wide(s: [u8], size: u64, big: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let at: u64 = 0
+    while at + size <= s.len() {
+        let c: u32 = 0
+        for i in 0..size { c = (c << 8) | s[if big { at + i } else { at + size - 1 - i }].to_u32() }
+        at += size
+        if out.push_scalar(c) == 0 { out.push_str("\u{fffd}") }
+    }
+    if at < s.len() { out.push_str("\u{fffd}") }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The text that `response.json()` parses.
+fn Reply.json_text(r: Reply) -> str fails { Stop } {
+    let body: [u8] = r.body
+    if (r.charset()? ?? "").len() > 0 || body.len() < 4 { return r.text()? }
+    // `guess_json_utf`.
+    if has_mark(body) { return decode_guess(body) }
+    if body[0] == 0 && body[1] != 0 && body[2] == 0 && body[3] != 0 { return wide(body, 2, true) }
+    if body[0] != 0 && body[1] == 0 && body[2] != 0 && body[3] == 0 { return wide(body, 2, false) }
+    if body[0] == 0 && body[1] == 0 && body[2] == 0 && body[3] != 0 { return wide(body, 4, true) }
+    if body[0] != 0 && body[1] == 0 && body[2] == 0 && body[3] == 0 { return wide(body, 4, false) }
+    std.text.from_utf8_lossy(body)
+}

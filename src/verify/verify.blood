@@ -1,0 +1,258 @@
+/// Asks the services whether secrets still work: `verify` of every plugin that has one, and the
+/// filter that acts on the answers.
+///
+/// `services` decides what to ask and what an answer means, `session` behaves like the `requests`
+/// package, and `curl` is the only file that talks to the network.
+namespace detect_secrets.verify
+
+/// `VerifiedResult`.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    /// The service refused it.
+    Refuted,
+    /// Nobody could tell.
+    Unknown,
+    /// It works.
+    Confirmed,
+}
+
+/// Why no answer was found, other than an ordinary failed request.
+@derive(Eq, Show)
+pub enum Stop {
+    /// The original stops reading this file, keeps the secrets it already has, and goes on with the
+    /// next one. With `--string` it ends with a traceback instead.
+    EndFile { message: str },
+    /// The original ends with a traceback and exit status 1.
+    Crash { message: str },
+    /// The port can't do what the original does here. Never to be taken for an answer.
+    NotPorted { message: str },
+}
+
+fn crash(message: str) -> Stop { .Crash(message.clone()) }
+
+fn not_ported(message: str) -> Stop { .NotPorted(message.clone()) }
+
+/// The smallest verdict that `is_ignored_due_to_verification_policies` lets through.
+enum Policy {
+    /// `--no-verify`.
+    Off,
+    Least { verdict: Verdict },
+    /// `min_level` is missing (`KeyError`) or isn't a level (`ValueError`). Raised once it is needed.
+    Broken { message: str, missing: bool },
+}
+
+/// What a scan knows about verification. Every worker can share one.
+pub struct Verifier {
+    priv policy: Policy,
+    priv vars: Vec<Var>,
+}
+
+/// One worker's reusable memory.
+pub struct Work {
+    priv patterns: Patterns,
+    /// Read when the first request is made.
+    priv env: Option<Environment>,
+}
+
+/// Reads the settings and the environment. Contacts nobody.
+pub fn Verifier.new(settings: detect_secrets.model.Settings) -> Verifier needs { std.sys.Env } {
+    let policy = policy_of(settings)
+    let vars: Vec<Var> = []
+    if !(policy is .Off) {
+        for e in std.sys.Env.vars_bytes() {
+            vars.push(Var { name: detect_secrets.pystr.from_os(e.key), value: detect_secrets.pystr.from_os(e.value) })
+        }
+    }
+    Verifier { policy, vars }
+}
+
+/// Empty scratch memory.
+pub fn Work.new() -> Work { Work { patterns: new_patterns(), env: .None } }
+
+/// False with `--no-verify`. Then nothing here does anything.
+pub fn Verifier.is_on(v: Verifier) -> bool { !(v.policy is .Off) }
+
+fn policy_of(settings: detect_secrets.model.Settings) -> Policy {
+    let .Some(i) = detect_secrets.state.find_entry(settings.filters, detect_secrets.state.FILTER_VERIFICATION) else { return .Off }
+    let options = settings.filters[i].options
+    let .Some(at) = detect_secrets.pyjson.find_key(options, "min_level") else {
+        return .Broken { message: "KeyError: 'min_level'", missing: true }
+    }
+    // Python looks the level up by equality, so `3.0` and `true` count.
+    let level = match options[at].value {
+        .Int(digits) => std.num.parse_f64(digits) ?? 0.0,
+        .Float(value) => value,
+        .Bool(value) => if value { 1.0 } else { 0.0 },
+        _ => 0.0,
+    }
+    if level == 1.0 { return .Least(.Refuted) }
+    if level == 2.0 { return .Least(.Unknown) }
+    if level == 3.0 { return .Least(.Confirmed) }
+    .Broken { message: "ValueError: min_level is not a valid VerifiedResult", missing: false }
+}
+
+fn rank(v: Verdict) -> u8 {
+    match v { .Refuted => 1, .Unknown => 2, .Confirmed => 3 }
+}
+
+/// A secret that a plugin found on a line.
+@derive(Copy)
+pub struct Finding {
+    pub secret: detect_secrets.model.Span,
+    /// In: whether the filters that look at secrets let it through. Out: also false if the
+    /// verification policy drops it.
+    pub keep: bool,
+    pub is_verified: bool = false,
+}
+
+/// Verifies everything that one plugin found on one line of a file.
+///
+/// Call it once for each plugin and line with a hit, also for plugins that can't verify, on lines that
+/// the line filters let through. `found` holds all of that plugin's secrets on the line, even the
+/// ones a filter drops: the original asks about them before it filters. `at` indexes `lines`, which
+/// are the lines being scanned. `use_policy` is false for `--only-allowlisted`, which ignores
+/// `--only-verified`.
+///
+/// Does the requests of the original in its order: one for every match, repeats included, and then
+/// another for each secret that is left.
+pub fn Verifier.verify_line(
+    v: Verifier, class_name: str, lines: detect_secrets.model.Lines, at: u64, use_policy: bool,
+    mut found: Vec<Finding>, mut work: Work,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Stop } {
+    if v.policy is .Off { return }
+    let near = nearby(lines, at)
+    let line = readable(lines.line(at))
+    v.ask_all(class_name, line, near, mut found, mut work)?
+    if !use_policy { return }
+    for i in 0..found.len() {
+        if found[i].keep { found[i].keep = v.lets_through(class_name, text_at(line, found[i].secret), near, mut work)? }
+    }
+}
+
+/// `verify_line` for `--string`. Returns what `format_scan_result` says about each secret, or `""` for
+/// one that isn't kept. The two entropy plugins have a `format_scan_result` of their own, which asks
+/// nobody.
+pub fn Verifier.verify_string(v: Verifier, class_name: str, text: str, mut found: Vec<Finding>, mut work: Work) -> Vec<str>
+needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Stop } {
+    let near: Vec<str> = [text.clone()]
+    if !(v.policy is .Off) { v.ask_all(class_name, text, near, mut found, mut work)? }
+    let out: Vec<str> = []
+    for i in 0..found.len() {
+        let secret = text_at(text, found[i].secret)
+        if found[i].keep { found[i].keep = v.lets_through(class_name, secret, near, mut work)? }
+        out.push(if found[i].keep { v.describe(class_name, secret, found[i].is_verified, mut work)? } else { "" })
+    }
+    out
+}
+
+/// `analyze_line`: sets `is_verified`.
+fn Verifier.ask_all(v: Verifier, class_name: str, line: str, near: Vec<str>, mut found: Vec<Finding>, mut work: Work)
+needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Stop } {
+    let .Some(service) = service_of(class_name) else { return }
+    let asked: Vec<str> = []
+    for value in work.patterns.matches(service, line)? {
+        let verdict = v.ask(service, value, .Some(near.clone()), mut work)?
+        // Of equal secrets, a set keeps the first.
+        if asked.contains(value) { continue }
+        for i in 0..found.len() {
+            if text_at(line, found[i].secret) == value { found[i].is_verified = verdict == .Confirmed }
+        }
+        asked.push(value.clone())
+    }
+    for f in found {
+        if !asked.contains(text_at(line, f.secret)) { fail .NotPorted("$class_name found a secret that its own pattern doesn't") }
+    }
+}
+
+/// `is_ignored_due_to_verification_policies`, negated.
+fn Verifier.lets_through(v: Verifier, class_name: str, secret: str, near: Vec<str>, mut work: Work) -> bool
+needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Stop } {
+    if v.policy is .Off { return true }
+    let verdict: Verdict = .Unknown
+    if service_of(class_name) is .Some(service) {
+        verdict = try { v.ask(service, secret, .Some(near.clone()), mut work)? } catch {
+            // The original takes a `TypeError` in a filter for a filter that doesn't apply.
+            Stop.Crash { message } if message.starts_with("TypeError") => return true
+            _ => ?
+        }
+    }
+    match v.policy {
+        .Off => true,
+        .Least(least) => rank(verdict) >= rank(least),
+        .Broken { message, .. } => fail .Crash(message.clone()),
+    }
+}
+
+/// `format_scan_result`, which asks again if the first answer wasn't yes, and without the lines around.
+fn Verifier.describe(v: Verifier, class_name: str, secret: str, is_verified: bool, mut work: Work) -> str
+needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Stop } {
+    match v.policy {
+        .Off => return "True",
+        .Least(least) => if least == .Refuted { return "True" },
+        .Broken { message, missing } => {
+            if missing { return "True" }
+            fail .Crash(message.clone())
+        }
+    }
+    if is_verified { return "True  (verified)" }
+    let verdict: Verdict = .Unknown
+    if service_of(class_name) is .Some(service) {
+        verdict = try { v.ask(service, secret, .None, mut work)? } catch {
+            Stop.Crash { message } if message.starts_with("TypeError") => .Unknown
+            _ => ?
+        }
+    }
+    match verdict {
+        .Refuted => "False (verified)",
+        .Unknown => "True  (unverified)",
+        .Confirmed => "True  (verified)",
+    }
+}
+
+/// `plugin.verify(secret, context)`.
+fn Verifier.ask(v: Verifier, service: Service, secret: str, near: Option<Vec<str>>, mut work: Work) -> Verdict
+needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Stop } {
+    let questions: Vec<Question> = []
+    if work.patterns.plan(service, secret, near, mut questions)? is .Some(known) { return known }
+    if work.env.is_none() { work.env = .Some(read_environment(v.vars)?) }
+    let .Some(env) = work.env else { return .Unknown }
+    for q in questions {
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let answer = talk(q.request(now), env, now)?
+        if q.judge(answer)? is .Some(verdict) { return verdict }
+    }
+    .Refuted
+}
+
+/// `requests.request`: sends the request and follows redirects.
+fn talk(move request: Request, env: Environment, now: i64) -> Answer needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    let x = begin(move request, env, now)?
+    while true {
+        let .Some(wire) = x.wire()? else { return .Broken }
+        if wire.secure && env.ca.len() > 0 && !exists(env.ca) {
+            fail .EndFile("OSError: Could not find a suitable TLS CA certificate bundle, invalid path: ${env.ca}")
+        }
+        wire.check_host()?
+        // No certificate for a public host may cover a name with an underscore, and Python insists.
+        if wire.secure && parse_url(wire.url)?.host().contains("_") { return .Broken }
+        let reply = send(wire, env.ca, is_folder(env.ca))?
+        if x.take(env, reply)? is .Some(answer) { return answer }
+    }
+    .Broken
+}
+
+fn text_at(line: str, span: detect_secrets.model.Span) -> str { line[span.lo.to_u64()..span.hi.to_u64()].clone() }
+
+/// The line as valid UTF-8. YAML can make lone surrogates; no pattern here matches one, nor the
+/// character that takes its place.
+fn readable(line: [u8]) -> str {
+    if std.bytes.is_valid_utf8(line) { return std.text.from_utf8_lossy(line) }
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let at: u64 = 0
+    while at < line.len() {
+        let u = detect_secrets.pystr.decode(line, at)
+        if u.c >= 0xd800 && u.c < 0xe000 { out.push_str("\u{fffd}") } else { out.push_bytes(line[at..at + u.len]) }
+        at += u.len
+    }
+    std.text.from_utf8_lossy(out)
+}

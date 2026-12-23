@@ -1,0 +1,233 @@
+/// URLs as Python's `urllib.parse` and `requests` take them apart.
+namespace detect_secrets.verify
+
+/// `urlparse(..)`.
+struct Url {
+    scheme: str,
+    netloc: str,
+    path: str,
+    params: str,
+    query: str,
+    fragment: str,
+}
+
+fn part(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
+
+fn find_byte(s: str, from: u64, c: u8) -> Option<u64> {
+    let at = std.bytes.find_byte(s, from, s.len(), c)
+    if at < s.len() { .Some(at) } else { .None }
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn is_letter(c: u8) -> bool { (c | 0x20) >= 'a' && (c | 0x20) <= 'z' }
+
+/// `urlparse(text)`, which raises `ValueError` for unbalanced brackets.
+fn parse_url(text: str) -> Url fails { Stop } {
+    let url = ""
+    let s: [u8] = text
+    let start: u64 = 0
+    while start < s.len() && s[start] <= ' ' { start += 1 }
+    let clean = std.bytes.Bytes.with_capacity(s.len())
+    for c in s[start..s.len()] { if c != '\t' && c != '\r' && c != '\n' { clean.push_byte(c) } }
+    url = std.text.from_utf8_lossy(clean)
+    let scheme = ""
+    if find_byte(url, 0, ':') is .Some(i) && i > 0 && is_letter(url.byte(0)) {
+        let fine = true
+        for k in 0..i {
+            let c = url.byte(k)
+            fine = fine && (is_letter(c) || is_digit(c) || c == '+' || c == '-' || c == '.')
+        }
+        if fine {
+            scheme = ascii_lower(part(url, 0, i))
+            url = part(url, i + 1, url.len())
+        }
+    }
+    let netloc = ""
+    if url.starts_with("//") {
+        let end: u64 = 2
+        while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+        netloc = part(url, 2, end)
+        url = part(url, end, url.len())
+        if netloc.contains("[") != netloc.contains("]") { fail crash("ValueError: Invalid IPv6 URL") }
+        if netloc.contains("[") { fail not_ported("a redirect to an IPv6 address") }
+        if !std.bytes.is_ascii(netloc) { fail not_ported("a redirect to a host that isn't ASCII") }
+    }
+    let fragment = ""
+    let query = ""
+    if find_byte(url, 0, '#') is .Some(i) { fragment = part(url, i + 1, url.len()); url = part(url, 0, i) }
+    if find_byte(url, 0, '?') is .Some(i) { query = part(url, i + 1, url.len()); url = part(url, 0, i) }
+    let params = ""
+    let last: u64 = 0
+    for i in 0..url.len() { if url.byte(i) == '/' { last = i } }
+    if (scheme == "" || scheme == "http" || scheme == "https") && find_byte(url, last, ';') is .Some(i) {
+        params = part(url, i + 1, url.len())
+        url = part(url, 0, i)
+    }
+    Url { scheme, netloc, path: url, params, query, fragment }
+}
+
+/// `urlunparse`.
+fn Url.text(u: Url) -> str {
+    let out = u.path.clone()
+    if u.params.len() > 0 { out = "$out;${u.params}" }
+    if u.netloc.len() > 0 || ((u.scheme == "http" || u.scheme == "https") && !out.starts_with("//")) {
+        if out.len() > 0 && !out.starts_with("/") { out = "/$out" }
+        out = "//${u.netloc}$out"
+    }
+    if u.scheme.len() > 0 { out = "${u.scheme}:$out" }
+    if u.query.len() > 0 { out = "$out?${u.query}" }
+    if u.fragment.len() > 0 { out = "$out#${u.fragment}" }
+    out
+}
+
+/// Where the host starts in `netloc`.
+fn Url.host_at(u: Url) -> u64 {
+    let at: u64 = 0
+    for i in 0..u.netloc.len() { if u.netloc.byte(i) == '@' { at = i + 1 } }
+    at
+}
+
+/// `hostname`, or `""` for `None`.
+fn Url.host(u: Url) -> str {
+    let from = u.host_at()
+    ascii_lower(part(u.netloc, from, find_byte(u.netloc, from, ':') ?? u.netloc.len()))
+}
+
+/// `port`, which raises `ValueError` for anything but a number up to 65535.
+fn Url.port(u: Url) -> Option<u64> fails { Stop } {
+    let .Some(colon) = find_byte(u.netloc, u.host_at(), ':') else { return .None }
+    let text = part(u.netloc, colon + 1, u.netloc.len())
+    if text.is_empty() { return .None }
+    let port: u64 = 0
+    for i in 0..text.len() {
+        if !is_digit(text.byte(i)) { fail .Crash("ValueError: Port could not be cast to integer value as '$text'") }
+        port = std.num.min(port * 10 + (text.byte(i) - '0').to_u64(), 100_000)
+    }
+    if port > 65535 { fail crash("ValueError: Port out of range 0-65535") }
+    .Some(port)
+}
+
+/// What follows the host in a request: path and query, never empty.
+fn Url.target(u: Url) -> str {
+    let out = u.path.clone()
+    if u.params.len() > 0 { out = "$out;${u.params}" }
+    if out.is_empty() { out = "/" }
+    if u.query.len() > 0 { out = "$out?${u.query}" }
+    // `requests` keeps two slashes from looking like a host.
+    let from: u64 = 0
+    while from + 1 < out.len() && out.byte(0) == '/' && out.byte(from + 1) == '/' { from += 1 }
+    quote(out[from..out.len()], "!$$&'()*+,;=:@/?%")
+}
+
+/// `urljoin(base, url)` where `url` has no host. `base` is an `http` or `https` URL.
+fn join_url(base: str, url: str) -> str fails { Stop } {
+    if url.is_empty() { return base.clone() }
+    let b = parse_url(base)?
+    let u = parse_url(url)?
+    if u.scheme.len() > 0 && u.scheme != b.scheme { return url.clone() }
+    let query = u.query.clone()
+    let fragment = u.fragment.clone()
+    if u.path.is_empty() && u.params.is_empty() {
+        if query.is_empty() { query = b.query.clone() }
+        return Url { scheme: b.scheme, netloc: b.netloc, path: b.path, params: b.params, query, fragment }.text()
+    }
+    let segments: Vec<str> = []
+    if !u.path.starts_with("/") {
+        for s in b.path.split("/") { segments.push(s.clone()) }
+        if segments[segments.len() - 1] != "" { segments.truncate(segments.len() - 1) }
+        for s in u.path.split("/") { segments.push(s.clone()) }
+        let kept: Vec<str> = []
+        for i in 0..segments.len() {
+            if i == 0 || i + 1 == segments.len() || segments[i] != "" { kept.push(segments[i].clone()) }
+        }
+        segments = kept
+    } else {
+        for s in u.path.split("/") { segments.push(s.clone()) }
+    }
+    let out: Vec<str> = []
+    for s in segments {
+        if s == ".." { if out.len() > 0 { out.truncate(out.len() - 1) } } else if s != "." { out.push(s.clone()) }
+    }
+    let last: view str = segments[segments.len() - 1]
+    if last == "." || last == ".." { out.push("") }
+    let path = ""
+    for i in 0..out.len() { path.push(if i == 0 { "" } else { "/" }); path.push(out[i]) }
+    if path.is_empty() { path = "/" }
+    Url { scheme: b.scheme, netloc: b.netloc, path, params: u.params, query, fragment }.text()
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let t: [u8] = s
+    for c in t { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `urllib.parse.quote(s, safe=safe)`.
+fn quote(s: [u8], safe: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let set: [u8] = "0123456789ABCDEF"
+    for c in s {
+        if is_letter(c) || is_digit(c) || c == '_' || c == '.' || c == '-' || c == '~' || find_byte(safe, 0, c).is_some() {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(set[(c >> 4).to_u64()])
+            out.push_byte(set[(c & 15).to_u64()])
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `quote_plus`, as `urlencode` writes values.
+fn quote_plus(s: str) -> str { quote(s, " ").replace(" ", "+") }
+
+/// `requote_uri`.
+fn requote(url: str) -> str {
+    let s: [u8] = url
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let at: u64 = 0
+    while at < s.len() {
+        if s[at] == '%' && at + 2 < s.len() && is_alnum(s[at + 1]) && is_alnum(s[at + 2]) {
+            let hi = hex_value(s[at + 1])
+            let lo = hex_value(s[at + 2])
+            // One bad escape, and every `%` is taken literally.
+            if hi > 15 || lo > 15 { return quote(url, "!#$$&'()*+,/:;=?@[]~") }
+            let c = hi * 16 + lo
+            if is_alnum(c) && c < 0x80 || c == '-' || c == '.' || c == '_' || c == '~' {
+                out.push_byte(c)
+                at += 3
+                continue
+            }
+        }
+        out.push_byte(s[at])
+        at += 1
+    }
+    quote(out, "!#$$%&'()*+,/:;=?@[]~")
+}
+
+fn is_alnum(c: u8) -> bool { is_letter(c) || is_digit(c) || c >= 0x80 }
+
+/// The value of a hex digit, or 16.
+fn hex_value(c: u8) -> u8 {
+    if is_digit(c) { return c - '0' }
+    if (c | 0x20) >= 'a' && (c | 0x20) <= 'f' { (c | 0x20) - 'a' + 10 } else { 16 }
+}
+
+/// `urllib.parse.unquote`.
+fn unquote(s: str) -> str {
+    let t: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    let at: u64 = 0
+    while at < t.len() {
+        if t[at] == '%' && at + 2 < t.len() && hex_value(t[at + 1]) < 16 && hex_value(t[at + 2]) < 16 {
+            out.push_byte(hex_value(t[at + 1]) * 16 + hex_value(t[at + 2]))
+            at += 3
+        } else {
+            out.push_byte(t[at])
+            at += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
