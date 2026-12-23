@@ -1,0 +1,104 @@
+/// The Python process and the pipes to it. `std.sys` can start a program, but not hand it more than three
+/// open files, and every worker needs two of its own. So this asks the C library.
+///
+/// The only file of `src/python` that may call it: `tools/libc_gate.py` checks that.
+namespace detect_secrets.python
+
+/// The program's ends of a pair of pipes.
+@derive(Copy)
+struct Link {
+    reading: i32,
+    writing: i32,
+}
+
+/// A started process.
+struct Child {
+    pid: i32,
+    ours: Vec<Link>,
+    /// The other ends, by the numbers they have in the process.
+    theirs: Vec<Link>,
+}
+
+/// Starts `program` with `count` pairs of pipes and adds the numbers of its first pair to `words`.
+fn Child.start(program: str, move words: Vec<str>, environment: Vec<str>, count: u64) -> Child
+needs { std.os.Libc, std.sys.Process, std.sys.ProcSys } fails { std.os.Errno } {
+    let ours: Vec<Link> = []
+    let theirs: Vec<Link> = []
+    try {
+        for _ in 0..count {
+            let down = std.sys.PipePair { read: -1, write: -1 }
+            let up = std.sys.PipePair { read: -1, write: -1 }
+            let _ = std.sys.ProcSys.pipe(mut down)?
+            ours.push(Link { reading: -1, writing: down.write })
+            theirs.push(Link { reading: down.read, writing: -1 })
+            let _ = std.sys.ProcSys.pipe(mut up)?
+            ours[ours.len() - 1].reading = up.read
+            theirs[theirs.len() - 1].writing = up.write
+        }
+        words.push("${theirs[0].reading}")
+        words.push("${theirs[0].writing}")
+        let pid = std.sys.SpawnPid { value: 0 }
+        let _ = std.sys.ProcSys.spawn_attrs(mut pid, program, .None, .None, words, environment)?
+        // Writing to a process that is gone must be an error, not the end of this program.
+        std.sys.Process.ignore_sigpipe()
+        for l in theirs { l.close() }
+        Child { pid: pid.value, ours, theirs }
+    } catch { e => {
+        for l in ours { l.close() }
+        for l in theirs { l.close() }
+        fail e
+    } }
+}
+
+/// Waits for a process to end.
+fn wait(pid: i32) -> std.sys.Exit needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    while true {
+        try {
+            let _ = std.sys.ProcSys.wait(pid, mut status, 0)?
+            break
+        } catch { std.os.Errno { code } => { if code != std.os.EINTR { return .Unknown } } }
+    }
+    std.sys.wait_exit(status.value)
+}
+
+fn Link.close(l: Link) needs { std.os.Libc } {
+    for raw in [l.reading, l.writing] {
+        if raw < 0 { continue }
+        let fd = std.os.from_raw(raw)
+        // There is nothing to do about a failure.
+        let _ = try { std.os.close(move fd)?; true } catch { std.os.Errno { .. } => false }
+    }
+}
+
+fn Link.write(l: Link, data: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.write_raw_all(l.writing, data.view_of())?
+}
+
+fn Link.send(l: Link, head: std.bytes.Bytes, body: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let frame = std.bytes.Bytes.with_capacity(8 + head.len() + body.len())
+    frame.push_u32_le(head.len().to_u32())
+    frame.push_u32_le(body.len().to_u32())
+    frame.push_bytes(head.view_of())
+    frame.push_bytes(body)
+    std.os.write_raw_all(l.writing, frame.view_of())?
+}
+
+/// The next message, or `.None` if the other side is gone.
+fn Link.receive(l: Link) -> Option<detect_secrets.pyjson.Value> needs { std.os.Libc } fails { std.os.Errno } {
+    let data = std.bytes.Bytes.new()
+    let fd = std.os.from_raw(l.reading)
+    defer { let _ = std.os.into_raw(move fd) }
+    while data.len() < 8 {
+        if data.read_from_fd_upto(fd, 8 - data.len())? == 0 { return .None }
+    }
+    let len: u64 = 0
+    for i in 0..4 { len |= data.byte(i).to_u64() << (8 * i) }
+    data.clear()
+    data.reserve(len)
+    while data.len() < len {
+        if data.read_from_fd_upto(fd, len - data.len())? == 0 { return .None }
+    }
+    let message = try { data.to_str()? } catch { std.Malformed { .. } => return .None }
+    try { .Some(detect_secrets.pyjson.parse(message)?) } catch { detect_secrets.pyjson.Bad { .. } => .None }
+}
