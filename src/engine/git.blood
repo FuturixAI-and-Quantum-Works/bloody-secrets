@@ -1,0 +1,141 @@
+/// The files git tracks, from `git ls-files`.
+namespace detect_secrets.git
+
+/// What `git ls-files` printed, split as Python's `splitlines()` does and sorted by byte.
+///
+/// Names git had to quote stay quoted, so they match no file. The original has the same flaw.
+pub struct Tracked {
+    priv text: str,
+    priv at: Vec<Range>,
+    /// Some name holds a character Python takes for a line ending, so `at` has pieces of names.
+    pub broken: bool,
+}
+
+@derive(Copy)
+priv struct Range {
+    lo: u64,
+    hi: u64,
+}
+
+/// How many names there are.
+pub fn Tracked.len(t: Tracked) -> u64 { t.at.len() }
+
+/// Name `index`.
+pub fn Tracked.name(t: Tracked, index: u64) -> view str { t.text[t.at[index].lo..t.at[index].hi] }
+
+priv fn Tracked.bytes(t: Tracked, index: u64) -> [u8] {
+    let b: [u8] = t.text
+    b[t.at[index].lo..t.at[index].hi]
+}
+
+/// The first name that is not below `name`.
+priv fn Tracked.lower_bound(t: Tracked, name: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = t.at.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.bytes.cmp(t.bytes(mid), name) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Where `name` is. `near` is a guess that is tried first.
+pub fn Tracked.find(t: Tracked, name: str, near: u64) -> Option<u64> {
+    if near < t.at.len() && std.bytes.eq(t.bytes(near), name) { return .Some(near) }
+    let at = t.lower_bound(name)
+    if at < t.at.len() && std.bytes.eq(t.bytes(at), name) { .Some(at) } else { .None }
+}
+
+/// The first name inside directory `dir`. Names inside it are next to each other.
+pub fn Tracked.first_inside(t: Tracked, dir: str) -> u64 { t.lower_bound("$dir/") }
+
+/// Reads the output of `git ls-files`.
+pub fn Tracked.parse(move text: str) -> Tracked {
+    let at: Vec<Range> = []
+    let b: [u8] = text
+    let ascii = std.bytes.is_ascii(b)
+    let broken = false
+    let lo: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        // Git quotes every ASCII control character, so only `\n` and the wide ones can appear.
+        if ascii { i = std.bytes.find_byte(b, i, b.len(), '\n') }
+        let size = if i < b.len() { line_ending(b, i) } else { 0 }
+        if size > 0 {
+            if b[i] != '\n' { broken = true }
+            at.push(Range { lo, hi: i })
+            lo = i + size
+            i = lo
+        } else {
+            i += 1
+        }
+    }
+    if lo < b.len() { at.push(Range { lo, hi: b.len() }) }
+    let sorted = true
+    for n in 1..at.len() {
+        if std.bytes.cmp(b[at[n - 1].lo..at[n - 1].hi], b[at[n].lo..at[n].hi]) is .Greater { sorted = false }
+    }
+    if !sorted {
+        at.sort_by { (x: Range, y: Range) -> Ordering => std.bytes.cmp(b[x.lo..x.hi], b[y.lo..y.hi]) }
+    }
+    Tracked { text, at, broken }
+}
+
+priv fn line_ending(b: [u8], i: u64) -> u64 {
+    if b[i] == '\n' { return 1 }
+    if b[i] == 0xc2 && i + 1 < b.len() && b[i + 1] == 0x85 { return 2 }
+    if b[i] == 0xe2 && i + 2 < b.len() && b[i + 1] == 0x80 && (b[i + 2] == 0xa8 || b[i + 2] == 0xa9) { return 3 }
+    0
+}
+
+/// `get_root_directory`: the top of the work tree around `dir`, or around the working directory if
+/// `dir` is empty. `.None` when git says there is none; git prints why by itself.
+pub fn top_level(dir: str) -> Option<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = run(dir, ["rev-parse", "--show-toplevel"], .Inherit)?
+    let .Some(text) = out else { return .None }
+    .Some(strip(text))
+}
+
+/// `git -C top ls-files`. `.None` when git fails.
+pub fn ls_files(top: str) -> Option<Tracked> needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = run(top, ["ls-files"], .Null)?
+    if move out is .Some(text) { .Some(Tracked.parse(move text)) } else { .None }
+}
+
+priv fn run(dir: str, args: Vec<str>, stderr: std.sys.Stream) -> Option<str>
+needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    if !dir.is_empty() {
+        std.sys.arg(mut cmd, "-C")
+        std.sys.arg(mut cmd, dir)
+    }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stderr = stderr.clone()
+    let out = std.sys.run_bytes(cmd, 0)?
+    if out.truncated { fail std.sys.io_of(std.os.EFBIG, "git") }
+    if !(out.status is .Code(0)) { return .None }
+    // Python stops with a traceback here too.
+    let text = try { std.Vec.into_str(move out.stdout)? } catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, "git output")
+    }
+    .Some(text)
+}
+
+/// Python's `str.strip()`.
+priv fn strip(s: str) -> str {
+    let one = detect_secrets.model.Lines.new()
+    one.push(s)
+    one.rstrip()
+    let end = one.line(0).len()
+    let start: u64 = 0
+    for c in s.chars() {
+        let space = c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xa0
+            || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f
+            || c == 0x205f || c == 0x3000
+        if !space { break }
+        start += if c < 0x80 { 1 } else if c < 0x800 { 2 } else { 3 }
+    }
+    if start >= end { return "" }
+    let kept: view str = s[start..end]
+    kept.to_owned()
+}

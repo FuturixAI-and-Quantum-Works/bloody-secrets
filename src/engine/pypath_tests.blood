@@ -1,0 +1,13 @@
+namespace detect_secrets.pypath
+
+test "paths follow posixpath" {
+    assert join("a", "b") == "a/b" && join("a/", "b") == "a/b" && join("", "b") == "b"
+    assert join("a", "/b") == "/b" && join("a", "") == "a/"
+    assert normpath("") == "." && normpath("//a/./b//../c/") == "//a/c" && normpath("///a") == "/a"
+    assert normpath("../../a/..") == "../.." && normpath("/../a") == "/a" && normpath("a/b.c") == "a/b.c"
+    assert relpath("/w", "a/../b", "") == "b" && relpath("/w", "x", "/w/y/z") == "../../x"
+    assert relpath("/w", ".", "") == "."
+    assert cut_at("/w/a", "/w") == 3 && cut_at("/etc/x", "/") == 2
+    assert cut_at("/\u{e9}\u{e9}/x", "/w") == 5
+    assert cut_at("/w", "/long") == 2
+}

@@ -12,7 +12,10 @@ pub struct Scanner {
 pub struct Work {
     priv detect: detect_secrets.detect.Work,
     priv filters: detect_secrets.filters.Work,
-    priv lines: detect_secrets.model.Lines,
+    /// The file's own lines.
+    priv raw: detect_secrets.model.Lines,
+    /// The lines a transformer made.
+    priv made: detect_secrets.model.Lines,
     priv hits: Vec<detect_secrets.model.Hit>,
 }
 
@@ -21,23 +24,170 @@ pub fn Work.new(s: Scanner) -> Work {
     Work {
         detect: detect_secrets.detect.Work.new(s.detectors),
         filters: detect_secrets.filters.Work.new(s.filters),
-        lines: detect_secrets.model.Lines.new(),
+        raw: detect_secrets.model.Lines.new(),
+        made: detect_secrets.model.Lines.new(),
         hits: [],
     }
 }
 
+/// `--only-allowlisted` met a file with no lines, where the original stops with a `ValueError`.
+@derive(Show)
+pub struct EmptyFile { pub name: str }
+
 /// `scan_file` on a file's bytes, with no I/O. `name` is the path the original would see. This is
-/// what a Python binding will call.
+/// what a Python binding will call. Filters that look only at the name are the caller's job.
 pub fn Scanner.scan_bytes(
     s: Scanner, name: str, data: [u8], mut work: Work, mut out: Vec<detect_secrets.model.Secret>,
-) {}
+) {
+    let owned = std.bytes.Bytes.with_capacity(data.len())
+    owned.push_bytes(data)
+    s.scan_owned(name, move owned, mut work, mut out)
+}
 
-/// `get_files_to_scan`: paths relative to `root`, or to the working directory if it is empty.
-pub fn list_files(paths: Vec<str>, all_files: bool, root: str) -> Vec<str>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } { [] }
+/// `scan_bytes` for a caller that can give its buffer away, which saves a copy.
+pub fn Scanner.scan_owned(
+    s: Scanner, name: str, move data: std.bytes.Bytes, mut work: Work, mut out: Vec<detect_secrets.model.Secret>,
+) {
+    let .Some(text) = decode(move data) else { return }
+    let kind = detect_secrets.detect.file_type(name)
+    let made = first_transform(text, kind, mut work.made)
+    work.raw.adopt(move text)
+    let found = if made { s.scan_made(name, kind, mut work, mut out) } else {
+        s.scan_lines(name, kind, work.raw, mut work.detect, mut work.filters, mut work.hits, mut out)
+    }
+    if found || !(kind is .Other) { return }
+    work.made.clear()
+    if detect_secrets.transform.ini.transform(work.raw.file_text(), true, mut work.made) {
+        let _ = s.scan_made(name, kind, mut work, mut out)
+    }
+}
 
-/// `SecretsCollection.scan_files` over `cores` workers; 0 means one per CPU.
-pub fn Scanner.scan_files(s: Scanner, files: Vec<str>, root: str, cores: u64) -> detect_secrets.state.Collection
-needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    detect_secrets.state.Collection.new()
+/// `get_transformed_file` without the eager transformers. False means "use the file's own lines",
+/// which also covers a transformer that succeeds with nothing.
+priv fn first_transform(text: str, kind: detect_secrets.model.FileType, mut made: detect_secrets.model.Lines) -> bool {
+    made.clear()
+    if detect_secrets.transform.ini.transform(text, false, mut made) { return made.len() > 0 }
+    if !(kind is .Yaml) { return false }
+    made.clear()
+    detect_secrets.transform.yaml.transform(text, mut made) && made.len() > 0
+}
+
+priv fn Scanner.scan_made(
+    s: Scanner, name: str, kind: detect_secrets.model.FileType, mut work: Work,
+    mut out: Vec<detect_secrets.model.Secret>,
+) -> bool {
+    work.made.rstrip()
+    s.scan_lines(name, kind, work.made, mut work.detect, mut work.filters, mut work.hits, mut out)
+}
+
+/// `_process_line_based_plugins`. Says whether anything survived the filters.
+///
+/// The original filters a line before searching it. Filters have no side effects, so asking them
+/// only about lines with a hit gives the same secrets.
+priv fn Scanner.scan_lines(
+    s: Scanner, name: str, kind: detect_secrets.model.FileType, lines: detect_secrets.model.Lines,
+    mut detect: detect_secrets.detect.Work, mut filters: detect_secrets.filters.Work,
+    mut hits: Vec<detect_secrets.model.Hit>, mut out: Vec<detect_secrets.model.Secret>,
+) -> bool {
+    hits.clear()
+    s.detectors.scan(lines, kind, mut detect, mut hits)
+    let before = out.len()
+    let i: u64 = 0
+    while i < hits.len() {
+        let at = hits[i].line.to_u64()
+        let line = lines.line(at)
+        // Not stripped, as in the original. A comment that must end the line can tell.
+        let previous = if at == 0 { line[0..0] } else { lines.unstripped(at - 1) }
+        let skip = s.filters.skips_line(name, line, previous, mut filters)
+        while i < hits.len() && hits[i].line == at {
+            if !skip { s.keep(name, line, previous, at + 1, hits[i], mut filters, mut out) }
+            i += 1
+        }
+    }
+    out.len() > before
+}
+
+/// Adds the secret behind `hit` unless a filter ignores it.
+priv fn Scanner.keep(
+    s: Scanner, name: str, line: [u8], previous: [u8], number: u64, hit: detect_secrets.model.Hit,
+    mut filters: detect_secrets.filters.Work, mut out: Vec<detect_secrets.model.Secret>,
+) {
+    let plugin: view str = s.settings.plugins[hit.plugin].name
+    let subject = detect_secrets.filters.Subject {
+        filename: name, line, previous_line: previous, plugin, secret: hit.secret,
+    }
+    if s.filters.skips_secret(subject, mut filters) { return }
+    let value = line[hit.secret.lo..hit.secret.hi]
+    let text = try { std.text.from_utf8_slice(value)? } catch {
+        std.Malformed { .. } => { assert false; "" }
+    }
+    out.push(detect_secrets.model.Secret {
+        kind: (detect_secrets.detect.secret_type(plugin) ?? plugin).to_owned(),
+        filename: name.clone(),
+        hash: detect_secrets.state.sha1_hex(value),
+        line_number: number,
+        value: .Some(text),
+    })
+}
+
+/// The name `--string` scans under.
+pub const ADHOC_NAME: str = "adhoc-string-scan"
+
+priv const ALLOWLIST: str = "detect_secrets.filters.allowlist.is_line_allowlisted"
+
+/// `scan_line`, for `--string`. Secrets come in plugin order, with line number 0.
+///
+/// Of the filters that look at a whole line, the original reaches only `is_line_allowlisted` here:
+/// the others need neither the secret nor the context, and those are the two things it asks by.
+pub fn Scanner.scan_line(s: Scanner, line: str, mut work: Work, mut out: Vec<detect_secrets.model.Secret>) {
+    let bytes: [u8] = line
+    for f in s.settings.filters {
+        if f.name == ALLOWLIST && detect_secrets.filters.is_allowlisted(ADHOC_NAME, bytes, bytes[0..0], mut work.filters) {
+            return
+        }
+    }
+    work.hits.clear()
+    for plugin in 0..s.settings.plugins.len() {
+        s.detectors.scan_eager(plugin.to_u32(), bytes, .Other, mut work.detect, mut work.hits)
+    }
+    for hit in work.hits { s.keep(ADHOC_NAME, bytes, bytes[0..0], 0, hit, mut work.filters, mut out) }
+}
+
+/// `scan_for_allowlisted_secrets_in_file` on a file's bytes: only lines marked as allowed. False if
+/// the bytes aren't text, so nothing was looked at.
+///
+/// `s` must come from settings without `is_line_allowlisted`: the original disables that filter
+/// when it reaches its first readable file, and its output then no longer lists it.
+pub fn Scanner.scan_allowlisted_bytes(
+    s: Scanner, name: str, move data: std.bytes.Bytes, mut work: Work, mut out: Vec<detect_secrets.model.Secret>,
+) -> bool fails { EmptyFile } {
+    let .Some(text) = decode(move data) else { return false }
+    let kind = detect_secrets.detect.file_type(name)
+    if first_transform(text, kind, mut work.made) {
+        work.made.rstrip()
+        s.scan_allowlisted_lines(name, kind, work.made, mut work.detect, mut work.filters, mut work.hits, mut out)
+        return true
+    }
+    work.raw.adopt(move text)
+    if work.raw.len() == 0 { fail EmptyFile { name: name.clone() } }
+    s.scan_allowlisted_lines(name, kind, work.raw, mut work.detect, mut work.filters, mut work.hits, mut out)
+    true
+}
+
+priv fn Scanner.scan_allowlisted_lines(
+    s: Scanner, name: str, kind: detect_secrets.model.FileType, lines: detect_secrets.model.Lines,
+    mut detect: detect_secrets.detect.Work, mut filters: detect_secrets.filters.Work,
+    mut hits: Vec<detect_secrets.model.Hit>, mut out: Vec<detect_secrets.model.Secret>,
+) {
+    hits.clear()
+    s.detectors.scan(lines, kind, mut detect, mut hits)
+    for hit in hits {
+        let at = hit.line.to_u64()
+        let line = lines.line(at)
+        // Unlike a normal scan, the context here is made of stripped lines.
+        let previous = if at == 0 { line[0..0] } else { lines.line(at - 1) }
+        if !detect_secrets.filters.is_allowlisted(name, line, previous, mut filters) { continue }
+        if s.filters.skips_line(name, line, previous, mut filters) { continue }
+        s.keep(name, line, previous, at + 1, hit, mut filters, mut out)
+    }
 }

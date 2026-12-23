@@ -1,0 +1,117 @@
+/// Python's `posixpath` on UTF-8 text. Nothing here touches the file system.
+namespace detect_secrets.pypath
+
+/// `os.path.join(a, b)`.
+pub fn join(a: str, b: str) -> str {
+    let out = std.text.with_capacity(a.len() + b.len() + 1)
+    if !b.starts_with("/") && !a.is_empty() {
+        out.push(a)
+        if !a.ends_with("/") { out.push("/") }
+    }
+    out.push(b)
+    out
+}
+
+/// `os.path.normpath(path)`.
+pub fn normpath(path: str) -> str {
+    if is_normal(path) { return path.clone() }
+    // POSIX lets two leading slashes mean something else, and Python keeps exactly two.
+    let root = if !path.starts_with("/") { "" } else if path.starts_with("//") && !path.starts_with("///") { "//" } else { "/" }
+    let kept: Vec<view str> = []
+    for part in std.text.split_views(path, "/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." && (root.is_empty() && kept.is_empty() || !kept.is_empty() && kept[kept.len() - 1] == "..") {
+            kept.push(part.clone())
+        } else if part != ".." {
+            kept.push(part.clone())
+        } else if !kept.is_empty() {
+            kept.truncate(kept.len() - 1)
+        }
+    }
+    let out = std.text.with_capacity(path.len())
+    out.push(root)
+    for i in 0..kept.len() {
+        if i > 0 { out.push("/") }
+        out.push(kept[i])
+    }
+    if out.is_empty() { "." } else { out }
+}
+
+/// Whether `normpath` would change nothing. May say false for a path that is fine.
+priv fn is_normal(path: str) -> bool {
+    let b: [u8] = path
+    if b.len() == 0 || (b.len() > 1 && b[b.len() - 1] == '/') { return false }
+    for i in 0..b.len() {
+        // A part that is empty or starts with a dot needs a closer look.
+        if (b[i] == '/' || b[i] == '.') && (i == 0 && b[i] == '.' || i > 0 && b[i - 1] == '/') { return false }
+    }
+    true
+}
+
+/// `os.path.abspath(path)` with `cwd` as the working directory.
+pub fn abspath(cwd: str, path: str) -> str {
+    if path.starts_with("/") { return normpath(path) }
+    normpath(join(cwd, path))
+}
+
+/// `os.path.relpath(path, start)`. Python fails on an empty `path`; the caller must not pass one.
+pub fn relpath(cwd: str, path: str, start: str) -> str {
+    let from = abspath(cwd, start)
+    let to = abspath(cwd, path)
+    let a = parts(from)
+    let b = parts(to)
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && a[same] == b[same] { same += 1 }
+    let out = ""
+    for _ in same..a.len() { push_part(mut out, "..") }
+    for i in same..b.len() { push_part(mut out, b[i]) }
+    if out.is_empty() { "." } else { out }
+}
+
+priv fn parts(path: str) -> Vec<view str> {
+    let out: Vec<view str> = []
+    for part in std.text.split_views(path, "/") {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    out
+}
+
+priv fn push_part(mut out: str, part: str) {
+    if !out.is_empty() { out.push("/") }
+    out.push(part)
+}
+
+/// Where `path[len(prefix + '/'):]` starts, in bytes. Python counts characters, so a path that isn't
+/// inside `prefix` is cut somewhere arbitrary, but always at the same place.
+pub fn cut_at(path: str, prefix: str) -> u64 {
+    let n = prefix.len()
+    if path.len() > n && path.starts_with(prefix) && path.byte(n) == '/' { return n + 1 }
+    let skip = chars(prefix) + 1
+    let b: [u8] = path
+    let at: u64 = 0
+    while at < b.len() {
+        if !is_continuation(b[at]) {
+            if skip == 0 { break }
+            skip -= 1
+        }
+        at += 1
+    }
+    at
+}
+
+priv fn chars(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    for c in b {
+        if !is_continuation(c) { n += 1 }
+    }
+    n
+}
+
+@inline
+priv fn is_continuation(c: u8) -> bool { (c & 0xc0) == 0x80 }
+
+/// `convert_local_os_path` on Linux.
+pub fn convert_local(path: str) -> str {
+    if path.contains("\\") { path.replace("\\", "/") } else { path.clone() }
+}
