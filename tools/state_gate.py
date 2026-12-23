@@ -1,23 +1,38 @@
 #!/usr/bin/env python3
 """Check `src/state` against the reference: JSON, float repr, collections, baselines, settings.
 
-Run with the reference interpreter: .venv-plain/bin/python tools/state_gate.py [-k PART] [--scale N]
+Run with both reference interpreters, which have different filters:
+    .venv-plain/bin/python tools/state_gate.py [-k PART] [--scale N]
+    .venv-extras/bin/python tools/state_gate.py -k baseline
 Inputs are made with a fixed seed. Every output byte is compared.
 """
 import argparse
+import copy
 import json
 import math
+import os
 import random
 import struct
 import subprocess
 import sys
+from collections import Counter
 
+from detect_secrets import settings
+from detect_secrets.core import baseline
+from detect_secrets.core.log import log
+from detect_secrets.core.secrets_collection import SecretsCollection
+from detect_secrets.filters import gibberish
+from detect_secrets.filters import wordlist
 from refenv import BUILD
 from refenv import build
 from refenv import CACHE
 from refenv import check_reference
 from refenv import REF
 
+PROFILE = 'extras' if wordlist.is_feature_enabled() else 'plain'
+WORD_LIST = 'detect_secrets.filters.wordlist.should_exclude_secret'
+GIBBERISH = 'detect_secrets.filters.gibberish.should_exclude_secret'
+MODEL = 'detect_secrets/filters/gibberish/rfc.model'
 
 def run(mode: str, rows) -> list:
     CACHE.mkdir(exist_ok=True)
@@ -32,16 +47,23 @@ def run(mode: str, rows) -> list:
 def compare(title: str, inputs, want, got) -> bool:
     bad = [i for i in range(max(len(want), len(got))) if want[i:i + 1] != got[i:i + 1]]
     for i in bad[:5]:
-        print(f'FAIL {title} #{i}: {str(inputs[i])[:600]}\n  python {show(want[i:i + 1])}\n  blood  {show(got[i:i + 1])}')
+        w, g = (show(rows[i]) if i < len(rows) else '(nothing)' for rows in (want, got))
+        at = next((n for n, (x, y) in enumerate(zip(w, g)) if x != y), min(len(w), len(g)))
+        from_ = max(at - 150, 0)
+        print(f'FAIL {title} #{i}: {ascii(inputs[i])[:300]}\n  python {w[from_:at + 80]}\n  blood  {g[from_:at + 80]}')
     print(f'{title}: {len(want)} cases, {len(bad)} wrong')
     return not bad
 
 
-def show(row) -> str:
-    try:
-        return ascii(' | '.join(bytes.fromhex(part).decode() for part in row[0].split(' ')))[:900]
-    except (ValueError, IndexError):
-        return ascii(row)[:900]
+def show(row: str) -> str:
+    """Hex fields decoded, the others as they are."""
+    fields = []
+    for field in row.split(' '):
+        try:
+            fields.append(bytes.fromhex(field).decode())
+        except ValueError:
+            fields.append(field)
+    return ascii(' | '.join(fields))
 
 
 # JSON
@@ -157,7 +179,294 @@ def check_float(scale: int) -> bool:
     return compare('float repr', want, want, run('float', [struct.pack('>d', v).hex() for v in values]))
 
 
-PARTS = {'json': check_json, 'float': check_float}
+# Baselines
+
+NAMES = ['AWSKeyDetector', 'Base64HighEntropyString', 'HexHighEntropyString', 'KeywordDetector', 'SlackDetector']
+FILTERS = [
+    'detect_secrets.filters.common.is_baseline_file', 'detect_secrets.filters.common.is_invalid_file',
+    'detect_secrets.filters.heuristic.is_non_text_file', 'detect_secrets.filters.heuristic.is_lock_file',
+    'detect_secrets.filters.heuristic.IS_LOCK_FILE', 'Zz.filter', 'zZ.\u0130\u00c9filter', 'zz.filter',
+    'detect_secrets.filters.regex.should_exclude_line', WORD_LIST, GIBBERISH,
+]
+VERSIONS = [
+    '0.9.0', '0.11.9', '0.12.0', '0.12.7', '0.13.1', '0.14.3', '1.0.0', '1.0.3', '1.1.0', '1.2.0', '1.4.0', '1.5.0', '1.5.1',
+    '1.10.0', '2.0.0',
+]
+ODD_VERSIONS = [
+    '', '1', '1.2', '1.2.3.4', '1.x.0', '1..0', '1.5.0rc1', 'v1.0.0', ' 1.0 . 1', '+1.0.0', '-1.0.0', '1.-1.0', '01.05.00',
+    '1_0.0.0', '1.0_.0', '1.0__1.0', '\u0661.\u0660.0', '1.0.0\n', '1.0.\x1c0', '1.0.\x1c\u0660', '1.0.0\xa0', '\u00b2.0.0',
+    '0.0.' + '9' * 4300, '0.0.' + '9' * 4301, '\ud8000.1.2', '1.0.- 1', '1.0.', None, 1, 1.5, True, [], ['1', '0', '0'], {},
+]
+ODD = [None, True, False, 0, 1, -1, 3, 2.5, 0.0, '', 'x', 'a\\b', '\ud800', [], ['x'], [[]], [{}], [None], {}, {'a': 1}, 10 ** 30]
+
+
+def random_secret(rng, name):
+    item = {
+        'type': rng.choice(['AWS Access Key', 'Secret Keyword', 'Slack Token', '\uffff', '\U0001f511']),
+        'filename': name,
+        'hashed_secret': rng.choice(['0', '1', '2', '\ue000', '\U00010000']) * rng.choice([1, 40]),
+    }
+    if name.startswith('o'):    # Filed under another name, as with `-C`.
+        item['filename'] = 'root/' + name
+    if rng.random() < 0.8:
+        item['is_verified'] = rng.random() < 0.3
+    if rng.random() < 0.8:
+        item['line_number'] = rng.choice([0, 1, 2, 3, 10, 2 ** 40])
+    if rng.random() < 0.3:
+        item['is_secret'] = rng.choice([True, False, None])
+    return item
+
+
+def random_results(rng):
+    names = ['a.py', 'b.py', 'a\\b', 'a/b', 'other', 'A', '\ue000', '\U0001f511', '\udce9.py', 'empty']
+    size = 60 if rng.random() < 0.05 else 5
+    results = {}
+    for name in rng.sample(names, rng.randrange(6)):
+        results[name] = [random_secret(rng, name) for _ in range(rng.randrange(size))]
+        if size > 5:
+            for item in results[name]:
+                item['hashed_secret'] = f'{rng.randrange(50):040x}'
+    return results
+
+
+def random_baseline(rng):
+    version = rng.choice(VERSIONS)
+    major, minor, _ = map(int, version.split('.'))
+    out = {'generated_at': '2020-01-01T00:00:00Z', 'version': version}
+    plugins = [{'name': name} for name in rng.sample(NAMES, rng.randrange(len(NAMES) + 1))]
+    for plugin in plugins:
+        if 'Entropy' in plugin['name'] and (major == 0 or rng.random() < 0.8):
+            key = 'limit' if major else 'hex_limit' if plugin['name'].startswith('Hex') else 'base64_limit'
+            plugin[key] = rng.choice([4.5, 3, 3.0, 0, 8, 4.25])
+        if plugin['name'] == 'KeywordDetector' and rng.random() < 0.7:
+            plugin['keyword_exclude'] = rng.choice([None, '', 'x+', '\u00e9'])
+        if rng.random() < 0.05:
+            plugin['path'] = 'file:///nowhere.py'
+    if major:
+        filters = []
+        for path in rng.sample(FILTERS, rng.randrange(7)):
+            item = {'path': path}
+            if path == WORD_LIST:
+                item.update(min_length=rng.choice([3, 5]), file_name='test_data/word_list.txt', file_hash='old')
+            elif path == GIBBERISH:
+                item['limit'] = rng.choice([3.7, 4])
+                if rng.random() < 0.6:
+                    item.update(model=rng.choice([None, '', MODEL, 'nope.model']), file_hash='old')
+            elif rng.random() < 0.3:
+                item.update(pattern=['x'], filename='y')
+            filters.append(dict(rng.sample(list(item.items()), len(item))))
+        out['filters_used'] = filters
+    else:
+        if minor < 12:
+            out['exclude_regex'] = rng.choice(['', 'x', None])
+        else:
+            out['exclude'] = rng.choice([{'files': 'x', 'lines': None}, {'files': None, 'lines': 'y'}, {}, None,
+                                         {'files': 'a', 'lines': 'b'}])
+            out['word_list'] = rng.choice([{'file': None, 'hash': None}, {}, None,
+                                           {'file': 'test_data/word_list.txt', 'hash': 'h'}])
+        if rng.random() < 0.05:
+            out['custom_plugin_paths'] = rng.choice([[], ['nope.py'], None, ''])
+    out['plugins_used'] = plugins
+    out['results'] = random_results(rng)
+    for key in list(out):
+        if rng.random() < 0.02:
+            del out[key]
+    return dict(rng.sample(list(out.items()), len(out))) if rng.random() < 0.5 else out
+
+
+def mutate_tree(rng, value):
+    """Change one random place in `value`."""
+    spots, stack = [], [value]
+    while stack:
+        node = stack.pop()
+        keys = list(node) if isinstance(node, dict) else range(len(node)) if isinstance(node, list) else ()
+        for key in keys:
+            spots.append((node, key))
+            stack.append(node[key])
+    if not spots:
+        return
+    node, key = rng.choice(spots)
+    action = rng.random()
+    if action < 0.3:
+        del node[key]
+    elif action < 0.8:
+        node[key] = copy.deepcopy(rng.choice(ODD))
+    elif isinstance(node, dict):
+        node[rng.choice(['name', 'path', 'limit', 'extra', 'type', 'filename', 'is_secret', 'line_number'])] = node[key]
+    else:
+        node.append(copy.deepcopy(node[key]))
+
+
+def open_path(name, *args):
+    """`open`, but a mutated name such as 1 must not close this script's own stdout."""
+    if isinstance(name, int):
+        raise OSError('a file descriptor')
+    return open(name, *args)
+
+
+def reset_settings():
+    settings.get_settings.cache_clear()
+    settings.get_plugins.cache_clear()
+    settings.get_filters.cache_clear()
+    gibberish.get_model.cache_clear()
+    wordlist.get_automaton.cache_clear()
+
+
+def hexed(value, sort_keys=False) -> str:
+    return json.dumps(value, indent=2, sort_keys=sort_keys).encode().hex()
+
+
+def python_settings():
+    now = settings.get_settings()
+    filters = {
+        path: {key: value for key, value in config.items() if key != 'path'} for path, config in now.filters.items()
+    }
+    return hexed(now.plugins), hexed(filters, True)
+
+
+def python_baseline(text: str, filename: str) -> list:
+    reset_settings()
+    row = []
+    try:
+        data = json.loads(text)
+        version = data['version']
+        secrets = baseline.load(data, filename=filename)
+        parts = [version.encode('utf-8', 'surrogatepass').hex(), *python_settings()]
+        try:
+            full = baseline.format_for_output(secrets)
+            full['generated_at'] = 'now'
+            saved = settings.get_settings().json()
+            settings.get_settings.cache_clear()
+            settings.get_plugins.cache_clear()
+            child = settings.configure_settings_from_baseline(saved)
+            workers = python_settings()
+            settings.get_plugins.cache_clear()
+            parts += [hexed(full), workers[1], hexed({name: child.plugins[name] for name in child.plugins})]
+            try:
+                parts.append(hexed(baseline.format_for_output(secrets, is_slim_mode=True)))
+            except KeyError:
+                parts.append('-')
+        except Exception as e:      # The plugins are not valid, which is for `Detectors.new` to say.
+            parts += [f'plugins:{type(e).__name__}']
+        for items in secrets.data.values():
+            # Two secrets that differ only in `filename`, which no sort key covers.
+            if len({(s.line_number, s.secret_hash, s.type) for s in items}) < len(items):
+                parts = ['unordered']
+        row.append(' '.join(parts))
+    except Exception as e:
+        row.append(f'!{type(e).__name__}')
+    for renew in (False, True):
+        try:
+            data = json.loads(text)
+            if renew:
+                data['results'] = {}
+            row.append((json.dumps(baseline.upgrade(data), indent=2) + '\n').encode().hex())
+        except Exception as e:
+            row.append(f'!{type(e).__name__}')
+    return row
+
+
+def check_baseline(scale: int) -> bool:
+    rng = random.Random(4)
+    real = [json.loads(p.read_text()) for p in (REF / '.secrets.baseline', REF / 'test_data/baseline.file')]
+    texts = [json.dumps({**data, 'version': version}) for data in real for version in VERSIONS + ODD_VERSIONS]
+    texts += [json.dumps(value) for value in ODD]
+    texts += ['', '{', '{"version": "1.5.0"}', '{"version": "1.5.0", "results": {}}', '1' * 5000, '[' * 100000]
+    for _ in range(60_000 * scale):
+        data = random_baseline(rng)
+        for _ in range(rng.choice([0, 0, 1, 1, 2, 4])):
+            mutate_tree(rng, data)
+        if rng.random() < 0.05:
+            data['version'] = rng.choice(ODD_VERSIONS)
+        texts.append(json.dumps(data))
+    for _ in range(500 * scale):
+        data = copy.deepcopy(rng.choice(real))
+        for _ in range(rng.randrange(1, 4)):
+            mutate_tree(rng, data)
+        texts.append(json.dumps(data))
+    names = [rng.choice(['', 'b.json', 'd\u00e9/.secrets.baseline']) for _ in texts]
+    wordlist.open = gibberish.open = open_path
+    os.chdir(REF)       # Word lists are named relative to it.
+    want = [python_baseline(*case) for case in zip(texts, names)]
+    got = [row.split('\t') for row in run('baseline', [
+        f'{text.encode().hex()}\t{name.encode().hex()}\t{PROFILE}' for text, name in zip(texts, names)
+    ])]
+    refused, invalid, unordered = Counter(), 0, 0
+    crashed = Counter(w[0] for w in want if w[0].startswith('!'))
+    for w, g in zip(want, got):
+        for i in range(3):
+            if g[i].startswith('!Unsupported'):
+                refused[g[i][1:]] += 1
+                w[i] = g[i]
+        g[0] = g[0].strip()
+        if ' plugins:' in w[0]:
+            invalid += 1
+            keep = w[0].split(' ')[:3]
+            w[0], g[0] = ' '.join(keep), ' '.join(g[0].split(' ')[:3])
+        if w[0].startswith('unordered'):
+            unordered += 1
+            w[0] = g[0]
+    print(f'  load refused by the reference: {dict(crashed)}')
+    print(f'  loads whose order changes from run to run in the reference: {unordered}')
+    print(f'  loads whose plugins the reference then refuses: {invalid}')
+    print(f'  reported as unsupported by the port: {sum(refused.values())} of {3 * len(want)} results')
+    for reason, count in refused.most_common():
+        print(f'    {count:6} {reason}')
+    return compare(f'baseline ({PROFILE})', texts, [' '.join(w) for w in want], [' '.join(g) for g in got])
+
+
+def check_sets(scale: int) -> bool:
+    def load(results):
+        return SecretsCollection.load_from_baseline({'results': copy.deepcopy(results)})
+
+    def state(c):
+        return [hexed(c.json()), hexed(dict.fromkeys(c.files), True), str(len(c)), str(not c).lower()]
+
+    def equal(a, b):
+        return str(load(a).exactly_equals(load(b))).lower()
+
+    rng = random.Random(5)
+    rows, want = [], []
+    exists = os.path.exists
+    for _ in range(50_000 * scale):
+        a, b = random_results(rng), random_results(rng)
+        if rng.random() < 0.5:
+            b = copy.deepcopy(a)
+            for _ in range(rng.randrange(3)):
+                items = rng.choice(list(b.values()) or [[]])
+                if items:
+                    item = rng.choice(items)
+                    change = rng.randrange(5)
+                    if change == 0:
+                        items.remove(item)
+                    elif change == 1:
+                        item['line_number'] = rng.randrange(5)
+                    elif change == 2:
+                        item['is_secret'] = rng.choice([None, True, False])
+                    elif change == 3:
+                        item['is_verified'] = rng.random() < 0.5
+                    else:
+                        rng.shuffle(items)
+        known = sorted({name.replace('\\', '/') for name in [*a, *b]})
+        listed = rng.sample(known, rng.randrange(len(known) + 1))
+        there = rng.sample(known, rng.randrange(len(known) + 1))
+        rows.append('\t'.join(json.dumps(x).encode().hex() for x in (a, b, listed, there)))
+        row = [*state(load(a)), *state(load(a) - load(b)), equal(a, b), equal(b, a)]
+        merged = load(a)
+        merged.merge(load(b))
+        bare, trimmed = load(a), load(a)
+        os.path.exists = there.__contains__
+        bare.trim(filelist=listed)
+        os.path.exists = exists
+        trimmed.trim(load(b), listed)
+        row += [*state(merged), *state(bare), *state(trimmed), str(trimmed.exactly_equals(load(a))).lower()]
+        # What the hook saves after `exactly_equals` has deleted attributes from the secrets.
+        assert row[-5] == hexed(trimmed.json())
+        want.append(' '.join(row))
+    return compare('collections', rows, want, run('sets', rows))
+
+
+PARTS = {'json': check_json, 'float': check_float, 'baseline': check_baseline, 'sets': check_sets}
 
 
 def main() -> int:
@@ -166,6 +475,7 @@ def main() -> int:
     parser.add_argument('--scale', type=int, default=1, help='multiply the number of random cases')
     args = parser.parse_args()
     check_reference()
+    log.disabled = True     # It reports every plugin it refuses.
     build('detect_secrets.state_probe.main', 'state-probe')
     results = [check(args.scale) for name, check in PARTS.items() if args.k in (None, name)]
     return 0 if all(results) else 1

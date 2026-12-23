@@ -1,0 +1,199 @@
+/// `core/upgrades` and `util/semver.py`.
+namespace detect_secrets.state
+
+/// A version whose parts are limited to -1,000..1,000, enough to compare with any we know.
+@derive(Copy, Eq)
+priv struct Version {
+    major: i64,
+    minor: i64,
+    patch: i64,
+}
+
+fn older(a: Version, b: Version) -> bool {
+    if a.major != b.major { return a.major < b.major }
+    if a.minor != b.minor { return a.minor < b.minor }
+    a.patch < b.patch
+}
+
+/// `Version(text)`: exactly three integers, as `int()` reads them.
+fn parse_version(text: str) -> Version fails { Error } {
+    let parts: Vec<i64> = []
+    for part in text.split(".") {
+        let .Some(n) = parse_int(part) else { fail crash("ValueError: invalid literal for int() with base 10") }
+        parts.push(n)
+    }
+    if parts.len() != 3 { fail crash("ValueError: a version needs three parts") }
+    Version { major: parts[0], minor: parts[1], patch: parts[2] }
+}
+
+/// First digit of each run of ten decimal digits in Unicode 15.0.
+const ZEROS: [u32; 68] = [
+    0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xde6, 0xe50, 0xed0,
+    0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620,
+    0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30, 0x11066, 0x110f0, 0x11136, 0x111d0,
+    0x112f0, 0x11450, 0x114d0, 0x11650, 0x116c0, 0x11730, 0x118e0, 0x11950, 0x11c50, 0x11d50, 0x11da0, 0x11f50,
+    0x16a60, 0x16ac0, 0x16b50, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e950,
+    0x1fbf0,
+]
+
+fn digit_of(c: u32) -> Option<u32> {
+    for zero in ZEROS {
+        if c >= zero && c < zero + 10 { return .Some(c - zero) }
+    }
+    .None
+}
+
+/// `int(text)` limited to -1,000..1,000, or `.None` for a `ValueError`.
+fn parse_int(text: str) -> Option<i64> {
+    let s: [u8] = text
+    let at: u64 = 0
+    while at < s.len() {
+        let n = int_space(s, at)
+        if n == 0 { break }
+        at += n
+    }
+    let negative = at < s.len() && s[at] == '-'
+    if negative || (at < s.len() && s[at] == '+') { at += 1 }
+    let out: i64 = 0
+    let digits: u64 = 0
+    let after_digit = false
+    while at < s.len() {
+        let u = detect_secrets.pystr.unit(s, at)
+        if u.c == '_' {
+            if !after_digit { return .None }
+            after_digit = false
+        } else {
+            let .Some(d) = digit_of(u.c) else { break }
+            out = std.num.min(out * 10 + d.to_i64(), 1000)
+            digits += 1
+            after_digit = true
+        }
+        at += u.len
+    }
+    if !after_digit || digits > 4300 { return .None }
+    while at < s.len() {
+        let n = int_space(s, at)
+        if n == 0 { return .None }
+        at += n
+    }
+    .Some(if negative { 0 - out } else { out })
+}
+
+/// Like `str.isspace`, but `int()` doesn't strip `\x1c` to `\x1f`.
+fn int_space(s: [u8], at: u64) -> u64 {
+    if s[at] >= 28 && s[at] <= 31 { return 0 }
+    detect_secrets.pytext.space_at(s, at)
+}
+
+/// `baseline.upgrade`: brings an older baseline to the current format. A baseline of this version
+/// or a newer one is left as it is, `version` included.
+pub fn upgrade(mut baseline: detect_secrets.pyjson.Value) fails { Error } {
+    let version = parse_version(version_text(baseline)?)?
+    if !older(version, parse_version(detect_secrets.VERSION)?) { return }
+    let .Dict(pairs) = std.mem.replace(mut baseline, .Null) else { return }
+    if older(version, Version { major: 0, minor: 12, patch: 0 }) { upgrade_0_12(mut pairs) }
+    if older(version, Version { major: 1, minor: 0, patch: 0 }) { upgrade_1_0(mut pairs)? }
+    if older(version, Version { major: 1, minor: 1, patch: 0 }) { upgrade_1_1(mut pairs)? }
+    detect_secrets.pyjson.set_key(mut pairs, "version", .Text(detect_secrets.VERSION.clone()))
+    baseline = .Dict(pairs)
+}
+
+/// `baseline['version']`, which must be text to be split.
+fn version_text(baseline: detect_secrets.pyjson.Value) -> str fails { Error } {
+    let .Dict(pairs) = baseline else { fail crash("TypeError: the baseline is not a mapping") }
+    let .Some(i) = detect_secrets.pyjson.find_key(pairs, "version") else { fail .Invalid }
+    let .Text(text) = pairs[i].value else { fail crash("AttributeError: the version has no attribute 'split'") }
+    text.clone()
+}
+
+fn upgrade_0_12(mut pairs: Vec<detect_secrets.pyjson.Pair>) {
+    if detect_secrets.pyjson.pop_key(mut pairs, "exclude_regex") is .Some(files) {
+        detect_secrets.pyjson.set_key(mut pairs, "exclude", .Dict([
+            detect_secrets.pyjson.Pair { key: "files", value: files.clone() },
+            detect_secrets.pyjson.Pair { key: "lines", value: .Null },
+        ]))
+    }
+    detect_secrets.pyjson.set_key(mut pairs, "word_list", .Dict([
+        detect_secrets.pyjson.Pair { key: "file", value: .Null },
+        detect_secrets.pyjson.Pair { key: "hash", value: .Null },
+    ]))
+}
+
+fn path_item(path: str) -> detect_secrets.pyjson.Value { .Dict([text_pair("path", path)]) }
+
+fn upgrade_1_0(mut pairs: Vec<detect_secrets.pyjson.Pair>) fails { Error } {
+    let filters: Vec<detect_secrets.pyjson.Value> = []
+    // The first seven are what 1.0 had; the other three came with 1.1.
+    for i in 0..7 { filters.push(path_item(INITIAL_FILTERS[i])) }
+    filters.push(.Dict([
+        text_pair("path", FILTER_VERIFICATION),
+        detect_secrets.pyjson.Pair { key: "min_level", value: .Int("2") },
+    ]))
+    if truthy_key(pairs, "exclude") is .Some(i) {
+        let .Dict(exclude) = pairs[i].value else { fail crash("AttributeError: 'exclude' has no attribute 'get'") }
+        if truthy_key(exclude, "files") is .Some(at) { filters.push(pattern_item(FILTER_EXCLUDE_FILE, exclude[at].value)) }
+        if truthy_key(exclude, "lines") is .Some(at) { filters.push(pattern_item(FILTER_EXCLUDE_LINE, exclude[at].value)) }
+        let _ = detect_secrets.pyjson.pop_key(mut pairs, "exclude")
+    }
+    if truthy_key(pairs, "word_list") is .Some(i) {
+        let .Dict(words) = pairs[i].value else { fail crash("TypeError: 'word_list' is not a mapping") }
+        let file = required(words, "file")?
+        if file.truthy() {
+            filters.push(.Dict([
+                text_pair("path", FILTER_WORD_LIST),
+                detect_secrets.pyjson.Pair { key: "min_length", value: .Int("3") },
+                detect_secrets.pyjson.Pair { key: "file_name", value: file },
+                detect_secrets.pyjson.Pair { key: "file_hash", value: required(words, "hash")? },
+            ]))
+        }
+        let _ = detect_secrets.pyjson.pop_key(mut pairs, "word_list")
+    }
+    detect_secrets.pyjson.set_key(mut pairs, "filters_used", .List(filters))
+
+    let .Some(at) = detect_secrets.pyjson.find_key(pairs, "plugins_used") else { fail .Invalid }
+    if iterate(pairs[at].value)?.is_some() {
+        let .List(plugins) = pairs[at].value.clone() else { fail crash("TypeError: 'plugins_used' is not a list") }
+        for plugin in mut plugins { rename_limit(mut plugin)? }
+        pairs[at].value = .List(plugins)
+    }
+
+    if detect_secrets.pyjson.find_key(pairs, "custom_plugin_paths") is .Some(i) {
+        match pairs[i].value {
+            .List(_) | .Dict(_) | .Text(_) => {}
+            _ => fail crash("TypeError: 'custom_plugin_paths' is not iterable"),
+        }
+        // Naming the plugins in these files takes a Python interpreter.
+        if !is_empty_iterable(pairs[i].value) { fail .Unsupported("custom_plugin_paths in a baseline older than 1.0") }
+        let _ = detect_secrets.pyjson.pop_key(mut pairs, "custom_plugin_paths")
+    }
+}
+
+/// `base64_limit` and `hex_limit` become `limit`.
+fn rename_limit(mut plugin: detect_secrets.pyjson.Value) fails { Error } {
+    let .Dict(pairs) = plugin.clone() else { fail crash("TypeError: a plugin is not a mapping") }
+    let .Some(i) = detect_secrets.pyjson.find_key(pairs, "name") else { fail .Invalid }
+    let .Text(name) = pairs[i].value else { return }
+    let old = if name == "Base64HighEntropyString" { "base64_limit" } else if name == "HexHighEntropyString" { "hex_limit" } else { return }
+    let .Some(limit) = detect_secrets.pyjson.pop_key(mut pairs, old) else { fail .Invalid }
+    detect_secrets.pyjson.set_key(mut pairs, "limit", limit)
+    plugin = .Dict(pairs)
+}
+
+fn upgrade_1_1(mut pairs: Vec<detect_secrets.pyjson.Pair>) fails { Error } {
+    let .Some(i) = detect_secrets.pyjson.find_key(pairs, "filters_used") else { fail .Invalid }
+    let .List(filters) = pairs[i].value.clone() else { fail crash("AttributeError: 'filters_used' has no attribute 'extend'") }
+    for n in 7..10 { filters.push(path_item(INITIAL_FILTERS[n])) }
+    pairs[i].value = .List(filters)
+}
+
+fn truthy_key(pairs: Vec<detect_secrets.pyjson.Pair>, key: str) -> Option<u64> {
+    let .Some(i) = detect_secrets.pyjson.find_key(pairs, key) else { return .None }
+    if pairs[i].value.truthy() { .Some(i) } else { .None }
+}
+
+fn pattern_item(path: str, pattern: detect_secrets.pyjson.Value) -> detect_secrets.pyjson.Value {
+    .Dict([
+        text_pair("path", path),
+        detect_secrets.pyjson.Pair { key: "pattern", value: .List([pattern.clone()]) },
+    ])
+}

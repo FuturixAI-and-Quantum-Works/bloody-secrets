@@ -1,0 +1,310 @@
+/// `settings.py`: what is configured, and the changes a command line or a baseline makes to it.
+namespace detect_secrets.state
+
+/// Filter paths that commands refer to by name.
+pub const FILTER_INVALID_FILE: str = "detect_secrets.filters.common.is_invalid_file"
+pub const FILTER_NON_TEXT: str = "detect_secrets.filters.heuristic.is_non_text_file"
+pub const FILTER_BASELINE: str = "detect_secrets.filters.common.is_baseline_file"
+pub const FILTER_VERIFICATION: str = "detect_secrets.filters.common.is_ignored_due_to_verification_policies"
+pub const FILTER_EXCLUDE_FILE: str = "detect_secrets.filters.regex.should_exclude_file"
+pub const FILTER_EXCLUDE_LINE: str = "detect_secrets.filters.regex.should_exclude_line"
+pub const FILTER_EXCLUDE_SECRET: str = "detect_secrets.filters.regex.should_exclude_secret"
+pub const FILTER_WORD_LIST: str = "detect_secrets.filters.wordlist.should_exclude_secret"
+pub const FILTER_GIBBERISH: str = "detect_secrets.filters.gibberish.should_exclude_secret"
+
+/// `Settings.DEFAULT_FILTERS`: configured again with every baseline, and never written to one.
+pub const DEFAULT_FILTERS: [str; 2] = [FILTER_INVALID_FILE, FILTER_NON_TEXT]
+
+/// The filters a new `Settings` has besides `DEFAULT_FILTERS`.
+pub const INITIAL_FILTERS: [str; 10] = [
+    "detect_secrets.filters.allowlist.is_line_allowlisted",
+    "detect_secrets.filters.heuristic.is_sequential_string",
+    "detect_secrets.filters.heuristic.is_potential_uuid",
+    "detect_secrets.filters.heuristic.is_likely_id_string",
+    "detect_secrets.filters.heuristic.is_templated_secret",
+    "detect_secrets.filters.heuristic.is_prefixed_with_dollar_sign",
+    "detect_secrets.filters.heuristic.is_indirect_reference",
+    "detect_secrets.filters.heuristic.is_lock_file",
+    "detect_secrets.filters.heuristic.is_not_alphanumeric_string",
+    "detect_secrets.filters.heuristic.is_swagger_file",
+]
+
+/// `Settings()`: no plugins, and the initial filters.
+pub fn empty_settings(profile: detect_secrets.model.Profile) -> detect_secrets.model.Settings {
+    let s = detect_secrets.model.Settings { profile }
+    for path in DEFAULT_FILTERS { s.filters.push(detect_secrets.model.Entry { name: path.clone() }) }
+    for path in INITIAL_FILTERS { s.filters.push(detect_secrets.model.Entry { name: path.clone() }) }
+    s
+}
+
+/// All built-in plugins with the original's default options, and its default filters. This is also
+/// the whole result of `--force-use-all-plugins`, which drops a baseline's filters too.
+pub fn default_settings(profile: detect_secrets.model.Profile) -> detect_secrets.model.Settings {
+    let s = empty_settings(profile)
+    for name in detect_secrets.detect.class_names() { s.plugins.push(detect_secrets.model.Entry { name: name.clone() }) }
+    s
+}
+
+/// Where `name` is in a list of plugins or filters.
+pub fn find_entry(entries: Vec<detect_secrets.model.Entry>, name: str) -> Option<u64> {
+    entries.find_index({ e => e.name == name })
+}
+
+/// `entries[name] = options`: an existing entry keeps its place and loses its old options.
+pub fn set_entry(mut entries: Vec<detect_secrets.model.Entry>, name: str, move options: Vec<detect_secrets.pyjson.Pair>) {
+    if find_entry(entries, name) is .Some(i) {
+        entries[i].options = options
+    } else {
+        entries.push(detect_secrets.model.Entry { name: name.clone(), options })
+    }
+}
+
+/// `entries.pop(name, None)`. False if it wasn't there.
+pub fn remove_entry(mut entries: Vec<detect_secrets.model.Entry>, name: str) -> bool {
+    let .Some(i) = find_entry(entries, name) else { return false }
+    entries.try_remove(i).is_some()
+}
+
+/// `settings.plugins[name][key] = value`. False if the plugin isn't configured, where the original
+/// ends with a `KeyError` traceback.
+pub fn set_plugin_option(
+    mut s: detect_secrets.model.Settings, name: str, key: str, move value: detect_secrets.pyjson.Value,
+) -> bool {
+    let .Some(i) = find_entry(s.plugins, name) else { return false }
+    detect_secrets.pyjson.set_key(mut s.plugins[i].options, key, value)
+    true
+}
+
+/// `--exclude-files`, `--exclude-lines` and `--exclude-secrets`: `path` is a `FILTER_EXCLUDE_*`.
+pub fn set_patterns(mut s: detect_secrets.model.Settings, path: str, patterns: Vec<str>) {
+    let items: Vec<detect_secrets.pyjson.Value> = []
+    for p in patterns { items.push(.Text(p.clone())) }
+    set_entry(mut s.filters, path, [detect_secrets.pyjson.Pair { key: "pattern", value: .List(items) }])
+}
+
+/// What runs without `--no-verify`. With it, remove `FILTER_VERIFICATION` instead.
+pub fn set_verification(mut s: detect_secrets.model.Settings, only_verified: bool) {
+    let level = if only_verified { "3" } else { "2" }
+    set_entry(mut s.filters, FILTER_VERIFICATION, [detect_secrets.pyjson.Pair { key: "min_level", value: .Int(level) }])
+}
+
+/// What `filters.wordlist.initialize` records. `file_hash` is the `sha1_hex` of the file.
+pub fn set_word_list(
+    mut s: detect_secrets.model.Settings, file_name: str, move min_length: detect_secrets.pyjson.Value, file_hash: str,
+) {
+    set_entry(mut s.filters, FILTER_WORD_LIST, [
+        detect_secrets.pyjson.Pair { key: "min_length", value: min_length },
+        text_pair("file_name", file_name),
+        text_pair("file_hash", file_hash),
+    ])
+}
+
+/// A `--gibberish-model` file.
+pub struct GibberishModel {
+    pub path: str,
+    /// `sha1_hex` of the file.
+    pub hash: str,
+}
+
+/// What `filters.gibberish.initialize` records. Its default limit is 3.7, and only a model the
+/// user chose is written down.
+pub fn set_gibberish(
+    mut s: detect_secrets.model.Settings, move limit: detect_secrets.pyjson.Value, model: Option<GibberishModel>,
+) {
+    let options: Vec<detect_secrets.pyjson.Pair> = []
+    options.push(detect_secrets.pyjson.Pair { key: "limit", value: limit })
+    if model is .Some(m) {
+        options.push(text_pair("model", m.path))
+        options.push(text_pair("file_hash", m.hash))
+    }
+    set_entry(mut s.filters, FILTER_GIBBERISH, options)
+}
+
+/// `Settings.configure_plugins`: adds to the plugins already there.
+pub fn configure_plugins(mut s: detect_secrets.model.Settings, config: detect_secrets.pyjson.Value) fails { Error } {
+    let .Some(items) = iterate(config)? else { return }
+    for item in items.view_of() {
+        let .Dict(pairs) = item else { fail crash("TypeError: 'plugins_used' has an item that is not a mapping") }
+        let name = entry_name(pairs, "name")?
+        set_entry(mut s.plugins, name, without(pairs, "name"))
+    }
+}
+
+/// `Settings.configure_filters`: replaces all filters except `DEFAULT_FILTERS`.
+pub fn configure_filters(mut s: detect_secrets.model.Settings, config: detect_secrets.pyjson.Value) fails { Error } {
+    s.filters.clear()
+    for path in DEFAULT_FILTERS { s.filters.push(detect_secrets.model.Entry { name: path.clone() }) }
+    let .Some(items) = iterate(config)? else { return }
+    for item in items.view_of() {
+        let .Dict(pairs) = item else { fail crash("TypeError: 'filters_used' has an item that is not a mapping") }
+        let path = entry_name(pairs, "path")?
+        set_entry(mut s.filters, path, without(pairs, "path"))
+    }
+}
+
+fn without(pairs: Vec<detect_secrets.pyjson.Pair>, key: str) -> Vec<detect_secrets.pyjson.Pair> {
+    let out: Vec<detect_secrets.pyjson.Pair> = []
+    for p in pairs {
+        if p.key != key { out.push(p.clone()) }
+    }
+    out
+}
+
+fn entry_name(pairs: Vec<detect_secrets.pyjson.Pair>, key: str) -> str fails { Error } {
+    let .Some(i) = detect_secrets.pyjson.find_key(pairs, key) else { fail .Invalid }
+    match pairs[i].value {
+        .Text(s) => s.clone(),
+        .List(_) | .Dict(_) => fail crash("TypeError: unhashable type"),
+        _ => fail .Unsupported("a plugin or filter whose $key is not text"),
+    }
+}
+
+/// `configure_settings_from_baseline` for a baseline in the current format.
+///
+/// With the extras profile, a word list or gibberish filter is recorded as its `initialize` would,
+/// except that `file_hash` still has the baseline's value: the caller reads the file, and must
+/// then call `set_word_list` or `set_gibberish` with the new hash. The original ends with a
+/// traceback if the file is missing.
+pub fn configure_from_baseline(
+    mut s: detect_secrets.model.Settings, baseline: detect_secrets.pyjson.Value, filename: str,
+) fails { Error } {
+    if baseline.get("plugins_used") is .Some(config) { configure_plugins(mut s, config)? }
+    if baseline.get("filters_used") is .Some(config) {
+        configure_filters(mut s, config)?
+        if find_entry(s.filters, FILTER_WORD_LIST) is .Some(i) {
+            let old = s.filters[i].options.clone()
+            let file_name = required(old, "file_name")?
+            let min_length = required(old, "min_length")?
+            let file_hash = required(old, "file_hash")?
+            if s.profile is .Plain { fail crash("ModuleNotFoundError: No module named 'ahocorasick'") }
+            match file_name {
+                .Text(_) => {}
+                .Int(_) | .Bool(_) => fail .Unsupported("a word list given as a file descriptor"),
+                _ => fail crash("TypeError: expected str, bytes or os.PathLike object"),
+            }
+            match min_length {
+                .Int(_) | .Float(_) | .Bool(_) => {}
+                // A `TypeError`, but only once the file turns out to have a line.
+                _ => fail .Unsupported("a word list whose min_length is not a number"),
+            }
+            s.filters[i].options = [
+                detect_secrets.pyjson.Pair { key: "min_length", value: min_length },
+                detect_secrets.pyjson.Pair { key: "file_name", value: file_name },
+                detect_secrets.pyjson.Pair { key: "file_hash", value: file_hash },
+            ]
+        }
+        if find_entry(s.filters, FILTER_GIBBERISH) is .Some(i) {
+            let old = s.filters[i].options.clone()
+            let options: Vec<detect_secrets.pyjson.Pair> = []
+            options.push(detect_secrets.pyjson.Pair { key: "limit", value: required(old, "limit")? })
+            if s.profile is .Plain { fail crash("ModuleNotFoundError: No module named 'gibberish_detector'") }
+            let model = detect_secrets.pyjson.pop_key(mut old, "model") ?? .Null
+            if model.truthy() {
+                match model {
+                    .Text(_) => {}
+                    .Int(_) | .Bool(_) => fail .Unsupported("a gibberish model given as a file descriptor"),
+                    _ => fail crash("TypeError: expected str, bytes or os.PathLike object"),
+                }
+                options.push(detect_secrets.pyjson.Pair { key: "model", value: model })
+                options.push(detect_secrets.pyjson.Pair {
+                    key: "file_hash", value: detect_secrets.pyjson.pop_key(mut old, "file_hash") ?? .Null,
+                })
+            }
+            s.filters[i].options = options
+        }
+    }
+    if filename.len() > 0 { set_entry(mut s.filters, FILTER_BASELINE, [text_pair("filename", filename)]) }
+}
+
+fn required(pairs: Vec<detect_secrets.pyjson.Pair>, key: str) -> detect_secrets.pyjson.Value fails { Error } {
+    let .Some(i) = detect_secrets.pyjson.find_key(pairs, key) else { fail .Invalid }
+    pairs[i].value.clone()
+}
+
+/// `Settings.json`: the `plugins_used` and `filters_used` of a baseline. Assumes the plugins are
+/// valid, which `Detectors.new` checks.
+pub fn settings_json(s: detect_secrets.model.Settings) -> detect_secrets.pyjson.Value {
+    let plugins: Vec<detect_secrets.pyjson.Value> = []
+    for i in lower_order(s.plugins) { plugins.push(entry_json("name", full_plugin(s.plugins[i]))) }
+    let filters: Vec<detect_secrets.pyjson.Value> = []
+    for i in lower_order(s.filters) {
+        let f = s.filters[i]
+        if f.name == FILTER_INVALID_FILE || f.name == FILTER_NON_TEXT { continue }
+        filters.push(entry_json("path", f))
+    }
+    .Dict([
+        detect_secrets.pyjson.Pair { key: "plugins_used", value: .List(plugins) },
+        detect_secrets.pyjson.Pair { key: "filters_used", value: .List(filters) },
+    ])
+}
+
+fn entry_json(key: str, e: detect_secrets.model.Entry) -> detect_secrets.pyjson.Value {
+    let pairs: Vec<detect_secrets.pyjson.Pair> = [text_pair(key, e.name)]
+    for p in e.options { pairs.push(p.clone()) }
+    .Dict(pairs)
+}
+
+/// The saved options, then what the plugin's own `json()` adds.
+fn full_plugin(e: detect_secrets.model.Entry) -> detect_secrets.model.Entry {
+    let full = e.clone()
+    if e.name == "KeywordDetector" {
+        // A falsy pattern is never compiled, and is written as an empty one.
+        let at = detect_secrets.pyjson.find_key(e.options, "keyword_exclude")
+        if at is .Some(i) && e.options[i].value.truthy() {} else {
+            detect_secrets.pyjson.set_key(mut full.options, "keyword_exclude", .Text(""))
+        }
+    } else if e.name == "Base64HighEntropyString" || e.name == "HexHighEntropyString" {
+        if detect_secrets.pyjson.find_key(e.options, "limit").is_none() {
+            let limit = if e.name == "HexHighEntropyString" { 3.0 } else { 4.5 }
+            detect_secrets.pyjson.set_key(mut full.options, "limit", .Float(limit))
+        }
+    }
+    full
+}
+
+fn lower_order(entries: Vec<detect_secrets.model.Entry>) -> Vec<u64> {
+    let keys: Vec<str> = []
+    let order: Vec<u64> = []
+    for i in 0..entries.len() {
+        keys.push(lower(entries[i].name))
+        order.push(i)
+    }
+    order.sort_by { a, b => detect_secrets.pystr.cmp(keys[a], keys[b]) }
+    order
+}
+
+/// `str.lower`, except that a final capital sigma becomes `σ` instead of `ς`.
+fn lower(s: str) -> str {
+    let d: [u8] = s
+    let out = detect_secrets.pystr.Text.new()
+    let at: u64 = 0
+    while at < d.len() {
+        let u = detect_secrets.pystr.unit(d, at)
+        at += u.len
+        if u.c < 0x80 {
+            out.push(if u.c >= 'A' && u.c <= 'Z' { u.c + 32 } else { u.c })
+        } else if u.c == 0x130 {
+            out.push('i')
+            out.push(0x307)
+        } else if u.c >= 0xd800 && u.c < 0xe000 {
+            out.push(u.c)
+        } else {
+            out.push(std.text.lower_char(std.text.Char(u.c)))
+        }
+    }
+    out.to_str()
+}
+
+/// The settings a worker process of the original uses: it is configured from `Settings.json()`, so
+/// a disabled `DEFAULT_FILTERS` entry is back on and plugins are in alphabetical order. The
+/// original scans in workers unless it is given exactly one file.
+pub fn worker_settings(s: detect_secrets.model.Settings) -> detect_secrets.model.Settings {
+    let out = detect_secrets.model.Settings { profile: s.profile }
+    for i in lower_order(s.plugins) { out.plugins.push(full_plugin(s.plugins[i])) }
+    for path in DEFAULT_FILTERS { out.filters.push(detect_secrets.model.Entry { name: path.clone() }) }
+    for i in lower_order(s.filters) {
+        let f = s.filters[i]
+        if f.name != FILTER_INVALID_FILE && f.name != FILTER_NON_TEXT { out.filters.push(f.clone()) }
+    }
+    out
+}

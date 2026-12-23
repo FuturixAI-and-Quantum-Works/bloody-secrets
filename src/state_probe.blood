@@ -10,6 +10,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
     for row in text.lines() {
         if args[0] == "json" {
             json(unhex(row)?, mut out)
+        } else if args[0] == "baseline" {
+            let f = row.split("\t")
+            baseline(unhex(f[0])?, unhex(f[1])?, if f[2] == "extras" { .Extras } else { .Plain }, mut out)
+        } else if args[0] == "sets" {
+            let f = row.split("\t")
+            sets(unhex(f[0])?, unhex(f[1])?, names(unhex(f[2])?), names(unhex(f[3])?), mut out)
         } else if args[0] == "float" {
             let bits: u64 = 0
             for c in std.enc.hex_decode_vec(row)? { bits = (bits << 8) | c.to_u64() }
@@ -41,4 +47,156 @@ fn json(text: str, mut out: std.bytes.Bytes) {
             push_hex(detect_secrets.pyjson.dumps(v, 4, true), mut out)
         }
     }
+}
+
+fn refusal(e: detect_secrets.state.Error) -> str {
+    match e {
+        .Unreadable => "JSONDecodeError",
+        .Invalid => "KeyError",
+        .Crash(message) => message.split(":")[0].clone(),
+        .Unsupported(what) => "Unsupported $what",
+    }
+}
+
+fn entries(list: Vec<detect_secrets.model.Entry>) -> detect_secrets.pyjson.Value {
+    let pairs: Vec<detect_secrets.pyjson.Pair> = []
+    for e in list { pairs.push(detect_secrets.pyjson.Pair { key: e.name.clone(), value: .Dict(e.options.clone()) }) }
+    .Dict(pairs)
+}
+
+fn push_json(v: detect_secrets.pyjson.Value, sort_keys: bool, mut out: std.bytes.Bytes) {
+    push_hex(detect_secrets.pyjson.dumps(v, 2, sort_keys), mut out)
+    out.push_byte(' ')
+}
+
+/// A name no file can have, where Python raises `UnicodeEncodeError`.
+struct NoSuchName { at: u64 }
+
+fn read_named(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, NoSuchName } {
+    if detect_secrets.pystr.to_os(path).is_none() { fail NoSuchName { at: 0 } }
+    std.sys.Fs.read(path)?
+}
+
+/// The steps a caller adds after `load`: read the files a filter names and record their hashes.
+fn finish(mut s: detect_secrets.model.Settings) needs { std.sys.Fs } fails { std.sys.IoError, NoSuchName } {
+    if detect_secrets.state.find_entry(s.filters, detect_secrets.state.FILTER_WORD_LIST) is .Some(i) {
+        let old = s.filters[i].options.clone()
+        if old[1].value is .Text(path) {
+            let hash = detect_secrets.state.sha1_hex(read_named(path)?)
+            detect_secrets.state.set_word_list(mut s, path, old[0].value.clone(), hash)
+        }
+    }
+    if detect_secrets.state.find_entry(s.filters, detect_secrets.state.FILTER_GIBBERISH) is .Some(i) {
+        let old = s.filters[i].options.clone()
+        if old.len() > 1 && old[1].value is .Text(path) {
+            let hash = detect_secrets.state.sha1_hex(read_named(path)?)
+            let model = detect_secrets.state.GibberishModel { path: path.clone(), hash }
+            detect_secrets.state.set_gibberish(mut s, old[0].value.clone(), .Some(model))
+        }
+    }
+}
+
+fn load_part(text: str, filename: str, profile: detect_secrets.model.Profile, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let b = try {
+        let l = detect_secrets.state.load_settings(text, filename, profile)?
+        finish(mut l.settings)?
+        l.finish()?
+    } catch {
+        std.sys.IoError { .. } => {
+            out.push_str("!FileNotFoundError")
+            return
+        }
+        NoSuchName { .. } => {
+            out.push_str("!UnicodeEncodeError")
+            return
+        }
+        e => {
+            out.push_str("!${refusal(e)}")
+            return
+        }
+    }
+    push_hex(b.version, mut out)
+    out.push_byte(' ')
+    let settings = b.settings
+    push_json(entries(settings.plugins), false, mut out)
+    push_json(entries(settings.filters), true, mut out)
+    push_json(detect_secrets.state.format(b.secrets, settings, .Some("now")), false, mut out)
+    let worker = detect_secrets.state.worker_settings(settings)
+    push_json(entries(worker.filters), true, mut out)
+    push_json(entries(worker.plugins), false, mut out)
+    let lined = true
+    for f in b.secrets.sorted() {
+        for s in f.secrets { lined = lined && s.line_number != 0 }
+    }
+    if lined {
+        push_json(detect_secrets.state.format(b.secrets, settings, .None), false, mut out)
+    } else {
+        out.push_str("- ")
+    }
+}
+
+/// `<load> <upgrade> <update_old>`, each `!<exception>` or hex.
+fn baseline(text: str, filename: str, profile: detect_secrets.model.Profile, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    load_part(text, filename, profile, mut out)
+    out.push_byte('\t')
+    let upgraded = try {
+        let v = detect_secrets.state.read_json(text)?
+        detect_secrets.state.upgrade(mut v)?
+        detect_secrets.state.to_file(v)
+    } catch { e => "!${refusal(e)}" }
+    if upgraded.starts_with("!") { out.push_str(upgraded) } else { push_hex(upgraded, mut out) }
+    out.push_byte('\t')
+    let renewed = try {
+        let v = detect_secrets.state.update_old(text, detect_secrets.state.Collection.new())?
+        detect_secrets.state.to_file(v)
+    } catch { e => "!${refusal(e)}" }
+    if renewed.starts_with("!") { out.push_str(renewed) } else { push_hex(renewed, mut out) }
+}
+
+fn names(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parsed = try detect_secrets.pyjson.parse(json)
+    if parsed is .Ok(v) && v is .List(items) {
+        for x in items {
+            if x is .Text(s) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+fn collection(json: str) -> detect_secrets.state.Collection {
+    try { detect_secrets.state.load_results(detect_secrets.pyjson.parse(json)?)? } catch {
+        detect_secrets.pyjson.Bad { .. } => detect_secrets.state.Collection.new()
+        _ => detect_secrets.state.Collection.new()
+    }
+}
+
+/// Results, every file name, and the counts.
+fn push_collection(c: detect_secrets.state.Collection, mut out: std.bytes.Bytes) {
+    push_json(c.json(), false, mut out)
+    let all: Vec<detect_secrets.pyjson.Pair> = []
+    for name in c.files() { all.push(detect_secrets.pyjson.Pair { key: name.clone(), value: .Null }) }
+    push_json(.Dict(all), true, mut out)
+    out.push_str("${c.len()} ${c.is_empty()} ")
+}
+
+fn sets(a: str, b: str, filelist: Vec<str>, existing: Vec<str>, mut out: std.bytes.Bytes) {
+    let left = collection(a)
+    let right = collection(b)
+    push_collection(left, mut out)
+    push_collection(left.minus(right), mut out)
+    out.push_str("${left.exactly_equals(right)} ${right.exactly_equals(left)} ")
+
+    let merged = collection(a)
+    merged.merge(right)
+    push_collection(merged, mut out)
+
+    let bare = collection(a)
+    bare.trim(.None, filelist, { name => existing.contains(name) })
+    push_collection(bare, mut out)
+
+    let trimmed = collection(a)
+    trimmed.trim(.Some(right), filelist, { _ => false })
+    push_collection(trimmed, mut out)
+    out.push_str("${trimmed.exactly_equals(left)}")
 }

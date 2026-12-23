@@ -1,17 +1,6 @@
 /// Settings, collections of secrets and baseline files. Owner: state.
 namespace detect_secrets.state
 
-/// `SecretsCollection`: secrets by file, with a set's rule that (file, hash, type) is unique.
-pub struct Collection {
-    priv files: Vec<File>,
-}
-
-/// One file's secrets.
-pub struct File {
-    pub name: str,
-    pub secrets: Vec<detect_secrets.model.Secret>,
-}
-
 /// Why a baseline can't be used.
 @derive(Eq, Show)
 pub enum Error {
@@ -19,9 +8,14 @@ pub enum Error {
     Unreadable,
     /// `KeyError`: a required key is missing.
     Invalid,
-    /// Anything else that ends the original with a traceback.
+    /// Anything else that ends the original with a traceback. `message` starts with the exception's
+    /// class, because the hook turns a `ValueError` into a silent exit status 1.
     Crash { message: str },
+    /// The original accepts this and the port doesn't. Report it as not ported, never as a result.
+    Unsupported { what: str },
 }
+
+fn crash(message: str) -> Error { .Crash(message.clone()) }
 
 /// A loaded baseline.
 pub struct Baseline {
@@ -31,47 +25,177 @@ pub struct Baseline {
     pub secrets: Collection,
 }
 
-/// An empty collection.
-pub fn Collection.new() -> Collection { Collection { files: [] } }
+/// `json.loads` as `baseline.load_from_file` uses it.
+pub fn read_json(text: str) -> detect_secrets.pyjson.Value fails { Error } {
+    try { detect_secrets.pyjson.parse(text)? } catch {
+        detect_secrets.pyjson.Bad { kind: .Syntax, .. } => fail .Unreadable
+        detect_secrets.pyjson.Bad { kind: .TooManyDigits, .. } => fail crash("ValueError: Exceeds the limit (4300 digits) for integer string conversion")
+        detect_secrets.pyjson.Bad { kind: .TooDeep, .. } => fail crash("RecursionError: maximum recursion depth exceeded")
+    }
+}
 
-/// `self[filename].add(secret)`: keeps the first of two equal secrets.
-pub fn Collection.add(mut c: Collection, move secret: detect_secrets.model.Secret) {}
-
-/// Files in name order, each with its secrets ordered by line, hash and type.
-pub fn Collection.sorted(c: Collection) -> Vec<File> { [] }
-
-/// How many secrets there are.
-pub fn Collection.len(c: Collection) -> u64 { 0 }
-
-/// `merge`: carries labels and verification over from `old`.
-pub fn Collection.merge(mut c: Collection, old: Collection) {}
-
-/// `trim(scanned_results, filelist)`. `scanned: .None` is `trim()`; `exists` answers `os.path.exists`.
-pub fn Collection.trim(
-    mut c: Collection, scanned: Option<view Collection>, filelist: Vec<str>, exists: str -> bool,
-) {}
-
-/// `c - other`.
-pub fn Collection.minus(c: Collection, other: Collection) -> Collection { Collection.new() }
-
-/// `exactly_equals`.
-pub fn Collection.exactly_equals(c: Collection, other: Collection) -> bool { false }
-
-/// All built-in plugins with the original's default options, and its default filters.
-pub fn default_settings(profile: detect_secrets.model.Profile) -> detect_secrets.model.Settings {
-    detect_secrets.model.Settings { profile }
+/// A baseline whose settings are read and whose secrets aren't yet.
+pub struct Loading {
+    pub version: str,
+    pub settings: detect_secrets.model.Settings,
+    priv baseline: detect_secrets.pyjson.Value,
 }
 
 /// `baseline.load(baseline.load_from_file(..))`, upgrading older formats. `filename` adds the
-/// `is_baseline_file` filter.
+/// `is_baseline_file` filter. With the extras profile, use `load_settings` and `Loading.finish`
+/// instead if the baseline may name a word list or a gibberish model.
 pub fn load(text: str, filename: str, profile: detect_secrets.model.Profile) -> Baseline fails { Error } {
-    fail .Unreadable
+    let loading = load_settings(text, filename, profile)?
+    loading.finish()?
 }
 
-/// `format_for_output`. `generated_at` is `.None` for a slim baseline.
+/// The first half of `load`. The original opens the files that `configure_from_baseline` describes
+/// between the two halves, so a missing one is reported before a mistake in the secrets.
+pub fn load_settings(text: str, filename: str, profile: detect_secrets.model.Profile) -> Loading fails { Error } {
+    let baseline = read_json(text)?
+    let .Dict(pairs) = baseline else { fail crash("TypeError: the baseline is not a mapping") }
+    let .Some(i) = detect_secrets.pyjson.find_key(pairs, "version") else { fail .Invalid }
+    let version = if pairs[i].value is .Text(v) { v.clone() } else { "" }
+    upgrade(mut baseline)?
+    let settings = empty_settings(profile)
+    configure_from_baseline(mut settings, baseline, filename)?
+    Loading { version, settings, baseline }
+}
+
+/// The second half of `load`: reads the secrets.
+pub fn Loading.finish(move l: Loading) -> Baseline fails { Error } {
+    let Loading { version, settings, baseline } = move l
+    let .Some(results) = baseline.get("results") else { fail .Invalid }
+    Baseline { version, settings, secrets: load_results(results)? }
+}
+
+/// `SecretsCollection.load_from_baseline({'results': results})`.
+pub fn load_results(results: detect_secrets.pyjson.Value) -> Collection fails { Error } {
+    let out = Collection.new()
+    let .Dict(files) = results else {
+        // Any other iterable is fine while it is empty.
+        if is_empty_iterable(results) { return out }
+        fail crash("TypeError: 'results' is not a mapping")
+    }
+    for file in files {
+        let name = local_path(file.key)
+        let .Some(items) = iterate(file.value)? else { continue }
+        for item in items.view_of() {
+            let .Dict(pairs) = item else { fail crash("TypeError: a secret is not a mapping") }
+            out.add_as(name, load_secret(file.key, pairs)?)
+        }
+    }
+    out
+}
+
+/// `PotentialSecret.load_secret_from_dict({'filename': filename, **item})`.
+fn load_secret(filename: str, item: Vec<detect_secrets.pyjson.Pair>) -> detect_secrets.model.Secret fails { Error } {
+    let out = detect_secrets.model.Secret { kind: "", filename: local_path(filename), hash: "" }
+    let has_kind = false
+    let has_hash = false
+    let odd = ""
+    for p in item {
+        if p.key == "type" {
+            has_kind = true
+            if to_text(p.value) is .Some(s) { out.kind = s.clone() } else { odd = "type" }
+        } else if p.key == "hashed_secret" {
+            has_hash = true
+            if to_text(p.value) is .Some(s) { out.hash = s.clone() } else { odd = "hashed_secret" }
+        } else if p.key == "filename" {
+            if to_text(p.value) is .Some(s) { out.filename = local_path(s) } else { odd = "filename" }
+        } else if p.key == "line_number" {
+            let line = if p.value is .Int(digits) { (try std.num.parse_u64(digits)).ok() } else { Option<u64>.None }
+            if line is .Some(n) { out.line_number = n } else { odd = "line_number" }
+        } else if p.key == "is_secret" {
+            match p.value {
+                .Null => out.is_secret = .None,
+                .Bool(b) => out.is_secret = .Some(b),
+                _ => odd = "is_secret",
+            }
+        } else if p.key == "is_verified" {
+            if p.value is .Bool(b) { out.is_verified = b } else { odd = "is_verified" }
+        }
+    }
+    if !has_kind || !has_hash { fail .Invalid }
+    if odd.len() > 0 { fail .Unsupported("a secret whose $odd has an unusual type") }
+    out
+}
+
+/// `str(value)`, or `.None` for a list or dict, whose text takes Python's `repr`.
+fn to_text(value: detect_secrets.pyjson.Value) -> Option<str> {
+    match value {
+        .Null => .Some("None"),
+        .Bool(b) => .Some(if b { "True" } else { "False" }),
+        .Int(digits) => .Some(digits.clone()),
+        .Float(x) => .Some(detect_secrets.pyjson.float_repr(x)),
+        .Text(s) => .Some(s.clone()),
+        .List(_) | .Dict(_) => .None,
+    }
+}
+
+/// `convert_local_os_path` on Linux and macOS.
+pub fn local_path(path: str) -> str { path.replace("\\", "/") }
+
+/// The items a `for` loop over `value` would see where each must be a mapping. A dict or text that
+/// isn't empty yields text, which fails that at the first item. `.None` when there is nothing.
+fn iterate(value: detect_secrets.pyjson.Value) -> Option<view Vec<detect_secrets.pyjson.Value>> fails { Error } {
+    if value is .List(items) && items.len() > 0 { return .Some(items) }
+    if !is_empty_iterable(value) { fail crash("TypeError: not a list of mappings") }
+    .None
+}
+
+fn is_empty_iterable(value: detect_secrets.pyjson.Value) -> bool {
+    match value {
+        .List(items) => items.len() == 0,
+        .Dict(pairs) => pairs.len() == 0,
+        .Text(s) => s.len() == 0,
+        _ => false,
+    }
+}
+
+/// `format_for_output`. `generated_at` is `.None` for a slim baseline. A slim baseline needs a line
+/// number for every secret, as every scan gives; the original raises `KeyError` without one.
 pub fn format(
     secrets: Collection, settings: detect_secrets.model.Settings, generated_at: Option<str>,
-) -> detect_secrets.pyjson.Value { .Null }
+) -> detect_secrets.pyjson.Value {
+    let slim = generated_at.is_none()
+    if slim {
+        for f in secrets.files {
+            for s in f.secrets { assert s.line_number != 0 }
+        }
+    }
+    let out: Vec<detect_secrets.pyjson.Pair> = [text_pair("version", detect_secrets.VERSION)]
+    if settings_json(settings) is .Dict(pairs) {
+        for p in pairs { out.push(p.clone()) }
+    }
+    out.push(detect_secrets.pyjson.Pair { key: "results", value: results_json(secrets, slim) })
+    if generated_at is .Some(at) { out.push(text_pair("generated_at", at)) }
+    .Dict(out)
+}
+
+/// What the hook saves over a baseline whose version isn't the current one: `old_text` with new
+/// `results`, upgraded. Every other key stays, `generated_at` included. The settings in effect are
+/// not written.
+pub fn update_old(old_text: str, secrets: Collection) -> detect_secrets.pyjson.Value fails { Error } {
+    let .Dict(pairs) = read_json(old_text)? else { fail crash("TypeError: the baseline is not a mapping") }
+    detect_secrets.pyjson.set_key(mut pairs, "results", secrets.json())
+    let baseline: detect_secrets.pyjson.Value = .Dict(pairs)
+    upgrade(mut baseline)?
+    baseline
+}
+
+/// `json.dumps(baseline, indent=2) + '\n'`: the bytes of a baseline file.
+pub fn to_file(baseline: detect_secrets.pyjson.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    detect_secrets.pyjson.dumps_into(baseline, 2, false, mut out)
+    out.push_byte('\n')
+    std.text.from_utf8_lossy(out)
+}
 
 /// Lowercase hex SHA-1, as stored in `hashed_secret`.
-pub fn sha1_hex(data: [u8]) -> str { "" }
+pub fn sha1_hex(data: [u8]) -> str {
+    let digest: [u8; 20] = std.crypto.sha1(data)
+    let out = std.bytes.Bytes.with_capacity(40)
+    for b in digest { out.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(out)
+}

@@ -1,0 +1,245 @@
+/// `core/secrets_collection.py`.
+namespace detect_secrets.state
+
+/// `SecretsCollection`: secrets by file, with a set's rule that (file, hash, type) is unique.
+/// A file can be present without secrets, as in the original after a subtraction.
+pub struct Collection {
+    priv files: Vec<File>,
+    priv names: detect_secrets.pyjson.Slots,
+    /// For each file, an index of its secrets.
+    priv seen: Vec<detect_secrets.pyjson.Slots>,
+}
+
+/// One file's secrets. `name` is the key they are filed under, which is not always their own
+/// `filename`: with `-C ROOT` the original keeps ROOT in the secret and drops it from the key.
+pub struct File {
+    pub name: str,
+    pub secrets: Vec<detect_secrets.model.Secret>,
+}
+
+/// An empty collection.
+pub fn Collection.new() -> Collection {
+    Collection { files: [], names: detect_secrets.pyjson.Slots.new(), seen: [] }
+}
+
+/// `PotentialSecret.__eq__`.
+pub fn same_secret(a: detect_secrets.model.Secret, b: detect_secrets.model.Secret) -> bool {
+    a.hash == b.hash && a.kind == b.kind && a.filename == b.filename
+}
+
+fn file_at(c: Collection, name: str) -> Option<u64> {
+    c.names.find(detect_secrets.pyjson.hash_of(name), { i => c.files[i].name == name })
+}
+
+fn secret_at(c: Collection, file: u64, secret: detect_secrets.model.Secret) -> Option<u64> {
+    c.seen[file].find(detect_secrets.pyjson.hash_of(secret.hash), { i => same_secret(c.files[file].secrets[i], secret) })
+}
+
+fn push_file(mut c: Collection, move file: File) {
+    c.names.push(detect_secrets.pyjson.hash_of(file.name))
+    let seen = detect_secrets.pyjson.Slots.new()
+    for s in file.secrets { seen.push(detect_secrets.pyjson.hash_of(s.hash)) }
+    c.seen.push(seen)
+    c.files.push(file)
+}
+
+/// `self[filename].add(secret)`: keeps the first of two equal secrets.
+pub fn Collection.add(mut c: Collection, move secret: detect_secrets.model.Secret) {
+    let name = secret.filename.clone()
+    c.add_as(name, secret)
+}
+
+/// `self[name].add(secret)`, for a secret filed under another name than its own.
+pub fn Collection.add_as(mut c: Collection, name: str, move secret: detect_secrets.model.Secret) {
+    let file = file_at(c, name) ?? c.files.len()
+    if file == c.files.len() { push_file(mut c, File { name: name.clone(), secrets: [] }) }
+    if secret_at(c, file, secret).is_some() { return }
+    c.seen[file].push(detect_secrets.pyjson.hash_of(secret.hash))
+    c.files[file].secrets.push(secret)
+}
+
+/// Positions of a file's secrets by line, hash and type.
+fn secret_order(secrets: Vec<detect_secrets.model.Secret>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..secrets.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let x = secrets[a]
+        let y = secrets[b]
+        if x.line_number != y.line_number {
+            x.line_number.cmp(y.line_number)
+        } else if x.hash != y.hash {
+            detect_secrets.pystr.cmp(x.hash, y.hash)
+        } else {
+            detect_secrets.pystr.cmp(x.kind, y.kind)
+        }
+    }
+    order
+}
+
+/// Positions of the files that have secrets, by name.
+fn file_order(c: Collection) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..c.files.len() {
+        if c.files[i].secrets.len() > 0 { order.push(i) }
+    }
+    order.sort_by { a, b => detect_secrets.pystr.cmp(c.files[a].name, c.files[b].name) }
+    order
+}
+
+/// `iter(self)`: files in name order, each with its secrets ordered by line, hash and type. A file
+/// without secrets is left out.
+pub fn Collection.sorted(c: Collection) -> Vec<File> {
+    let out: Vec<File> = []
+    for i in file_order(c) {
+        let secrets: Vec<detect_secrets.model.Secret> = []
+        for j in secret_order(c.files[i].secrets) { secrets.push(c.files[i].secrets[j].clone()) }
+        out.push(File { name: c.files[i].name.clone(), secrets })
+    }
+    out
+}
+
+/// `self.files`, unordered and including files without secrets.
+pub fn Collection.files(c: Collection) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in c.files { out.push(f.name.clone()) }
+    out
+}
+
+/// How many secrets there are.
+pub fn Collection.len(c: Collection) -> u64 {
+    let n: u64 = 0
+    for f in c.files { n += f.secrets.len() }
+    n
+}
+
+/// `not self`: true also when there are files but none has a secret.
+pub fn Collection.is_empty(c: Collection) -> bool { c.len() == 0 }
+
+/// Sets `is_secret` on the secret equal to `secret` filed under `name`. False if there is none.
+pub fn Collection.label(
+    mut c: Collection, name: str, secret: detect_secrets.model.Secret, is_secret: Option<bool>,
+) -> bool {
+    let .Some(file) = file_at(c, name) else { return false }
+    let .Some(i) = secret_at(c, file, secret) else { return false }
+    c.files[file].secrets[i].is_secret = is_secret
+    true
+}
+
+/// `merge`: carries labels and verification over from `old`.
+pub fn Collection.merge(mut c: Collection, old: Collection) {
+    for f in old.files {
+        let .Some(file) = file_at(c, f.name) else { continue }
+        for s in f.secrets {
+            let .Some(i) = secret_at(c, file, s) else { continue }
+            if c.files[file].secrets[i].is_secret.is_none() { c.files[file].secrets[i].is_secret = s.is_secret }
+            if s.is_verified { c.files[file].secrets[i].is_verified = true }
+        }
+    }
+}
+
+/// `trim(scanned_results, filelist)`. `scanned: .None` is `trim()`, which ignores `filelist`;
+/// `exists` answers `os.path.exists`.
+///
+/// A scanned file none of whose secrets are known is treated like a file that wasn't scanned: it
+/// keeps everything unless it is in `filelist`.
+pub fn Collection.trim(
+    mut c: Collection, scanned: Option<view Collection>, filelist: Vec<str>, exists: str -> bool,
+) {
+    let listed: Set<str> = Set.new()
+    if scanned.is_some() {
+        for name in filelist { listed.insert(name.clone()) }
+    }
+    let old = std.mem.replace(mut c, Collection.new())
+    let Collection { files, .. } = move old
+    for file in move files {
+        let kept: Vec<bool> = Vec.filled(file.secrets.len(), false)
+        let any = false
+        if scanned is .Some(now) {
+            if file_at(now, file.name) is .Some(at) {
+                for i in 0..file.secrets.len() {
+                    let .Some(j) = secret_at(now, at, file.secrets[i]) else { continue }
+                    if file.secrets[i].line_number != 0 {
+                        file.secrets[i].line_number = now.files[at].secrets[j].line_number
+                    }
+                    kept[i] = true
+                    any = true
+                }
+            }
+        }
+        if any {
+            let i: u64 = 0
+            let secrets: Vec<detect_secrets.model.Secret> = []
+            let File { name, secrets: all } = move file
+            for s in move all {
+                if kept[i] { secrets.push(s) }
+                i += 1
+            }
+            push_file(mut c, File { name, secrets })
+        } else {
+            let gone = if scanned.is_some() { listed.contains(file.name) } else { !exists(file.name) }
+            if !gone { push_file(mut c, file) }
+        }
+    }
+}
+
+/// `c - other`. A file in both stays, even with nothing left in it.
+pub fn Collection.minus(c: Collection, other: Collection) -> Collection {
+    let out = Collection.new()
+    for file in c.files {
+        let secrets: Vec<detect_secrets.model.Secret> = []
+        let there = file_at(other, file.name)
+        for s in file.secrets {
+            if there is .Some(at) && secret_at(other, at, s).is_some() { continue }
+            secrets.push(s.clone())
+        }
+        push_file(mut out, File { name: file.name.clone(), secrets })
+    }
+    out
+}
+
+/// `exactly_equals`. The original also deletes `secret_value`, and `line_number` where either side
+/// has none, from every secret it compares. Nothing that runs afterwards can tell.
+pub fn Collection.exactly_equals(c: Collection, other: Collection) -> bool {
+    if c.files.len() != other.files.len() { return false }
+    for file in c.files {
+        let .Some(at) = file_at(other, file.name) else { return false }
+        if other.files[at].secrets.len() != file.secrets.len() { return false }
+        for a in file.secrets {
+            let .Some(j) = secret_at(other, at, a) else { return false }
+            let b = other.files[at].secrets[j]
+            if a.is_secret != b.is_secret || a.is_verified != b.is_verified { return false }
+            if a.line_number != b.line_number && a.line_number != 0 && b.line_number != 0 { return false }
+        }
+    }
+    true
+}
+
+/// `SecretsCollection.json`: the `results` of a baseline.
+pub fn Collection.json(c: Collection) -> detect_secrets.pyjson.Value { results_json(c, false) }
+
+fn results_json(c: Collection, slim: bool) -> detect_secrets.pyjson.Value {
+    let files: Vec<detect_secrets.pyjson.Pair> = []
+    for i in file_order(c) {
+        let items: Vec<detect_secrets.pyjson.Value> = []
+        for j in secret_order(c.files[i].secrets) { items.push(secret_json(c.files[i].secrets[j], slim)) }
+        files.push(detect_secrets.pyjson.Pair { key: c.files[i].name.clone(), value: .List(items) })
+    }
+    .Dict(files)
+}
+
+fn secret_json(s: detect_secrets.model.Secret, slim: bool) -> detect_secrets.pyjson.Value {
+    let pairs: Vec<detect_secrets.pyjson.Pair> = Vec.with_capacity(6)
+    pairs.push(text_pair("type", s.kind))
+    pairs.push(text_pair("filename", s.filename))
+    pairs.push(text_pair("hashed_secret", s.hash))
+    pairs.push(detect_secrets.pyjson.Pair { key: "is_verified", value: .Bool(s.is_verified) })
+    if s.line_number != 0 && !slim {
+        pairs.push(detect_secrets.pyjson.Pair { key: "line_number", value: .Int("${s.line_number}") })
+    }
+    if s.is_secret is .Some(b) { pairs.push(detect_secrets.pyjson.Pair { key: "is_secret", value: .Bool(b) }) }
+    .Dict(pairs)
+}
+
+fn text_pair(key: str, value: str) -> detect_secrets.pyjson.Pair {
+    detect_secrets.pyjson.Pair { key: key.clone(), value: .Text(value.clone()) }
+}
