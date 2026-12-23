@@ -5,7 +5,8 @@ namespace detect_secrets.detect_probe
 ///
 /// - `scan`, `every`, `eager`: B64 and HEX are limits, EXCLUDE is `keyword_exclude` or empty, then
 ///   KIND, a file name whose type to use, and LINES. Prints `LINE PLUGIN SECRET-AS-HEX` per hit.
-/// - `adopt`: like `scan`, but the last argument is a text file, scanned as `Lines.adopt` holds it.
+/// - `adopt`: like `scan`, but the last argument is a text file, scanned as `Lines.adopt` holds it. Fails if the
+///   scan of a file that isn't split into lines yet, as from `Lines.adopt_whole`, finds anything else.
 /// - `describe`: the same options, PLUGIN and LINES. Prints one description per line.
 /// - `regex`: PATTERNS and LINES, as in `scan` but with regexes only. PATTERNS has one
 ///   `PLUGIN<TAB>search|findall<TAB>GROUPS<TAB>i|-<TAB>pattern-as-hex` per line.
@@ -63,6 +64,13 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.
             let lines = if mode == "adopt" { read_file(args[5])? } else { read_lines(args[5])? }
             if mode == "scan" || mode == "adopt" {
                 d.scan(lines, kind, mut work, mut hits)
+                if mode == "adopt" {
+                    let whole = detect_secrets.model.Lines.new()
+                    whole.adopt_whole(lines.file_text().to_owned())
+                    let again: Vec<detect_secrets.model.Hit> = []
+                    d.scan(whole, kind, mut work, mut again)
+                    if again != hits { out.push_str("a file that isn't split into lines gives other hits\n") }
+                }
             } else if mode == "every" {
                 d.scan_every_line(lines, kind, mut work, mut hits)
             } else {

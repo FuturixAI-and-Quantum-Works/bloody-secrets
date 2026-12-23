@@ -21,6 +21,13 @@ fn shown(d: Detectors, lines: detect_secrets.model.Lines, every: bool) -> str {
     } else {
         d.scan(lines, .Python, mut work, mut hits)
     }
+    if !every && lines.file_text() != "" {
+        let whole = detect_secrets.model.Lines.new()
+        whole.adopt_whole(lines.file_text().to_owned())
+        let again: Vec<detect_secrets.model.Hit> = []
+        d.scan(whole, .Python, mut work, mut again)
+        assert again == hits
+    }
     let out = std.bytes.Bytes.new()
     for hit in hits {
         let line = lines.line(hit.line.to_u64())
