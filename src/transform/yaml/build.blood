@@ -1,0 +1,404 @@
+/// `SafeConstructor.construct_document`, without making the objects: finds what raises, in upstream's
+/// order, and which children each list and dictionary ends up with.
+namespace detect_secrets.transform.yaml
+
+/// Python's recursion limit, less the calls around a chain of `flatten_mapping` or `construct_scalar`.
+priv const MAX_CHAIN: u64 = 950
+
+priv const LINE_KEY: [u8] = "__line__"
+priv const VALUE_KEY: [u8] = "__value__"
+priv const NAME_KEY: [u8] = "__original_key__"
+
+priv fn construct_document(mut d: Doc, src: [u8], root: u32) fails { Stop } {
+    // Upstream makes each collection empty and fills it later, in the order they were made.
+    let waiting: Vec<u32> = []
+    construct(mut d, src, root, mut waiting)?
+    let next: u64 = 0
+    while next < waiting.len() {
+        fill(mut d, src, waiting[next], mut waiting)?
+        next += 1
+    }
+}
+
+/// `construct_object`
+priv fn construct(mut d: Doc, src: [u8], id: u32, mut waiting: Vec<u32>) fails { Stop } {
+    let n = at(d, id)
+    if n.built { return }
+    if n.kind is .Tagged {
+        if n.unknown { fail Stop.Yaml }
+        if !(n.tag is .Str) { waiting.push(id) }
+        d.nodes[id.to_u64()].built = true
+        return
+    }
+    let text = Text {}
+    match n.tag {
+        .Seq | .Map | .Set | .Omap | .Pairs => waiting.push(id),
+        .Str | .Null => text = scalar_text(d, id)?,
+        .Bool => {
+            text = scalar_text(d, id)?
+            check_bool(text_of(d.s, src, text))?
+        }
+        .Int => {
+            text = scalar_text(d, id)?
+            let v = text_of(d.s, src, text)
+            if !is_short_int(v) { let _ = yaml_int(v, mut d.scratch)? }
+        }
+        .Float => {
+            text = scalar_text(d, id)?
+            let v = text_of(d.s, src, text)
+            if has_byte(v, ':') || has_byte(v, '\n') || !(implicit_tag(v) is .Float) {
+                let _ = yaml_float(v, mut d.scratch)?
+            }
+        }
+        .Timestamp => {
+            text = scalar_text(d, id)?
+            // The pattern is matched against `node.value`, which is a list here.
+            if !(n.kind is .Scalar) { fail Stop.Crash }
+            let _ = check_stamp(text_of(d.s, src, text))?
+        }
+        .Binary => {
+            // `encode` on a list
+            if n.value_list { fail Stop.Crash }
+            text = recode(mut d, src, scalar_text(d, id)?)?
+        }
+        _ => fail Stop.Yaml,
+    }
+    d.nodes[id.to_u64()].result = text
+    d.nodes[id.to_u64()].built = true
+}
+
+/// Digits that need no further check.
+priv fn is_short_int(v: [u8]) -> bool {
+    if v.is_empty() || v.len() > 18 || (v[0] == '0' && v.len() > 1) { return false }
+    for c in v { if !is_digit(c) { return false } }
+    true
+}
+
+priv fn check_bool(v: [u8]) fails { Stop } {
+    // `bool_values[value.lower()]`
+    for name in ["yes", "no", "true", "false", "on", "off"] {
+        if same_ignoring_case(v, name) { return }
+    }
+    fail Stop.Crash
+}
+
+priv fn same_ignoring_case(v: [u8], name: [u8]) -> bool {
+    if v.len() != name.len() { return false }
+    for i in 0..v.len() { if v[i] | 32 != name[i] || v[i] < 'A' { return false } }
+    true
+}
+
+/// `construct_scalar`: a mapping stands for the value of its `=` key.
+priv fn scalar_text(d: Doc, id: u32) -> Text fails { Stop } {
+    let here = id
+    for _ in 0..MAX_CHAIN {
+        let n = at(d, here)
+        if n.kind is .Scalar { return n.value }
+        if !(n.kind is .Map) { fail Stop.Yaml }
+        let next: Option<u32> = .None
+        for i in 0..n.count.to_u64() {
+            let pair = n.first.to_u64() + 2 * i
+            if at(d, d.kids[pair]).tag is .Value {
+                next = .Some(d.kids[pair + 1])
+                break
+            }
+        }
+        let .Some(value) = next else { fail Stop.Yaml }
+        here = value
+    }
+    fail Stop.Crash
+}
+
+/// Decodes base64 and encodes the bytes again, as upstream does before it writes the line.
+priv fn recode(mut d: Doc, src: [u8], text: Text) -> Text fails { Stop } {
+    decode_base64(text_of(d.s, src, text), mut d.scratch)?
+    let mark = d.s.arena.len()
+    encode_base64(d.scratch.view_of(), mut d.s.arena)
+    arena_since(d.s, mark)
+}
+
+/// Runs the generator of one collection.
+priv fn fill(mut d: Doc, src: [u8], id: u32, mut waiting: Vec<u32>) fails { Stop } {
+    let n = at(d, id)
+    if n.kind is .Tagged {
+        if !(n.tag is .Binary) { fail Stop.Yaml }
+        // `encode` on a list
+        if n.value_list { fail Stop.Crash }
+        d.nodes[id.to_u64()].result = recode(mut d, src, n.value)?
+        return
+    }
+    let first = n.first.to_u64()
+    let count = n.count.to_u64()
+    if n.tag is .Seq {
+        if !(n.kind is .Seq) { fail Stop.Yaml }
+        for i in 0..count { construct(mut d, src, d.kids[first + i], mut waiting)? }
+        d.nodes[id.to_u64()].out_first = n.first
+        d.nodes[id.to_u64()].out_count = n.count
+        return
+    }
+    if n.tag is .Omap | .Pairs {
+        if !(n.kind is .Seq) { fail Stop.Yaml }
+        let pairs: Vec<u32> = []
+        for i in 0..count {
+            let m = at(d, d.kids[first + i])
+            if !(m.kind is .Map | .Tagged) { fail Stop.Yaml }
+            if m.kind is .Tagged || m.count != 1 { fail Stop.Yaml }
+            let slot = m.first.to_u64()
+            construct(mut d, src, d.kids[slot], mut waiting)?
+            construct(mut d, src, d.kids[slot + 1], mut waiting)?
+            pairs.push(new_node(mut d, Node {
+                kind: .Pair, tag: .Other, built: true, out_first: m.first, out_count: 2,
+            }))
+        }
+        d.nodes[id.to_u64()].out_first = d.kids.len().to_u32()
+        d.nodes[id.to_u64()].out_count = n.count
+        for p in pairs { d.kids.push(p) }
+        return
+    }
+    if !(n.kind is .Map) { fail Stop.Yaml }
+    flatten(mut d, id, 0)?
+    let flat = at(d, id)
+    first = flat.first.to_u64()
+    for i in 0..flat.count.to_u64() {
+        let key = d.kids[first + 2 * i]
+        construct(mut d, src, key, mut waiting)?
+        if !is_hashable(at(d, key)) { fail Stop.Yaml }
+        construct(mut d, src, d.kids[first + 2 * i + 1], mut waiting)?
+    }
+    d.nodes[id.to_u64()].out_first = flat.first
+    d.nodes[id.to_u64()].out_count = flat.count
+    if flat.count > 1 { drop_duplicates(mut d, src, id) }
+}
+
+priv fn is_hashable(n: Node) -> bool {
+    !(n.kind is .Tagged || n.tag is .Seq | .Map | .Set | .Omap | .Pairs)
+}
+
+/// `flatten_mapping`: replaces `<<` keys by the pairs they refer to.
+priv fn flatten(mut d: Doc, id: u32, depth: u64) fails { Stop } {
+    if depth > MAX_CHAIN { fail Stop.Crash }
+    let merged: Vec<u32> = []
+    let i: u64 = 0
+    while i < at(d, id).count.to_u64() {
+        let slot = at(d, id).first.to_u64() + 2 * i
+        let key = d.kids[slot]
+        let tag = at(d, key).tag
+        if tag is .Value { d.nodes[key.to_u64()].tag = .Str }
+        if !(tag is .Merge) {
+            i += 1
+            continue
+        }
+        let value = d.kids[slot + 1]
+        let end = at(d, id).first.to_u64() + 2 * at(d, id).count.to_u64()
+        for k in slot..end - 2 { d.kids[k] = d.kids[k + 2] }
+        d.nodes[id.to_u64()].count -= 1
+        match at(d, value).kind {
+            .Map | .Tagged => {
+                let (first, count) = merge_source(mut d, value, depth)?
+                for k in first..first + 2 * count { merged.push(d.kids[k]) }
+            }
+            .Seq => {
+                let list = at(d, value)
+                let ranges: Vec<(u64, u64)> = []
+                for k in 0..list.count.to_u64() {
+                    let sub = d.kids[list.first.to_u64() + k]
+                    if !(at(d, sub).kind is .Map | .Tagged) { fail Stop.Yaml }
+                    ranges.push(merge_source(mut d, sub, depth)?)
+                }
+                let left = ranges.len()
+                while left > 0 {
+                    left -= 1
+                    let (first, count) = ranges[left]
+                    for k in first..first + 2 * count { merged.push(d.kids[k]) }
+                }
+            }
+            _ => fail Stop.Yaml,
+        }
+    }
+    if merged.is_empty() { return }
+    let n = at(d, id)
+    let start = d.kids.len()
+    for k in merged { d.kids.push(k) }
+    for k in 0..2 * n.count.to_u64() { d.kids.push(d.kids[n.first.to_u64() + k]) }
+    d.nodes[id.to_u64()].first = start.to_u32()
+    d.nodes[id.to_u64()].count = ((d.kids.len() - start) / 2).to_u32()
+}
+
+/// Flattens a mapping to be merged and says where its pairs are. A text value, which upstream has
+/// replaced by a mapping, gets real `__value__`, `__line__` and `__original_key__` pairs here.
+priv fn merge_source(mut d: Doc, id: u32, depth: u64) -> (u64, u64) fails { Stop } {
+    let n = at(d, id)
+    if n.kind is .Map {
+        flatten(mut d, id, depth + 1)?
+        return (at(d, id).first.to_u64(), at(d, id).count.to_u64())
+    }
+    let mark = d.s.arena.len()
+    d.s.arena.push_u64(n.line.to_u64())
+    let line = arena_since(d.s, mark)
+    let ids: [u32; 6] = [
+        new_text(mut d, VALUE_KEY),
+        new_node(mut d, Node { kind: .Scalar, tag: n.tag, value: n.value, value_list: n.value_list }),
+        new_text(mut d, LINE_KEY),
+        new_node(mut d, Node { kind: .Scalar, tag: .Int, value: line }),
+        new_text(mut d, NAME_KEY),
+        new_node(mut d, Node { kind: .Scalar, tag: .Str, value: n.key, value_list: n.key_list }),
+    ]
+    let first = d.kids.len()
+    for x in ids { d.kids.push(x) }
+    (first, 3)
+}
+
+priv fn new_text(mut d: Doc, text: [u8]) -> u32 {
+    let mark = d.s.arena.len()
+    d.s.arena.push_bytes(text)
+    let value = arena_since(d.s, mark)
+    new_node(mut d, Node { kind: .Scalar, tag: .Str, value })
+}
+
+// ---- dictionary keys ----
+
+/// What `==` and `hash` see of a key that isn't text.
+@derive(Copy, Eq)
+priv enum Key {
+    Nothing,
+    Number { a: u64, b: u64, c: u64, d: u64 },
+    /// A float that isn't an integer, or an infinity.
+    Fraction { bits: u64 },
+    /// Every implicit `.nan` is one object, so it equals itself.
+    SharedNan,
+    OwnNan { node: u32 },
+    Date { day: i64 },
+    Naive { micros: i64 },
+    Aware { micros: i64 },
+}
+
+/// Days since 0000-03-01 in the proleptic Gregorian calendar.
+priv fn day_number(t: Stamp) -> i64 {
+    let y = if t.month <= 2 { t.year - 1 } else { t.year }
+    let m = (t.month + 9) % 12
+    365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + t.day
+}
+
+priv fn number_key(n: Num) -> Key {
+    Key.Number { a: n.parts[0], b: n.parts[1], c: n.parts[2], d: n.parts[3] }
+}
+
+priv fn float_key(x: f64, id: u32) -> Key {
+    if x != x { return .OwnNan(id) }
+    let bits = x.to_bits()
+    let exponent = (bits >> 52 & 0x7FF).to_i64() - 1075
+    let fraction = bits & 0xF_FFFF_FFFF_FFFF
+    if x == 0.0 { return number_key(small(0)) }
+    if exponent == 972 || exponent < -52 { return .Fraction(bits) }
+    let whole = fraction | 1 << 52
+    if exponent < 0 {
+        let drop = (0 - exponent).to_u64()
+        if whole & ((1u64 << drop) - 1) != 0 { return .Fraction(bits) }
+        whole = whole >> drop
+    }
+    let n = Num {}
+    for i in 0..4 { n.parts[i] = whole % PRIMES[i] }
+    n.exact = .None
+    for _ in 0..exponent { n = scale(n, 2, Num {}) }
+    number_key(if x < 0.0 { negate(n) } else { n })
+}
+
+/// The key of a hashable node that isn't text or bytes. Such a node has been constructed.
+priv fn key_of(d: Doc, src: [u8], id: u32, mut scratch: std.bytes.Bytes) -> Key {
+    let n = at(d, id)
+    let v = text_of(d.s, src, n.result)
+    match n.tag {
+        .Bool => {
+            let yes = same_ignoring_case(v, "yes") || same_ignoring_case(v, "true") || same_ignoring_case(v, "on")
+            number_key(small(if yes { 1 } else { 0 }))
+        }
+        .Int => number_key(try { yaml_int(v, mut scratch)? } catch { Stop.Yaml | Stop.Crash => Num {} }),
+        .Float => {
+            let x = try { yaml_float(v, mut scratch)? } catch { Stop.Yaml | Stop.Crash => .Some(0.0) }
+            if x is .Some(f) { float_key(f, id) } else { .SharedNan }
+        }
+        .Timestamp => {
+            let t = try { check_stamp(v)? } catch { Stop.Yaml | Stop.Crash => Stamp {} }
+            let day = day_number(t)
+            if !t.timed { return .Date(day) }
+            let micros = (((day * 24 + t.hour) * 60 + t.minute - t.offset) * 60 + t.second) * 1000000 + t.micros
+            if t.zoned { .Aware(micros) } else { .Naive(micros) }
+        }
+        _ => .Nothing,
+    }
+}
+
+priv fn same_key(d: Doc, src: [u8], a: u32, b: u32, mut scratch: std.bytes.Bytes) -> bool {
+    if a == b { return true }
+    let x = at(d, a)
+    let y = at(d, b)
+    let texts = x.tag is .Str | .Binary
+    if texts || y.tag is .Str | .Binary {
+        return x.tag == y.tag && std.bytes.eq(text_of(d.s, src, x.result), text_of(d.s, src, y.result))
+    }
+    key_of(d, src, a, mut scratch) == key_of(d, src, b, mut scratch)
+}
+
+priv fn hash_key(d: Doc, src: [u8], id: u32, mut scratch: std.bytes.Bytes) -> u64 {
+    let n = at(d, id)
+    if n.tag is .Str | .Binary { return hash_bytes(text_of(d.s, src, n.result)) }
+    match key_of(d, src, id, mut scratch) {
+        .Number { a, b, .. } => a ^ b << 32,
+        .Fraction(bits) => bits ^ bits >> 32,
+        .OwnNan(node) => node.to_u64(),
+        .Date(x) | .Naive(x) | .Aware(x) => x.to_u64(),
+        .Nothing | .SharedNan => 0,
+    }
+}
+
+/// Applies `mapping[key] = value` for repeated keys: the first place, the last value.
+priv fn drop_duplicates(mut d: Doc, src: [u8], id: u32) {
+    let first = at(d, id).out_first.to_u64()
+    let count = at(d, id).out_count.to_u64()
+    let scratch = std.bytes.Bytes.new()
+    let table = table_new()
+    let few = count <= 8
+    if !few { table_reset(mut table, count) }
+    // Unused until the first duplicate.
+    let kept: Vec<u32> = []
+    let copying = false
+    for i in 0..count {
+        let key = d.kids[first + 2 * i]
+        let old: Option<u64> = .None
+        if few {
+            let have = if copying { kept.len() / 2 } else { i }
+            for k in 0..have {
+                let other = if copying { kept[2 * k] } else { d.kids[first + 2 * k] }
+                if same_key(d, src, key, other, mut scratch) {
+                    old = .Some(k)
+                    break
+                }
+            }
+        } else {
+            let hash = hash_key(d, src, key, mut scratch)
+            let slot = table_start(table, hash)
+            while table_next(table, mut slot, hash) is .Some(k) {
+                let other = if copying { kept[2 * k.to_u64()] } else { d.kids[first + 2 * k.to_u64()] }
+                if same_key(d, src, key, other, mut scratch) {
+                    old = .Some(k.to_u64())
+                    break
+                }
+            }
+            if old is .None { table_insert(mut table, hash, (if copying { kept.len() / 2 } else { i }).to_u32()) }
+        }
+        if old is .Some(k) {
+            if !copying {
+                for x in 0..2 * i { kept.push(d.kids[first + x]) }
+                copying = true
+            }
+            kept[2 * k + 1] = d.kids[first + 2 * i + 1]
+        } else if copying {
+            kept.push(key)
+            kept.push(d.kids[first + 2 * i + 1])
+        }
+    }
+    if !copying { return }
+    d.nodes[id.to_u64()].out_first = d.kids.len().to_u32()
+    d.nodes[id.to_u64()].out_count = (kept.len() / 2).to_u32()
+    for x in kept { d.kids.push(x) }
+}
