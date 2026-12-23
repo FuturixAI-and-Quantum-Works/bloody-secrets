@@ -52,5 +52,6 @@ priv fn after_verification(
             fail .NotPorted("--only-verified is not ported yet for ${py_repr(file.name)}, whose findings can't be verified")
         }
     }
-    if rule == .DropUnverified { detect_secrets.state.Collection.new() } else { found }
+    // The allowlisted scan never asks the filters that want a line's context, and this is one.
+    if rule == .DropUnverified && how != .Allowlisted { detect_secrets.state.Collection.new() } else { found }
 }
