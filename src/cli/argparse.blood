@@ -73,6 +73,7 @@ priv enum Shape {
 }
 
 /// What one parser is working on.
+@derive(Copy)
 priv struct Run {
     parser: Parser,
     profile: detect_secrets.model.Profile,
