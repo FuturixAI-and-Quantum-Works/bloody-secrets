@@ -27,6 +27,7 @@ pub struct Work {
     priv decoded: std.bytes.Bytes,
     priv nest: Vec<bool>,
     priv trouble: Option<str>,
+    priv scratch: detect_secrets.pyre.Scratch,
 }
 
 /// Why the configured plugins can't be used.
@@ -180,8 +181,11 @@ priv fn keyword_exclude(entry: detect_secrets.model.Entry) -> Option<detect_secr
     match value {
         .Text { value } => {
             if value.len() == 0 { return .None }
-            let compiled = detect_secrets.pyre.Regex.compile(value.clone(), true) catch {
-                detect_secrets.pyre.Refused { why } => { fail Error { message: "re.error: $why\n" } }
+            let compiled = detect_secrets.pyre.Regex.compile(value, true) catch {
+                detect_secrets.pyre.Refused { why, ours } => {
+                    if ours { fail Error { message: "can't run keyword_exclude: $why\n" } }
+                    fail Error { message: "re.error: $why\n" }
+                }
             }
             .Some(move compiled)
         }
@@ -196,7 +200,7 @@ priv fn keyword_exclude(entry: detect_secrets.model.Entry) -> Option<detect_secr
 
 /// Empty scratch memory for `d`.
 pub fn Work.new(d: Detectors) -> Work {
-    Work { found: [], table: [], decoded: std.bytes.Bytes.new(), nest: [], trouble: .None }
+    Work { found: [], table: [], decoded: std.bytes.Bytes.new(), nest: [], trouble: .None, scratch: detect_secrets.pyre.Scratch.new() }
 }
 
 /// Why the hits so far can't be trusted, if they can't: the original would have crashed, or a
@@ -302,8 +306,8 @@ priv fn find_rule(d: Detectors, t: [u8], kind: detect_secrets.model.FileType, ru
 /// Whether the user's `keyword_exclude` matches somewhere in `t`.
 priv fn excluded(d: Detectors, t: [u8], mut work: Work) -> bool {
     let .Some(pattern) = d.keyword_exclude else { return false }
-    try { pattern.matcher.try_is_match(t)? } catch {
-        regex.MatchLimitExceeded {} => {
+    pattern.matches(t, mut work.scratch) catch {
+        detect_secrets.pyre.OutOfSteps { .. } => {
             work.trouble = .Some("keyword_exclude took too many steps on one line")
             false
         }
