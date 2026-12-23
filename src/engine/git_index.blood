@@ -1,0 +1,210 @@
+/// `git ls-files` without starting git, for ordinary repositories.
+///
+/// Everything here answers `.None` when anything is out of the ordinary, and then git is asked. The
+/// answer must be what git would print, byte for byte.
+namespace detect_secrets.git
+
+/// Environment variables that start with `GIT_` and can't change what `ls-files` prints.
+priv const HARMLESS: [str; 14] = [
+    "GIT_ASKPASS", "GIT_AUTHOR_DATE", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_NAME", "GIT_COMMITTER_DATE",
+    "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_NAME", "GIT_EDITOR", "GIT_PAGER", "GIT_PS1_SHOWDIRTYSTATE",
+    "GIT_SEQUENCE_EDITOR", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_TERMINAL_PROMPT",
+]
+
+/// Settings that could change the answer or make git refuse, in lower case. A configuration file
+/// that mentions one anywhere, even in a comment, sends us to git. The sections are here because
+/// `ls-files` stops at a bad value in them.
+priv const TELLING: [str; 20] = [
+    "include", "extensions", "worktree", "sparse", "fsmonitor", "splitindex", "quotepath", "commitgraph",
+    "multipackindex", "untrackedcache", "changedpaths", "deltabasecachelimit", "readreplacerefs",
+    "[index", "[feature", "[pack", "[fetch", "[attr", "[trace2", "[pager",
+]
+
+/// The index's fixed part: signature, version, count. Its checksum at the end.
+priv const HEADER: u64 = 12
+priv const CHECKSUM: u64 = 20
+
+/// An entry up to its name.
+priv const ENTRY: u64 = 62
+
+/// Whether git's surroundings are ordinary: which git would run, its environment and the
+/// configuration that isn't the repository's own.
+pub fn is_plain_setup() -> bool needs { std.sys.Env, std.sys.Fs } {
+    // Elsewhere, or for another git, the system-wide configuration may be in another place.
+    if !std.os.linux() { return false }
+    let home = ""
+    let config = ""
+    let path = ""
+    let vars = std.sys.Env.vars()
+    for i in 0..vars.len() {
+        let name: view str = vars[i].0
+        if name == "HOME" { home = vars[i].1.clone() }
+        else if name == "XDG_CONFIG_HOME" { config = vars[i].1.clone() }
+        else if name == "PATH" { path = vars[i].1.clone() }
+        else if name.starts_with("GIT_") && !is_harmless(name) { return false }
+    }
+    if home.is_empty() || !runs_usual_git(path) { return false }
+    if config.is_empty() { config = "$home/.config" }
+    for file in ["/etc/gitconfig", "$config/git/config", "$home/.gitconfig"] {
+        if !is_plain_config(file, true) { return false }
+    }
+    true
+}
+
+priv fn is_harmless(name: str) -> bool {
+    for known in HARMLESS { if known == name { return true } }
+    false
+}
+
+/// Whether the first `git` along `path` is `/usr/bin/git`.
+priv fn runs_usual_git(path: str) -> bool needs { std.sys.Fs } {
+    for dir in std.text.split_views(path, ":") {
+        if !dir.starts_with("/") { return false }
+        if dir == "/usr/bin" { return detect_secrets.pypath.kind_of("/usr/bin/git") is .Some(.File) }
+        let git = "$dir/git"
+        if (try { std.sys.Fs.exists(git)? } catch { std.sys.IoError { .. } => true }) { return false }
+    }
+    false
+}
+
+/// Whether the configuration at `path` can't matter. `missing` is the answer if there is no file.
+priv fn is_plain_config(path: str, missing: bool) -> bool needs { std.sys.Fs } {
+    let text = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(path, mut text)? } catch {
+        std.sys.IoError { kind, .. } => return missing && kind is .NotFound
+    }
+    let lower = std.bytes.Bytes.with_capacity(text.len())
+    for c in text.view_of() { lower.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    for word in TELLING {
+        if std.bytes.find(lower, 0, lower.len(), word) < lower.len() { return false }
+    }
+    true
+}
+
+/// What `git -C top ls-files` prints, if `is_plain_setup()` holds and the repository is plain too.
+pub fn read_index(top: str) -> Option<Tracked> needs { std.sys.Fs } {
+    let .Some(text) = index_text(top) else { return .None }
+    .Some(Tracked.parse(move text))
+}
+
+/// The text behind `read_index`.
+pub fn index_text(top: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = detect_secrets.pypath.join(top, ".git")
+    // A file or a link instead of a directory means a submodule, another work tree or something odd.
+    if !(try { std.sys.Fs.stat(dir)?.kind is .Dir } catch { std.sys.IoError { .. } => false }) { return .None }
+    if !is_repository(dir) || !is_plain_config("$dir/config", false) { return .None }
+    let data = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into("$dir/index", mut data)? } catch { std.sys.IoError { .. } => return .None }
+    let out = std.bytes.Bytes.with_capacity(data.len() / 2)
+    if !list_index(data, mut out) { return .None }
+    try { .Some(out.into_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Whether git takes `dir` for a repository of its own, with nothing kept elsewhere.
+priv fn is_repository(dir: str) -> bool needs { std.sys.Fs } {
+    for name in ["objects", "refs"] {
+        if !(detect_secrets.pypath.kind_of("$dir/$name") is .Some(.Dir)) { return false }
+    }
+    if (try { std.sys.Fs.exists("$dir/commondir")? } catch { std.sys.IoError { .. } => true }) { return false }
+    let head = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into("$dir/HEAD", mut head)? } catch { std.sys.IoError { .. } => return false }
+    let b = head.view_of()
+    if std.bytes.starts_with(b, "ref: refs/") { return true }
+    if b.len() != 41 || b[40] != '\n' { return false }
+    for i in 0..40 { if std.enc.hex_nibble(b[i]) is .None { return false } }
+    true
+}
+
+/// Writes the name of every entry of the index `data`, as `ls-files` does. False if the index isn't
+/// one that surely reads the way git reads it.
+pub fn list_index(data: [u8], mut out: std.bytes.Bytes) -> bool {
+    let n = data.len()
+    if n < HEADER + CHECKSUM || !std.bytes.starts_with(data, "DIRC") { return false }
+    let version = std.bytes.load_u32_be(data, 4)
+    if version != 2 && version != 3 { return false }
+    let end = n - CHECKSUM
+    let at = HEADER
+    let before_lo: u64 = 0
+    let before_hi: u64 = 0
+    let stage_before: u16 = 0
+    for i in 0..std.bytes.load_u32_be(data, 8).to_u64() {
+        if at + ENTRY > end { return false }
+        // Object type: a file, a link or a submodule. A directory would belong to a sparse index.
+        let kind = std.bytes.load_u32_be(data, at + 24) >> 12
+        if kind != 8 && kind != 10 && kind != 14 { return false }
+        let flags = std.bytes.load_u16_be(data, at + 60)
+        let lo = at + ENTRY
+        if flags & 0x4000 != 0 {
+            // More flags: only "added without content" and "not checked out" exist.
+            if version != 3 || lo + 2 > end || std.bytes.load_u16_be(data, lo) & 0x9fff != 0 { return false }
+            lo += 2
+        }
+        let hi = std.bytes.find_byte(data, lo, end, 0)
+        let len = hi - lo
+        if hi == end || len == 0 { return false }
+        let told = (flags & 0xfff).to_u64()
+        if told != (if len < 0xfff { len } else { 0xfff }) { return false }
+        // Entries are padded with 1 to 8 zeros.
+        let next = at + (hi - at + 8) / 8 * 8
+        if next > end { return false }
+        for j in hi..next { if data[j] != 0 { return false } }
+        // During a merge a name can come up to three times, with rising stages. `ls-files` repeats it.
+        let stage = flags >> 12 & 3
+        if i > 0 {
+            match std.bytes.cmp(data[before_lo..before_hi], data[lo..hi]) {
+                .Greater => return false,
+                .Equal => if stage_before == 0 || stage <= stage_before { return false },
+                .Less => {}
+            }
+        }
+        before_lo = lo
+        before_hi = hi
+        stage_before = stage
+        push_name(data[lo..hi], mut out)
+        at = next
+    }
+    has_plain_extensions(data, at, end)
+}
+
+/// Whether only extensions follow that don't change the list of names.
+priv fn has_plain_extensions(data: [u8], from: u64, end: u64) -> bool {
+    let at = from
+    while at < end {
+        if at + 8 > end { return false }
+        let known = false
+        // Cached trees, resolved conflicts, untracked files, and two tables of offsets.
+        for name in ["TREE", "REUC", "UNTR", "EOIE", "IEOT"] {
+            if std.bytes.eq(data[at..at + 4], name) { known = true }
+        }
+        if !known { return false }
+        at += 8 + std.bytes.load_u32_be(data, at + 4).to_u64()
+    }
+    at == end
+}
+
+/// Writes one line of `ls-files` with `core.quotePath` on: git's `write_name_quoted`.
+priv fn push_name(name: [u8], mut out: std.bytes.Bytes) {
+    let odd = false
+    for c in name { odd = odd || is_quoted(c) }
+    if !odd {
+        out.push_bytes(name)
+        out.push_byte('\n')
+        return
+    }
+    out.push_byte('"')
+    for c in name {
+        if !is_quoted(c) { out.push_byte(c); continue }
+        out.push_byte('\\')
+        let letter: u8 = match c {
+            7 => 'a', 8 => 'b', 9 => 't', 10 => 'n', 11 => 'v', 12 => 'f', 13 => 'r', '"' => '"', '\\' => '\\', _ => 0,
+        }
+        if letter != 0 { out.push_byte(letter); continue }
+        out.push_byte('0' + (c >> 6))
+        out.push_byte('0' + (c >> 3 & 7))
+        out.push_byte('0' + (c & 7))
+    }
+    out.push_str("\"\n")
+}
+
+@inline
+priv fn is_quoted(c: u8) -> bool { c < 0x20 || c >= 0x7f || c == '"' || c == '\\' }

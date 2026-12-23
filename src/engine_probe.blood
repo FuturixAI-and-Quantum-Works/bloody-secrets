@@ -5,6 +5,7 @@ namespace detect_secrets.engine_probe
 ///
 /// - `list ALL CORES ROOT PATH...` prints what `list_files_with` returns, each name ended by NUL.
 ///   ALL is `1` for `--all-files`.
+/// - `index TOP` prints what `git -C TOP ls-files` would, or exits with status 3 if git must be asked.
 /// - `lines FILE` reads records (a little-endian `u32` length, then bytes), treats each as a file and
 ///   answers with records: a `u32` count of lines, or `ffffffff` for bytes that aren't text, then two
 ///   records per line, stripped and not.
@@ -22,6 +23,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
     provide { std.tasks.PoolTasks } {
         try {
             if args.len() >= 4 && args[0] == "list" { list(args)?; return 0 }
+            if args.len() == 2 && args[0] == "index" { return index(args[1])? }
             if args.len() == 2 && args[0] == "lines" { lines(args[1])?; return 0 }
             if args.len() == 2 && args[0] == "paths" { paths(args[1])?; return 0 }
             if args.len() >= 4 && args[0] == "scan" { return scan(args)? }
@@ -35,7 +37,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
     2
 }
 
-fn list(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+fn index(top: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !detect_secrets.git.is_plain_setup() { return 3 }
+    let .Some(text) = detect_secrets.git.index_text(top) else { return 3 }
+    std.sys.Stdio.write_out(text)?
+    0
+}
+
+fn list(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let names: Vec<str> = []
     for i in 4..args.len() { names.push(args[i].clone()) }
