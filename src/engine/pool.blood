@@ -12,6 +12,9 @@ pub struct Finding {
 /// Files a worker takes at a time.
 priv const BATCH: u64 = 8
 
+/// Files scanned before their log is printed, so the log of a huge scan isn't kept in memory.
+priv const LOGGED_AT_ONCE: u64 = 512
+
 /// One more worker is worth starting for this many files.
 priv const FILES_PER_WORKER: u64 = 16
 
@@ -101,11 +104,14 @@ priv struct FileResult {
     file: u64,
     secrets: Vec<detect_secrets.model.Secret>,
     error: Option<ScanError>,
+    log: str,
+    /// `Work.stale` after the file.
+    stale: bool,
 }
 
 /// Scans every path and returns the results in the order of `paths`, or the failure of the first file
-/// that has one. With `allowlisted`, looks only for allowlisted secrets and sets `reached` once a file
-/// is text.
+/// that has one. Log lines go to stderr in the same order, up to that failure. With `allowlisted`,
+/// looks only for allowlisted secrets and sets `reached` once a file is text.
 priv fn Scanner.each_file(
     s: Scanner, paths: Vec<str>, regular_only: bool, allowlisted: bool, reached: std.sync.Atomic<bool>, cores: u64,
 ) -> Vec<FileResult> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError } {
@@ -113,53 +119,88 @@ priv fn Scanner.each_file(
         for _ in 0..paths.len() { std.sys.Stdio.eprintln("[scan]\tERROR\tNo plugins to scan with!") }
         return []
     }
-    let limit = paths.len() / FILES_PER_WORKER + 1
+    let size = if s.log.is_some() { LOGGED_AT_ONCE } else { paths.len() }
+    let all: Vec<FileResult> = []
+    // The original loads its filters when it gets to the first file.
+    let stale = true
+    let from: u64 = 0
+    while from < paths.len() {
+        let to = std.num.min(from + size, paths.len())
+        for r in move s.scan_part(paths, from, to, regular_only, allowlisted, reached, cores) {
+            if s.log is .Some(log) {
+                let text: str = if stale { log.warnings.clone() } else { "" }
+                text.push(r.log)
+                if text.ends_with("\n") { std.sys.Stdio.eprintln(text[0..text.len() - 1].clone()) }
+                stale = r.stale
+            }
+            if r.error is .Some(e) { fail e.clone() }
+            if r.secrets.len() > 0 { all.push(r) }
+        }
+        from = to
+    }
+    all
+}
+
+/// Scans `paths[from..to]` and returns the results in that order.
+priv fn Scanner.scan_part(
+    s: Scanner, paths: Vec<str>, from: u64, to: u64, regular_only: bool, allowlisted: bool,
+    reached: std.sync.Atomic<bool>, cores: u64,
+) -> Vec<FileResult> needs { std.sys.Fs, std.tasks.Tasks } {
+    let limit = (to - from) / FILES_PER_WORKER + 1
     let asked = worker_count(cores)
     let workers = if asked < limit { asked } else { limit }
-    let next = std.sync.Atomic.new<u64>(0)
+    let next = std.sync.Atomic.new<u64>(from)
     let failed = std.sync.Atomic.new<bool>(false)
     let parts = std.tasks.run_workers(workers) { _ =>
-        s.worker(paths, next, failed, regular_only, allowlisted, reached)
+        s.worker(paths, to, next, failed, regular_only, allowlisted, reached)
     }
     let all: Vec<FileResult> = []
     for part in move parts {
         for r in move part { all.push(r) }
     }
     all.sort_by { (a: FileResult, b: FileResult) -> Ordering => a.file.cmp(b.file) }
-    for r in all { if r.error is .Some(e) { fail e.clone() } }
     all
 }
 
 priv fn Scanner.worker(
-    s: Scanner, paths: Vec<str>, next: std.sync.Atomic<u64>, failed: std.sync.Atomic<bool>, regular_only: bool,
-    allowlisted: bool, reached: std.sync.Atomic<bool>,
+    s: Scanner, paths: Vec<str>, end: u64, next: std.sync.Atomic<u64>, failed: std.sync.Atomic<bool>,
+    regular_only: bool, allowlisted: bool, reached: std.sync.Atomic<bool>,
 ) -> Vec<FileResult> needs { std.sys.Fs } {
     let out: Vec<FileResult> = []
     let work = Work.new(s)
     // Batches are handed out in order and always finished, so the first failure is always the same.
     while !failed.load(.Relaxed) {
         let from = next.fetch_add(BATCH, .Relaxed)
-        if from >= paths.len() { break }
-        let to = if from + BATCH < paths.len() { from + BATCH } else { paths.len() }
+        if from >= end { break }
+        let to = if from + BATCH < end { from + BATCH } else { end }
         for i in from..to {
             let secrets: Vec<detect_secrets.model.Secret> = []
             let error: Option<ScanError> = .None
             try {
-                if s.skips_file(paths[i], regular_only, mut work)? { continue }
-                // The original only logs a file it can't read, at a level nobody sees by default.
-                let .Some(data) = read_file(paths[i], regular_only) else { continue }
-                if !allowlisted {
-                    s.scan_owned(paths[i], move data, mut work, mut secrets)?
-                } else if s.scan_allowlisted_bytes(paths[i], move data, mut work, mut secrets)? {
-                    reached.store(true, .Relaxed)
+                let data: Option<std.bytes.Bytes> = .None
+                if !s.skips_file(paths[i], regular_only, mut work)? { data = read_file(paths[i], regular_only) }
+                if s.log is .Some(log) {
+                    work.stale = false
+                    if data.is_some() { work.log.push("[scan]\tINFO\tChecking file: ${paths[i]}\n") } else {
+                        log_unread(log, paths[i], mut work.log)
+                    }
+                }
+                if move data is .Some(bytes) {
+                    if !allowlisted {
+                        s.scan_owned(paths[i], move bytes, mut work, mut secrets)?
+                    } else if s.scan_allowlisted_bytes(paths[i], move bytes, mut work, mut secrets)? {
+                        reached.store(true, .Relaxed)
+                    }
                 }
             } catch { e => { error = .Some(e) } }
             if error.is_some() {
                 failed.store(true, .Relaxed)
-                out.push(FileResult { file: i, secrets: [], error })
+                out.push(FileResult { file: i, secrets: [], error, log: work.take_log(), stale: false })
                 break
             }
-            if secrets.len() > 0 { out.push(FileResult { file: i, secrets, error }) }
+            if secrets.len() > 0 || s.log.is_some() {
+                out.push(FileResult { file: i, secrets, error, log: work.take_log(), stale: work.stale })
+            }
         }
     }
     out

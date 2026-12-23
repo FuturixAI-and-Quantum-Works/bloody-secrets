@@ -1,0 +1,69 @@
+/// The log lines of `-v` and `-vv`. Without them a scan has no `Log`, and none of this runs.
+namespace detect_secrets.engine
+
+/// What the original logs for every secret a filter ignores. It means to name both the secret and the
+/// filter, but formats the text twice, so neither ever shows.
+priv const SKIPPED_SECRET: str = "[scan]\tINFO\tSkipping \"0\" due to `1`.\n"
+
+/// What to log. `Scanner.replay` then does the scanning.
+pub struct Log {
+    /// `-vv`: every line of every file too.
+    debug: bool,
+    /// The verification policy ignores every secret that can't be verified. The scan logs that but
+    /// still returns the secret: applying the policy is the caller's job.
+    pub drops_unverified: bool = false,
+    /// The filters that can ignore a file or a line, in the original's order.
+    gates: Vec<Gate>,
+    /// A line for each filter that doesn't exist. Logged whenever the original loads its filters.
+    warnings: str,
+}
+
+/// One filter by itself, to learn whether it is the one that applied.
+priv struct Gate {
+    name: str,
+    filters: detect_secrets.filters.Filters,
+}
+
+/// `settings` and `inputs` are those of the scanner.
+pub fn Log.new(
+    settings: detect_secrets.model.Settings, inputs: detect_secrets.filters.Inputs, debug: bool,
+) -> Log fails { detect_secrets.filters.Error } {
+    let log = Log { debug, gates: [], warnings: "" }
+    for entry in settings.filters {
+        // These only look at secrets, and can be slow to load.
+        if entry.name == detect_secrets.state.FILTER_GIBBERISH || entry.name == detect_secrets.state.FILTER_WORD_LIST { continue }
+        let alone = detect_secrets.model.Settings { profile: settings.profile, filters: [entry.clone()] }
+        let filters = detect_secrets.filters.Filters.new(alone, inputs)?
+        for name in filters.invalid() { log.warnings.push("[settings]\tWARNING\tInvalid filter: $name\n") }
+        log.gates.push(Gate { name: entry.name.clone(), filters })
+    }
+    log
+}
+
+/// The lines about a file that was not scanned: ignored by a filter, or impossible to read.
+priv fn log_unread(log: Log, name: str, mut out: str) needs { std.sys.Fs } {
+    for gate in log.gates {
+        let skips = if gate.name == detect_secrets.state.FILTER_INVALID_FILE {
+            !(detect_secrets.pypath.kind_of(name) is .Some(.File))
+        } else {
+            let work = detect_secrets.filters.Work.new(gate.filters)
+            gate.filters.skips_file(name, mut work)
+        }
+        if skips {
+            out.push("[scan]\tINFO\tSkipping \"$name\" due to `${gate.name}`\n")
+            return
+        }
+    }
+    out.push("[scan]\tWARNING\tUnable to open file: $name\n")
+}
+
+/// The line about a line that some filter ignores.
+priv fn log_skipped_line(log: Log, name: str, line: [u8], previous: [u8], mut out: str) {
+    for gate in log.gates {
+        let work = detect_secrets.filters.Work.new(gate.filters)
+        if gate.filters.skips_line(name, line, previous, mut work) {
+            out.push("[scan]\tINFO\tSkipping secret due to `${gate.name}`.\n")
+            return
+        }
+    }
+}

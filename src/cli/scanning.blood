@@ -32,7 +32,6 @@ priv fn scan(p: Prepared, job: Job) -> Found
 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
     // Python loads the plugins and compiles the patterns when the first file needs them.
     if job.files.is_empty() { return Found { secrets: detect_secrets.state.Collection.new() } }
-    if p.options.verbose > 0 { fail .NotPorted("log output (--verbose) is not ported yet") }
     let settings = p.settings.clone()
     let inputs = p.inputs.clone()
     if job.how == .Together && job.files.len() != 1 {
@@ -44,7 +43,9 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stop, 
         }
     }
     if job.how == .Allowlisted { let _ = detect_secrets.state.remove_entry(mut settings.filters, ALLOWLIST) }
-    let Found { secrets, reached } = look(scanner_for(settings, inputs)?, job)?
+    let scanner = scanner_for(settings, inputs)?
+    scanner.log = log_for(p.options.verbose, settings, inputs)?
+    let Found { secrets, reached } = look(scanner, job)?
     Found { secrets: after_verification(secrets, p.settings, job.how)?, reached }
 }
 
@@ -93,6 +94,17 @@ priv fn filters_for(settings: detect_secrets.model.Settings, inputs: detect_secr
     try { detect_secrets.filters.Filters.new(settings, inputs)? } catch {
         detect_secrets.filters.Error { message } => fail refusal(message)
     }
+}
+
+/// `log.set_debug_level(verbose)`, as far as scanning is concerned.
+priv fn log_for(verbose: u64, settings: detect_secrets.model.Settings, inputs: detect_secrets.filters.Inputs)
+-> Option<detect_secrets.engine.Log> fails { Stop } {
+    if verbose == 0 { return .None }
+    let log = try { detect_secrets.engine.Log.new(settings, inputs, verbose > 1)? } catch {
+        detect_secrets.filters.Error { message } => fail refusal(message)
+    }
+    log.drops_unverified = policy(settings) == .DropUnverified
+    .Some(log)
 }
 
 /// Settings that can't be used. Where Python raises, the last line of `message` is the exception's type,

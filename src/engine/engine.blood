@@ -6,6 +6,8 @@ pub struct Scanner {
     pub settings: detect_secrets.model.Settings,
     pub detectors: detect_secrets.detect.Detectors,
     pub filters: detect_secrets.filters.Filters,
+    /// What `-v` asks for. A scan that logs is much slower.
+    pub log: Option<Log> = .None,
 }
 
 /// One worker's reusable memory.
@@ -17,6 +19,10 @@ pub struct Work {
     /// The lines a transformer made.
     priv made: detect_secrets.model.Lines,
     priv hits: Vec<detect_secrets.model.Hit>,
+    /// Log lines of the current file, if the scanner logs.
+    priv log: str,
+    /// The filters were unloaded and not used since, so the original will load them again.
+    priv stale: bool,
 }
 
 /// Empty scratch memory for `s`.
@@ -27,7 +33,16 @@ pub fn Work.new(s: Scanner) -> Work {
         raw: detect_secrets.model.Lines.new(),
         made: detect_secrets.model.Lines.new(),
         hits: [],
+        log: "",
+        stale: false,
     }
+}
+
+/// Hands over the log lines so far.
+pub fn Work.take_log(mut work: Work) -> str {
+    let lines = work.log.clone()
+    work.log.clear()
+    lines
 }
 
 /// Why a scan can't go on. The whole program must stop with exit status 1 and print nothing else.
@@ -65,7 +80,7 @@ pub fn Scanner.scan_owned(
     let made = first_transform(name, text, kind, mut work.made)?
     work.raw.adopt(move text)
     let found = if made { s.scan_made(name, kind, mut work, mut out)? } else {
-        s.scan_lines(name, kind, work.raw, false, mut work.detect, mut work.filters, mut work.hits, mut out)?
+        s.scan_lines(name, kind, work.raw, false, mut work.detect, mut work.filters, mut work.hits, mut work.log, mut work.stale, mut out)?
     }
     if found || !(kind is .Other) { return }
     work.made.clear()
@@ -97,7 +112,7 @@ priv fn Scanner.scan_made(
     mut out: Vec<detect_secrets.model.Secret>,
 ) -> bool fails { ScanError } {
     work.made.rstrip()
-    s.scan_lines(name, kind, work.made, false, mut work.detect, mut work.filters, mut work.hits, mut out)?
+    s.scan_lines(name, kind, work.made, false, mut work.detect, mut work.filters, mut work.hits, mut work.log, mut work.stale, mut out)?
 }
 
 /// `_process_line_based_plugins`, or `_scan_for_allowlisted_secrets_in_lines` with `allowlisted`. Says
@@ -109,17 +124,17 @@ priv fn Scanner.scan_made(
 priv fn Scanner.scan_lines(
     s: Scanner, name: str, kind: detect_secrets.model.FileType, lines: detect_secrets.model.Lines, allowlisted: bool,
     mut detect: detect_secrets.detect.Work, mut filters: detect_secrets.filters.Work,
-    mut hits: Vec<detect_secrets.model.Hit>, mut out: Vec<detect_secrets.model.Secret>,
+    mut hits: Vec<detect_secrets.model.Hit>, mut log: str, mut stale: bool, mut out: Vec<detect_secrets.model.Secret>,
 ) -> bool fails { ScanError } {
     let count = out.len()
-    let fine = !s.filters.needs_every_line()
+    let fine = s.log.is_none() && !s.filters.needs_every_line()
         && s.scan_quickly(name, kind, lines, allowlisted, mut detect, mut filters, mut hits, mut out)
     if !fine {
         out.truncate(count)
         // Both remember trouble until they are replaced.
         detect = detect_secrets.detect.Work.new(s.detectors)
         filters = detect_secrets.filters.Work.new(s.filters)
-        s.replay(name, kind, lines, allowlisted, mut out)?
+        s.replay(name, kind, lines, allowlisted, mut log, mut stale, mut out)?
     }
     out.len() > count
 }
@@ -163,10 +178,11 @@ priv fn Scanner.ignores(
 }
 
 /// `scan_lines` step by step: line by line, filters first, then one plugin after the other, each
-/// followed by the filters on what it found. Fails where the original would.
+/// followed by the filters on what it found. Fails where the original would. Writes to `log` if the scanner
+/// has a `Log`; `stale` says if the filters must be loaded again, which is logged too.
 priv fn Scanner.replay(
     s: Scanner, name: str, kind: detect_secrets.model.FileType, lines: detect_secrets.model.Lines, allowlisted: bool,
-    mut out: Vec<detect_secrets.model.Secret>,
+    mut log: str, mut stale: bool, mut out: Vec<detect_secrets.model.Secret>,
 ) fails { ScanError } {
     let every = s.filters.needs_every_line()
     let detect = detect_secrets.detect.Work.new(s.detectors)
@@ -176,20 +192,26 @@ priv fn Scanner.replay(
     for at in 0..lines.len() {
         let line = lines.line(at)
         let previous = line_before(lines, at, allowlisted)
+        if s.log is .Some(l) && l.debug && !allowlisted { log.push("[scan]\tDEBUG\tProcessing $name:${at + 1}\n") }
         one.clear()
         one.push(line)
         hits.clear()
         s.detectors.scan(one, kind, mut detect, mut hits)
         let trouble = detect.trouble().is_some()
         // Otherwise the filters' answer makes no difference.
-        if !every && !trouble && hits.is_empty() { continue }
+        if !every && !trouble && hits.is_empty() && s.log.is_none() { continue }
         let skip = s.ignores(name, line, previous, allowlisted, mut filters)
+        if s.log is .Some(l) && (!allowlisted || detect_secrets.filters.is_allowlisted(name, line, previous, mut filters)) {
+            if stale { log.push(l.warnings) }
+            stale = false
+            if skip { log_skipped_line(l, name, line, previous, mut log) }
+        }
         check_filters(name, filters)?
         if !skip {
             for plugin in 0..s.settings.plugins.len() {
                 // Only this way of searching tells which plugin has trouble.
                 if trouble { s.check_plugin(name, plugin.to_u32(), line, kind)? }
-                s.keep_all(name, line, previous, at + 1, plugin, hits, mut filters, mut out)?
+                s.keep_all(name, line, previous, at + 1, plugin, hits, !allowlisted, mut filters, mut log, mut out)?
             }
         }
         if trouble { detect = detect_secrets.detect.Work.new(s.detectors) }
@@ -208,9 +230,10 @@ priv fn Scanner.check_plugin(
 }
 
 /// Adds what `plugin` found in a line, unless a filter ignores it. Fails where the original would.
+/// `verifies` says if the verification policy counts, which only shows in the log.
 priv fn Scanner.keep_all(
     s: Scanner, name: str, line: [u8], previous: [u8], number: u64, plugin: u64, hits: Vec<detect_secrets.model.Hit>,
-    mut filters: detect_secrets.filters.Work, mut out: Vec<detect_secrets.model.Secret>,
+    verifies: bool, mut filters: detect_secrets.filters.Work, mut log: str, mut out: Vec<detect_secrets.model.Secret>,
 ) fails { ScanError } {
     // The original hashes all of a plugin's secrets before it asks any filter about them. YAML can make
     // lines with a lone surrogate in them, and hashing that fails.
@@ -220,11 +243,27 @@ priv fn Scanner.keep_all(
             std.Malformed { .. } => fail crash(name, "UnicodeEncodeError: a secret contains a lone surrogate")
         }
     }
-    for hit in hits {
+    for i in 0..hits.len() {
+        let hit = hits[i]
         if hit.plugin != plugin { continue }
+        let count = out.len()
         let _ = s.keep(name, line, previous, number, hit, mut filters, mut out)
         check_filters(name, filters)?
+        if s.log is .Some(l) && (out.len() == count || (verifies && l.drops_unverified)) && !is_repeat(line, hits, i) {
+            log.push(SKIPPED_SECRET)
+        }
     }
+}
+
+/// Whether the same plugin found the same secret earlier in the line. The original keeps sets.
+priv fn is_repeat(line: [u8], hits: Vec<detect_secrets.model.Hit>, at: u64) -> bool {
+    let hit = hits[at]
+    for i in 0..at {
+        let other = hits[i]
+        if other.plugin == hit.plugin
+            && std.bytes.eq(line[other.secret.lo..other.secret.hi], line[hit.secret.lo..hit.secret.hi]) { return true }
+    }
+    false
 }
 
 priv fn check_filters(name: str, filters: detect_secrets.filters.Work) fails { ScanError } {
@@ -296,11 +335,17 @@ fails { ScanError } {
     // New, so that no earlier trouble counts.
     let detect = detect_secrets.detect.Work.new(s.detectors)
     let filters = detect_secrets.filters.Work.new(s.filters)
+    // The original loads its filters for the first secret.
+    let loaded = false
     for plugin in 0..s.settings.plugins.len() {
         work.hits.clear()
         s.detectors.scan_eager(plugin.to_u32(), bytes, .Other, mut detect, mut work.hits)
         if detect.trouble() is .Some(why) { fail failure(ADHOC_NAME, why) }
-        s.keep_all(ADHOC_NAME, bytes, bytes[0..0], 0, plugin, work.hits, mut filters, mut out)?
+        if !loaded && !work.hits.is_empty() {
+            if s.log is .Some(l) { work.log.push(l.warnings) }
+            loaded = true
+        }
+        s.keep_all(ADHOC_NAME, bytes, bytes[0..0], 0, plugin, work.hits, true, mut filters, mut work.log, mut out)?
     }
 }
 
@@ -313,14 +358,15 @@ pub fn Scanner.scan_allowlisted_bytes(
     s: Scanner, name: str, move data: std.bytes.Bytes, mut work: Work, mut out: Vec<detect_secrets.model.Secret>,
 ) -> bool fails { ScanError } {
     let .Some(text) = decode(move data) else { return false }
+    work.stale = true
     let kind = detect_secrets.detect.file_type(name)
     if first_transform(name, text, kind, mut work.made)? {
         work.made.rstrip()
-        let _ = s.scan_lines(name, kind, work.made, true, mut work.detect, mut work.filters, mut work.hits, mut out)?
+        let _ = s.scan_lines(name, kind, work.made, true, mut work.detect, mut work.filters, mut work.hits, mut work.log, mut work.stale, mut out)?
         return true
     }
     work.raw.adopt(move text)
     if work.raw.len() == 0 { fail crash(name, EMPTY_FILE) }
-    let _ = s.scan_lines(name, kind, work.raw, true, mut work.detect, mut work.filters, mut work.hits, mut out)?
+    let _ = s.scan_lines(name, kind, work.raw, true, mut work.detect, mut work.filters, mut work.hits, mut work.log, mut work.stale, mut out)?
     true
 }
