@@ -15,6 +15,8 @@ pub struct Prepared {
     pub settings: detect_secrets.model.Settings,
     pub baseline: Option<Known> = .None,
     pub inputs: detect_secrets.filters.Inputs,
+    /// The `min_length` that goes with `inputs.word_list`.
+    priv word_length: i64 = 3,
 }
 
 /// Runs the post-processors of `program` in the original's order.
@@ -25,7 +27,7 @@ pub fn prepare(
     let p = Prepared {
         options,
         settings: detect_secrets.model.Settings { profile },
-        inputs: detect_secrets.filters.Inputs {},
+        inputs: detect_secrets.filters.Inputs { gibberish_models: [] },
     }
     if p.options.baseline is .Some(filename) {
         load_baseline(mut p, filename.clone())?
@@ -77,8 +79,9 @@ priv fn load_baseline(mut p: Prepared, filename: str) needs { std.sys.Fs } fails
     if detect_secrets.state.find_entry(p.settings.filters, detect_secrets.state.FILTER_GIBBERISH) is .Some(i) {
         // `apply_filters` sets this filter again, so only the file has to be right here.
         if option(p.settings.filters[i], "model") is .Some(.Text { value }) {
-            let _ = read_model(value)?
-            fail .NotPorted("a baseline with its own gibberish model is not ported yet: Python merges it with the next model")
+            p.inputs.gibberish_models.push(.Some(read_model(value)?))
+        } else {
+            p.inputs.gibberish_models.push(.None)
         }
     }
 
@@ -117,14 +120,11 @@ priv fn use_word_list(mut p: Prepared, file: str, min_length: str) needs { std.s
     let hash = detect_secrets.state.sha1_hex(data)
     detect_secrets.state.set_word_list(mut p.settings, file, .Int(min_length.clone()), hash)
     if p.inputs.word_list is .Some(earlier) {
-        if min_length != "3" { fail .NotPorted("two word lists with different min_length are not ported yet") }
-        let both = earlier.clone()
-        both.push('\n')
-        both.append_copy(data)
-        p.inputs.word_list = .Some(both)
-    } else {
-        p.inputs.word_list = .Some(data)
+        // An earlier list can only be the baseline's, whose length came from `load_baseline`.
+        p.inputs.earlier_word_lists.push(detect_secrets.filters.WordFile { text: earlier.clone(), min_length: p.word_length })
     }
+    p.inputs.word_list = .Some(data)
+    p.word_length = py_int(min_length) ?? 3
 }
 
 /// Reads a gibberish model as far as `initialize` checks it.
@@ -200,7 +200,9 @@ priv fn use_gibberish(mut p: Prepared) needs { std.sys.Fs } fails { Stop } {
     if p.options.gibberish_model is .Some(file) {
         let data = read_model(file)?
         model = .Some(detect_secrets.state.GibberishModel { path: file.clone(), hash: detect_secrets.state.sha1_hex(data) })
-        p.inputs.gibberish_model = .Some(data)
+        p.inputs.gibberish_models.push(.Some(data))
+    } else {
+        p.inputs.gibberish_models.push(.None)
     }
     detect_secrets.state.set_gibberish(mut p.settings, .Float(limit), model)
 }
