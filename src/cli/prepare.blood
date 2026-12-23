@@ -63,7 +63,7 @@ priv fn load_baseline(mut p: Prepared, filename: str) needs { std.sys.Fs } fails
     let loaded = try { detect_secrets.state.load(text, filename, p.settings.profile)? } catch {
         detect_secrets.state.Error.Unreadable => fail .Rejected("Unable to read baseline."),
         detect_secrets.state.Error.Invalid => fail .Rejected("Invalid baseline."),
-        detect_secrets.state.Error.Crash { message } => fail .Crash(message.clone()),
+        other => fail other_failure(other),
     }
     let detect_secrets.state.Baseline { version, settings, secrets } = move loaded
     p.settings = settings
@@ -84,10 +84,15 @@ priv fn load_baseline(mut p: Prepared, filename: str) needs { std.sys.Fs } fails
         if p.settings.profile == .Plain { fail .Crash("ModuleNotFoundError: No module named 'gibberish_detector'") }
         // `apply_filters` sets this filter again, so only the file has to be right here.
         if option(p.settings.filters[i], "model") is .Some(.Text { value }) {
-            let _ = read_model(value.clone())?
+            let _ = read_model(value)?
             fail .NotPorted("a baseline with its own gibberish model is not ported yet: Python merges it with the next model")
         }
     }
+}
+
+/// A failure that isn't about the file's format. Written so that kinds added later count as not ported.
+priv fn other_failure(error: detect_secrets.state.Error) -> Stop {
+    if error is .Crash { message } { .Crash(message.clone()) } else { .NotPorted("this baseline is not ported yet") }
 }
 
 /// The text of a file Python opens in text mode.
@@ -196,7 +201,7 @@ priv fn use_gibberish(mut p: Prepared) needs { std.sys.Fs } fails { Stop } {
     if p.options.gibberish_limit is .Some(given) && given != 0.0 { limit = given }
     let options: Vec<detect_secrets.pyjson.Pair> = [pair("limit", .Float(limit))]
     if p.options.gibberish_model is .Some(file) {
-        let data = read_model(file.clone())?
+        let data = read_model(file)?
         options.push(pair("model", .Text(file.clone())))
         options.push(pair("file_hash", .Text(hash_of(data))))
         p.inputs.gibberish_model = .Some(data)
@@ -221,7 +226,7 @@ priv const PLAIN_FILTERS: [str; 12] = [
 ]
 
 /// `_raise_if_custom_filter_path_is_invalid`, up to where Python would import the filter.
-priv fn check_custom_filter(path: str) needs { std.sys.Fs } fails { Stop } {
+priv fn check_custom_filter(path: str) fails { Stop } {
     if parse_url(path)?.scheme == "file" {
         let parts = after_scheme(path).split("::")
         if parts.len() != 2 { fail .Crash("ValueError: expected one '::' in $path") }

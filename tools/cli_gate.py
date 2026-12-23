@@ -30,6 +30,9 @@ CRASH = '<python traceback>'
 
 FILES = ['ok.py', 'words.txt', 'model.json', 'b.json', 'empty.json', 'broken.json', 'incomplete.json',
          'latin1.txt', 'plugin.txt', 'dir/inner.py', 'link.py']
+BASELINES = ['b.json', 'old.json', 'older.json', 'newer.json', 'words.json', 'shortwords.json', 'lostwords.json',
+             'gibberish.json', 'ownmodel.json', 'noversion.json', 'badversion.json', 'list.json', 'nofilters.json',
+             'latin1.txt', 'empty.json', 'broken.json', 'incomplete.json', 'nope', 'dir', '']
 PATHS = FILES + ['dir', 'nope', 'dangling', '', '.', './ok.py', 'dir/../ok.py', "it's", 'ok.py/']
 NUMBERS = ['0', '1', '4', '3.5', '8', '8.0', '8.01', '9', '-1', '-0.5', '-.5', '-5.', '.5', '5.', '1e0', '1E-3',
            '1e400', '-1e400', 'nan', '-nan', 'inf', '-inf', 'Infinity', 'abc', '', ' 4 ', '1_0', '_1', '1_',
@@ -56,7 +59,7 @@ OPTIONS = {
 }
 ROOTS = [('-C', PATHS), ('-c', NUMBERS), ('--cores', NUMBERS)]
 VALUED = [
-    ('--baseline', PATHS), ('-p', PATHS), ('--plugin', PATHS), ('--base64-limit', NUMBERS),
+    ('--baseline', BASELINES), ('--baseline', BASELINES), ('-p', PATHS), ('--plugin', PATHS), ('--base64-limit', NUMBERS),
     ('--hex-limit', NUMBERS), ('--disable-plugin', NAMES), ('--exclude-lines', TEXTS),
     ('--exclude-files', TEXTS), ('--exclude-secrets', TEXTS), ('--word-list', PATHS),
     ('--gibberish-model', PATHS), ('--gibberish-limit', NUMBERS), ('-f', FILTER_PATHS),
@@ -173,6 +176,37 @@ def fixture(folder: Path) -> None:
             [str(ROOT / '.venv-plain/bin/detect-secrets'), 'scan', '-n', '--all-files', target],
             cwd=folder, check=True, capture_output=True, text=True)
         (folder / name).write_text(done.stdout)
+
+    current = json.loads((folder / 'b.json').read_text())
+    legacy = {
+        'exclude': {'files': 'x.*', 'lines': 'y'}, 'generated_at': '2020-01-01T00:00:00Z',
+        'plugins_used': [{'name': 'AWSKeyDetector'}, {'name': 'Base64HighEntropyString', 'base64_limit': 4.5},
+                         {'name': 'KeywordDetector', 'keyword_exclude': 'z'}],
+        'results': {k: [{f: v for f, v in s.items() if f != 'filename'} for s in found]
+                    for k, found in current['results'].items()},
+        'version': '0.14.3', 'word_list': {'file': None, 'hash': None},
+    }
+
+    def with_filter(**extra) -> dict:
+        return {**current, 'filters_used': [*current['filters_used'], extra]}
+
+    word_list = 'detect_secrets.filters.wordlist.should_exclude_secret'
+    gibberish = 'detect_secrets.filters.gibberish.should_exclude_secret'
+    for name, value in {
+        'old': legacy,
+        'older': {**legacy, 'version': '0.11.0', 'exclude_regex': 'q'},
+        'newer': {**current, 'version': '9.0.0'},
+        'words': with_filter(path=word_list, min_length=3, file_name='words.txt', file_hash='stale'),
+        'shortwords': with_filter(path=word_list, min_length=5, file_name='words.txt', file_hash='stale'),
+        'lostwords': with_filter(path=word_list, min_length=3, file_name='nope', file_hash='stale'),
+        'gibberish': with_filter(path=gibberish, limit=2.5),
+        'ownmodel': with_filter(path=gibberish, limit=2.5, model='model.json', file_hash='stale'),
+        'noversion': {k: v for k, v in current.items() if k != 'version'},
+        'badversion': {**current, 'version': 'x'},
+        'list': [],
+        'nofilters': {k: v for k, v in current.items() if k != 'filters_used'},
+    }.items():
+        (folder / f'{name}.json').write_text(json.dumps(value, indent=2))
 
 
 # --- the original, in-process -------------------------------------------------------------------

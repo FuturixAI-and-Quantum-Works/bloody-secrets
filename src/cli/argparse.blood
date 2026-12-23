@@ -376,7 +376,7 @@ needs { std.sys.Fs } fails { Stop } {
         .WordList => { options.word_list = .Some(text) },
         .GibberishModel => { options.gibberish_model = .Some(text) },
         .GibberishLimit => { options.gibberish_limit = .Some(number) },
-        .Filter => { options.filters.push(filter_path(text)) },
+        .Filter => { options.filters.push(filter_path(text)?) },
         .DisableFilter => { options.disable_filters.push(text) },
         .Diff => { options.diff = true },
         .Stats => { options.stats = true },

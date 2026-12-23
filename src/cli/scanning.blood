@@ -30,7 +30,7 @@ priv fn scanner_for(settings: detect_secrets.model.Settings, inputs: detect_secr
     detect_secrets.engine.Scanner {
         settings: settings.clone(),
         detectors: detectors_for(settings)?,
-        filters: detect_secrets.filters.Filters.new(settings, inputs.clone())?,
+        filters: detect_secrets.filters.Filters.new(settings, inputs)?,
     }
 }
 

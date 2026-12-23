@@ -69,7 +69,7 @@ priv fn scan_string(p: Prepared, line: str) -> str fails { Stop } {
     if p.settings.plugins.is_empty() { fail .Crash("ValueError: max() arg is an empty sequence") }
     let text: [u8] = line
     let detectors = detectors_for(p.settings)?
-    let filters = try { detect_secrets.filters.Filters.new(p.settings, p.inputs.clone())? } catch {
+    let filters = try { detect_secrets.filters.Filters.new(p.settings, p.inputs)? } catch {
         detect_secrets.filters.Error { message } => fail .Crash(message.clone())
     }
     let work = detect_secrets.detect.Work.new(detectors)
