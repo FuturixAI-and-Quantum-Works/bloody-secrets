@@ -34,4 +34,6 @@ if [ ! -d .cache/corpus/django ]; then
 fi
 [ "$(git -C .cache/corpus/django rev-parse HEAD)" = "$DJANGO_SHA" ] || { echo "django corpus is not at $DJANGO_SHA" >&2; exit 1; }
 
+"$HOME/.blood/bin/blood" pkg fetch
+
 echo "ready"
