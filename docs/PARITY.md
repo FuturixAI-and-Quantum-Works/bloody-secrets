@@ -131,6 +131,16 @@ Each of these was measured, not guessed.
 - The port sends its requests with `curl`. `User-Agent`, header order and `CONNECT` headers differ, and
   without a CA variable it trusts the system's certificates, not certifi's.
 
+### Custom plugins and filters
+
+- `sys.exit` in custom code makes the original wait forever if it scans several files.
+- `--only-allowlisted` loads filter files again for each file that has an allowlisted line.
+- With `--disable-plugin`, a baseline's custom plugins fail to load.
+- `--slim` crashes if a custom secret has no line number.
+- `-f` stores no `file_hash`.
+- `KeyboardInterrupt` in custom code ends the port with status 130, and the original by signal.
+- `sys.path` lacks the folder of the original's script, and `sys.argv[0]` is the bare program name.
+
 ### Audit
 
 - The prompt goes to stderr on a terminal and to stdout otherwise.
@@ -151,11 +161,20 @@ The port reports each of these. It never passes them off as "no secrets", except
 - YAML mappings that set their own `__line__`, `__value__` and `__original_key__` to unusual values.
 - User patterns with `\N{...}`, repeat counts above 65,535 or a few unusual back references and
   conditions.
+- Custom plugins: secrets with fields of unusual types, and file names that aren't UTF-8.
 - Server replies too malformed for `curl`, and a few unusual redirects and encodings, while verifying.
 - **Not reported:** `curl` refuses status lines such as `HTTP/1.9 200` that Python accepts. The secret
   then counts as unverified.
 - **Not reported:** a `git` on `PATH` that is executable but can't run, for example because a library is
   missing. The original crashes there.
+- **Not reported:** custom code that changes `context.lines` or the settings during a scan. The port's own
+  filters don't see it.
+- **Not reported:** packages that custom code imports must be installed for the Python in use. The
+  original's own `requests` and PyYAML aren't supplied.
+- **Not reported:** what custom code prints in worker processes. The original loses some of it by chance;
+  the port prints it if the scan succeeds.
+- **Not reported:** if a plugin's `json()` can't be written as JSON, the original empties the baseline
+  and the port leaves it alone.
 - **Not reported:** Python's `FutureWarning` text for some user patterns.
 - **Not reported:** with several files and a filter that doesn't exist, every worker process of the
   original logs `Invalid filter` once. The port logs it once in all.
@@ -164,6 +183,5 @@ The port reports each of these. It never passes them off as "no secrets", except
 
 ## Not covered yet
 
-- Successful verification, which needs a fake server
 - Upstream's 1,039 tests, which call Python functions. Their inputs should become cases
 - Windows and macOS

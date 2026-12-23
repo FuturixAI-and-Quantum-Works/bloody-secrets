@@ -76,8 +76,6 @@ Each step ends with its cases passing in `tools/parity.py`.
 
 ## Open decisions
 
-- **Python plugins (`-p`, `-f`).** These load the user's Python files, which a native program can't
-  run. Proposal: start `python3` only when one is configured.
 - **`import detect_secrets`** comes after the command line. Until then, keep `model`, `detect`,
   `filters`, `transform` and `Scanner.scan_bytes` free of I/O and global state, so a C ABI library can
   wrap them.
@@ -100,6 +98,13 @@ Each step ends with its cases passing in `tools/parity.py`.
     musl's `libc.a` and start files. This has not been tried.
   - Before switching, check that musl's `malloc` and `memcpy` don't slow down large scans, with one
     worker and with many.
+
+## Custom Python plugins and filters
+
+A native program can't run them, so the port starts `python3` (or `DETECT_SECRETS_PYTHON`), and only when
+an option or a baseline names one. It needs Python 3.8 or newer and nothing from PyPI: the binary carries
+upstream's own package as text in `src/python/sources.blood`. After editing `src/python/helper.py`, run
+`tools/gen_python.py`; CI checks that the two agree. Compare changes with `tools/python_gate.py`.
 
 ## Blood notes
 

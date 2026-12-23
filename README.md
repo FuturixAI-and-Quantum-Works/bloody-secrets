@@ -3,7 +3,11 @@
 A rewrite of [Yelp/detect-secrets](https://github.com/Yelp/detect-secrets) 1.5.0 in
 [Blood](https://github.com/anomalyco/blood). The goal is the same output, much faster.
 
-**Status: set up, not ported.** Only `--version` works. Every other command line exits 70.
+**Status: nearly complete.** `scan`, `audit` and the hook work, with custom Python plugins and filters.
+Live verification is being connected; until then, use `-n`. What the port can't do yet ends with
+exit status 70 and a message. See the [known gaps](docs/PARITY.md#known-gaps).
+
+Custom plugins and filters need Python 3.8 or newer. Nothing else does, apart from `git` for listing files.
 
 ## Get started
 
@@ -25,6 +29,7 @@ tools/parity.py         # what matches the reference so far
 | `tools/parity.py -k scan/yaml --show` | Compare some cases and print differences |
 | `tools/parity.py --profile extras` | Compare with `gibberish` and `word_list` installed |
 | `.venv-extras/bin/python tools/regex_gate.py` | Compare Blood's regex engine with Python's `re` |
+| `tools/python_gate.py --quick` | Compare runs with custom plugins and filters |
 | `tools/bench.py` | Time both programs |
 
 - [docs/PLAN.md](docs/PLAN.md): order of work, module map and performance target
