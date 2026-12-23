@@ -19,7 +19,7 @@ pub struct Prepared {
 
 /// Runs the post-processors of `program` in the original's order.
 pub fn prepare(
-    program: Parser, profile: detect_secrets.model.Profile, move options: Options, known: Vec<str>,
+    program: Parser, profile: detect_secrets.model.Profile, move options: Options,
 ) -> Prepared needs { std.sys.Fs } fails { Stop } {
     if program == .Main && options.action.is_empty() { fail .Rejected("Unspecified action.") }
     let p = Prepared {
@@ -29,9 +29,9 @@ pub fn prepare(
     }
     if p.options.baseline is .Some(filename) {
         load_baseline(mut p, filename.clone())?
-        if p.options.force_use_all_plugins { p.settings = defaults(profile, known) }
+        if p.options.force_use_all_plugins { p.settings = detect_secrets.state.default_settings(profile) }
     } else {
-        p.settings = defaults(profile, known)
+        p.settings = detect_secrets.state.default_settings(profile)
     }
     if p.options.action == "audit" {
         check_audit(p.options)?

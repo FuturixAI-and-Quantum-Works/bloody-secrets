@@ -1,7 +1,14 @@
-/// Tells the detectors' stub from the finished part, so an unfinished build says "not ported" instead
-/// of printing something wrong. Delete once the detectors are merged.
+/// Tells the filters' stub from the finished part, so an unfinished build says "not ported" instead of
+/// printing secrets it should have ignored. Delete once the filters are merged.
 namespace detect_secrets.cli
 
-priv fn require_plugins() fails { Stop } {
-    if detect_secrets.detect.class_names().is_empty() { fail .NotPorted("plugins are not ported yet") }
+priv fn require_filters() fails { Stop } {
+    let settings = detect_secrets.model.Settings { profile: .Plain }
+    let filters = try { detect_secrets.filters.Filters.new(settings, detect_secrets.filters.Inputs {})? } catch {
+        detect_secrets.filters.Error { .. } => return
+    }
+    let work = detect_secrets.filters.Work.new(filters)
+    if !detect_secrets.filters.is_allowlisted("a.py", "# pragma: allowlist secret", "", mut work) {
+        fail .NotPorted("filters are not ported yet")
+    }
 }
