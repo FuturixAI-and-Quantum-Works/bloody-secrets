@@ -39,7 +39,8 @@ needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     // Several files are scanned by child processes, which always check this, even with `-C`.
     let regular_only = !single || s.has_filter("detect_secrets.filters.common.is_invalid_file")
     let out: Vec<Finding> = []
-    for part in move s.each_file(paths, regular_only, .None, cores) {
+    let unused = std.sync.Atomic.new<bool>(false)
+    for part in move s.each_file(paths, regular_only, false, unused, cores) {
         let file = if single { detect_secrets.pypath.convert_local(files[0]) } else {
             detect_secrets.pypath.relpath(cwd, paths[part.file], root)
         }
@@ -63,7 +64,7 @@ needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { EmptyFile } {
     let regular_only = s.has_filter("detect_secrets.filters.common.is_invalid_file")
     let out: Vec<Finding> = []
     let reached = std.sync.Atomic.new<bool>(false)
-    for part in move s.each_file(files, regular_only, .Some(reached), cores) {
+    for part in move s.each_file(files, regular_only, true, reached, cores) {
         if part.empty { fail EmptyFile { name: files[part.file].clone() } }
         for secret in move part.secrets { out.push(Finding { file: files[part.file].clone(), secret }) }
     }
@@ -83,9 +84,10 @@ priv struct FileResult {
     empty: bool,
 }
 
-/// Scans every path and returns the results in the order of `paths`. With `reached`, looks only for
-/// allowlisted secrets.
-priv fn Scanner.each_file(s: Scanner, paths: Vec<str>, regular_only: bool, reached: Option<view std.sync.Atomic<bool>>, cores: u64)
+/// Scans every path and returns the results in the order of `paths`. With `allowlisted`, looks only
+/// for allowlisted secrets and sets `reached` once a file is text.
+priv fn Scanner.each_file(s: Scanner, paths: Vec<str>, regular_only: bool, allowlisted: bool, reached: std.sync.Atomic<bool>,
+    cores: u64)
     -> Vec<FileResult>
 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     if s.settings.plugins.len() == 0 {
@@ -96,7 +98,7 @@ needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let asked = worker_count(cores)
     let workers = if asked < limit { asked } else { limit }
     let next = std.sync.Atomic.new<u64>(0)
-    let parts = std.tasks.run_workers(workers) { _ => s.worker(paths, next, regular_only, reached) }
+    let parts = std.tasks.run_workers(workers) { _ => s.worker(paths, next, regular_only, allowlisted, reached) }
     let all: Vec<FileResult> = []
     for part in move parts {
         for r in move part { all.push(r) }
@@ -107,7 +109,7 @@ needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
 
 priv fn Scanner.worker(
     s: Scanner, paths: Vec<str>, next: std.sync.Atomic<u64>, regular_only: bool,
-    reached: Option<view std.sync.Atomic<bool>>,
+    allowlisted: bool, reached: std.sync.Atomic<bool>,
 ) -> Vec<FileResult> needs { std.sys.Fs } {
     let out: Vec<FileResult> = []
     let work = Work.new(s)
@@ -121,9 +123,9 @@ priv fn Scanner.worker(
             let .Some(data) = read_file(paths[i], regular_only) else { continue }
             let secrets: Vec<detect_secrets.model.Secret> = []
             let empty = false
-            if reached is .Some(flag) {
+            if allowlisted {
                 try {
-                    if s.scan_allowlisted_bytes(paths[i], move data, mut work, mut secrets)? { flag.store(true, .Relaxed) }
+                    if s.scan_allowlisted_bytes(paths[i], move data, mut work, mut secrets)? { reached.store(true, .Relaxed) }
                 } catch {
                     EmptyFile { .. } => { empty = true }
                 }

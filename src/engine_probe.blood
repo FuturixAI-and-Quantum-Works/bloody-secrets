@@ -10,6 +10,10 @@ namespace detect_secrets.engine_probe
 ///   records per line, stripped and not.
 /// - `paths FILE` reads records in groups of three, CWD PATH START, and answers `normpath(PATH)`,
 ///   `relpath(PATH, START)` and `PATH[len(START + '/'):]` as records.
+/// - `scan MODE CORES ROOT FILE...` scans with the default settings. Six records per secret: the name
+///   it is filed under, its own file name, its kind, line, hash and value. MODE is `files`, `custom`
+///   (as `-C` does, without `is_invalid_file`), `allowlisted` (first record: `1` if any file was
+///   text) or `string` (FILE is the string).
 /// - `time CORES` times the stages of a scan of the working directory, without searching.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let args = std.os.args()
@@ -18,6 +22,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
             if args.len() >= 4 && args[0] == "list" { list(args)?; return 0 }
             if args.len() == 2 && args[0] == "lines" { lines(args[1])?; return 0 }
             if args.len() == 2 && args[0] == "paths" { paths(args[1])?; return 0 }
+            if args.len() >= 4 && args[0] == "scan" { return scan(args)? }
             if args.len() == 2 && args[0] == "time" { time(std.num.parse_u64(args[1])?)?; return 0 }
         } catch {
             std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("engine-probe: $path"); return 1 }
@@ -39,6 +44,53 @@ fails { std.sys.IoError, std.Malformed, std.Overflow } {
         out.push_byte(0)
     }
     std.sys.Stdio.write_out(out)?
+}
+
+fn scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let settings = detect_secrets.state.default_settings(.Plain)
+    if args[1] == "custom" { drop_filter(mut settings, "detect_secrets.filters.common.is_invalid_file") }
+    if args[1] == "allowlisted" { drop_filter(mut settings, "detect_secrets.filters.allowlist.is_line_allowlisted") }
+    let detectors = try { detect_secrets.detect.Detectors.new(settings)? } catch {
+        detect_secrets.detect.Error { message } => { std.sys.Stdio.eprintln(message); return 1 }
+    }
+    let filters = try { detect_secrets.filters.Filters.new(settings, detect_secrets.filters.Inputs {})? } catch {
+        detect_secrets.filters.Error { message } => { std.sys.Stdio.eprintln(message); return 1 }
+    }
+    let s = detect_secrets.engine.Scanner { settings, detectors, filters }
+    let cores = std.num.parse_u64(args[2])?
+    let files: Vec<str> = []
+    for i in 4..args.len() { files.push(args[i].clone()) }
+    let out = std.bytes.Bytes.new()
+    if args[1] == "string" {
+        let work = detect_secrets.engine.Work.new(s)
+        let secrets: Vec<detect_secrets.model.Secret> = []
+        s.scan_line(files[0], mut work, mut secrets)
+        for secret in secrets { put(mut out, "", secret) }
+    } else if args[1] == "allowlisted" {
+        let all = try { s.find_allowlisted(files, cores)? } catch {
+            detect_secrets.engine.EmptyFile { name } => { std.sys.Stdio.eprintln("empty: $name"); return 1 }
+        }
+        record(mut out, if all.reached { "1" } else { "0" })
+        for f in all.findings { put(mut out, f.file, f.secret) }
+    } else {
+        for f in s.find_secrets(files, args[3], cores)? { put(mut out, f.file, f.secret) }
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+fn drop_filter(mut settings: detect_secrets.model.Settings, name: str) {
+    settings.filters.retain({ f => f.name != name })
+}
+
+fn put(mut out: std.bytes.Bytes, file: str, secret: detect_secrets.model.Secret) {
+    record(mut out, file)
+    record(mut out, secret.filename)
+    record(mut out, secret.kind)
+    record(mut out, "${secret.line_number}")
+    record(mut out, secret.hash)
+    if secret.value is .Some(v) { record(mut out, v) } else { record(mut out, "") }
 }
 
 /// The records in `data`.
@@ -102,13 +154,15 @@ fn time(cores: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.task
     let workers = if cores == 0 { std.tasks.Tasks.width() } else { cores }
     let read = each(files, workers, 0)
     let t2 = std.perf.now_ns()
-    let split = each(files, workers, 2)
+    let _ = each(files, workers, 1)
     let t3 = std.perf.now_ns()
+    let split = each(files, workers, 2)
+    let t4 = std.perf.now_ns()
     std.sys.Stdio.eprintln("${files.len()} files, $read bytes, $split lines")
-    std.sys.Stdio.eprintln("list ${(t1 - t0) / 1000} us, read ${(t2 - t1) / 1000} us, read+decode+split ${(t3 - t2) / 1000} us")
+    std.sys.Stdio.eprintln("list ${(t1 - t0) / 1000} us, read ${(t2 - t1) / 1000} us, read+decode ${(t3 - t2) / 1000} us, read+decode+split ${(t4 - t3) / 1000} us")
 }
 
-/// Reads every file, and decodes and splits it if `stage` is 2.
+/// Reads every file, decodes it from `stage` 1 on and splits it from `stage` 2 on.
 fn each(files: Vec<str>, workers: u64, stage: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
     let next = std.sync.Atomic.new<u64>(0)
     let sums = std.tasks.run_workers(workers) { _ => {
@@ -120,6 +174,7 @@ fn each(files: Vec<str>, workers: u64, stage: u64) -> u64 needs { std.sys.Fs, st
             let .Some(data) = detect_secrets.engine.read_file(files[i], true) else { continue }
             if stage == 0 { sum += data.len(); continue }
             let .Some(text) = detect_secrets.engine.decode(move data) else { continue }
+            if stage == 1 { sum += text.len(); continue }
             lines.adopt(move text)
             sum += lines.len()
         }

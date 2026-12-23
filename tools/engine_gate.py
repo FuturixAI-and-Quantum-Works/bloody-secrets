@@ -187,8 +187,8 @@ def check_listing(probe: Path, trees: int, rng: random.Random, only: Path = None
             if isinstance(want, str):
                 counts['the original crashes'] += 1
                 same = got == 'failed'
-            elif any('\udcff' in name for name in want):
-                # Names that aren't UTF-8: a known gap that must be loud.
+            elif all_files and b'not valid UTF-8' in run.stderr or any('\udcff' in name for name in want):
+                # A known gap that must be loud, even if the original would not have listed the file.
                 counts['a name is not UTF-8'] += 1
                 same = got == 'failed'
             else:
