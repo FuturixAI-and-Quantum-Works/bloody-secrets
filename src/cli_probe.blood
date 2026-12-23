@@ -1,0 +1,162 @@
+/// Development tool for `tools/cli_gate.py`: reads command lines without scanning anything, and
+/// prints how each one ends, so it can be compared with the original's parser.
+namespace detect_secrets.cli_probe
+
+/// Args: CASES PLUGINS. CASES has one case per line, as fields in hex separated by spaces, with
+/// `-` for an empty field. PLUGINS lists the built-in class names, one per line. Cases:
+/// `cmd main|hook plain|extras COLUMNS ARG...` (COLUMNS is `unset` to leave it out),
+/// `fill WIDTH TEXT FIRST REST`, `int TEXT`, `float TEXT`, `repr TEXT` and `line TEXT`.
+/// Prints one JSON value per case.
+pub fn main() -> u8
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: cli-probe CASES PLUGINS")
+        return 2
+    }
+    let known = std.sys.Fs.read_text(args[1])?.lines()
+    let out = std.bytes.Bytes.new()
+    for line in std.sys.Fs.read_text(args[0])?.lines() {
+        let fields: Vec<str> = []
+        for f in line.split(" ") {
+            fields.push(if f == "-" { "" } else { std.text.from_utf8(std.enc.hex_decode_vec(f)?)? })
+        }
+        if fields[0] != "cmd" {
+            text_case(fields, mut out)
+            out.push_byte('\n')
+            continue
+        }
+        let program: detect_secrets.cli.Parser = if fields[1] == "main" { .Main } else { .Hook }
+        let profile: detect_secrets.model.Profile = if fields[2] == "plain" { .Plain } else { .Extras }
+        let patch = std.sys.EnvPatch.new()
+        patch = if fields[3] == "unset" { patch.unset("COLUMNS") } else { patch.set("COLUMNS", fields[3])? }
+        let words = fields.slice(4, fields.len())
+        // `run` makes the same choice before it reads anything.
+        if program == .Main && words.is_empty() { words.push("--help") }
+        provide { std.sys.Env.Overlay(move patch), std.sys.Stdio.Capture } {
+            let start = detect_secrets.cli.ready(program, profile, words, known)?
+            let status: u8 = if start is .Ended(code) { code } else { 0 }
+            out.push_str("[$status,")
+            std.json.push_str(mut out, std.sys.Stdio.Capture.stdout_text()?)
+            out.push_byte(',')
+            std.json.push_str(mut out, std.sys.Stdio.Capture.stderr_text()?)
+            out.push_byte(',')
+            if start is .Ready(p) { prepared(p, mut out) } else { out.push_str("null") }
+            out.push_str("]\n")
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+fn text_case(fields: Vec<str>, mut out: std.bytes.Bytes) {
+    let text = fields[1]
+    if fields[0] == "fill" {
+        let width = std.num.parse_i64(fields[1]) ?? 80
+        std.json.push_str(mut out, detect_secrets.cli.fill(fields[2], width, fields[3], fields[4]))
+    } else if fields[0] == "int" {
+        if detect_secrets.cli.py_int(text) is .Some(n) { out.push_i64(n) } else { out.push_str("null") }
+    } else if fields[0] == "float" {
+        number(detect_secrets.cli.py_float(text), mut out)
+    } else if fields[0] == "repr" {
+        std.json.push_str(mut out, detect_secrets.cli.py_repr(text))
+    } else {
+        maybe(detect_secrets.cli.first_line(text), mut out)
+    }
+}
+
+/// A float as its bits, so that nothing is lost, with one spelling for every NaN.
+fn number(value: Option<f64>, mut out: std.bytes.Bytes) {
+    let .Some(x) = value else {
+        out.push_str("null")
+        return
+    }
+    if x.is_nan() { out.push_str("\"nan\"") } else { out.push_str("\"${x.to_bits()}\"") }
+}
+
+fn maybe(value: Option<str>, mut out: std.bytes.Bytes) {
+    if value is .Some(text) { std.json.push_str(mut out, text) } else { out.push_str("null") }
+}
+
+fn texts(values: Vec<str>, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    for i in 0..values.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, values[i])
+    }
+    out.push_byte(']')
+}
+
+/// The options that outlive parsing, then the settings and the baseline they led to.
+fn prepared(p: detect_secrets.cli.Prepared, mut out: std.bytes.Bytes) {
+    let o = p.options
+    out.push_str("{\"flags\":[${o.verbose},${o.json},${o.only_allowlisted},${o.all_files},")
+    out.push_str("${o.force_use_all_plugins},${o.slim},${o.list_all_plugins},${o.no_verify},")
+    out.push_str("${o.only_verified},${o.diff},${o.stats},${o.report},${o.only_real},${o.only_false}],\"root\":")
+    std.json.push_str(mut out, o.custom_root)
+    out.push_str(",\"cores\":")
+    if o.cores is .Some(n) { out.push_i64(n) } else { out.push_str("null") }
+    out.push_str(",\"action\":")
+    std.json.push_str(mut out, o.action)
+    out.push_str(",\"paths\":")
+    texts(o.paths, mut out)
+    out.push_str(",\"string\":")
+    match o.string {
+        .Absent => out.push_str("null"),
+        .FromStdin => out.push_str("true"),
+        .Given { text } => std.json.push_str(mut out, text),
+    }
+    out.push_str(",\"limits\":[")
+    number(o.base64_limit, mut out)
+    out.push_byte(',')
+    number(o.hex_limit, mut out)
+    out.push_byte(',')
+    number(o.gibberish_limit, mut out)
+    out.push_str("],\"baseline\":")
+    if p.baseline is .Some(b) {
+        texts([b.filename.clone(), b.version.clone(), "${b.secrets.len()}"], mut out)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"plugins\":")
+    entries(p.settings.plugins, mut out)
+    out.push_str(",\"filters\":")
+    entries(p.settings.filters, mut out)
+    out.push_byte('}')
+}
+
+fn entries(list: Vec<detect_secrets.model.Entry>, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    for i in 0..list.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        std.json.push_str(mut out, list[i].name)
+        for option in list[i].options {
+            out.push_str(",[")
+            std.json.push_str(mut out, option.key)
+            out.push_byte(',')
+            value(option.value, mut out)
+            out.push_byte(']')
+        }
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+fn value(v: detect_secrets.pyjson.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Float { value } => number(.Some(value), mut out),
+        .Int { digits } => out.push_str(digits),
+        .Text { value } => std.json.push_str(mut out, value),
+        .Bool { value } => out.push_str("$value"),
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                value(items[i], mut out)
+            }
+            out.push_byte(']')
+        },
+        .Null | .Dict { .. } => out.push_str("null"),
+    }
+}
