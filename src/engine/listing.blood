@@ -116,20 +116,24 @@ needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError }
     let stop = std.sync.Atomic.new<bool>(false)
     let queue = std.sync.Channel.unbounded<Vec<Dir>>()
     let _ = queue.send(move dirs)
-    let parts = std.tasks.run_workers(workers) { i =>
-        let git: Result<GitPart, std.sys.IoError> = if ask && i == 0 {
+    // Git runs in processes of its own, so the tasks that wait for it come on top of the workers.
+    let jobs: u64 = if guess { 2 } else if ask { 1 } else { 0 }
+    let parts = std.tasks.run_workers(jobs + workers) { i =>
+        let found = Found {}
+        let git: Result<GitPart, std.sys.IoError> = .Ok(.Nothing)
+        if i >= jobs {
+            walk_worker(place, queue, left, waiting, stop, mut found)
+        } else if i == 1 {
+            git = try { GitPart.Names(detect_secrets.git.ls_files(place.base)?) }
+        } else {
             let top = try detect_secrets.git.top_level(git_dir)
             // Without a repository nothing is scanned, and the tree may be huge.
             if !(top is .Ok(.Some(_))) {
                 stop.store(true, .Relaxed)
                 queue.close()
             }
-            match move top { .Ok(dir) => .Ok(.Top(dir)), .Err(e) => .Err(e) }
-        } else if guess && i == 1 {
-            try { GitPart.Names(detect_secrets.git.ls_files(place.base)?) }
-        } else { .Ok(.Nothing) }
-        let found = Found {}
-        walk_worker(place, queue, left, waiting, stop, mut found)
+            git = match move top { .Ok(dir) => .Ok(.Top(dir)), .Err(e) => .Err(e) }
+        }
         (found, git)
     }
     queue.release()
@@ -153,7 +157,7 @@ needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError }
     if ask && top is .None { return (all, .None) }
     if all.error is .Some(e) { fail e.clone() }
     let .Some(at) = top else { return (all, .None) }
-    if !(guess && workers > 1 && at == place.base) { names = detect_secrets.git.ls_files(at)? }
+    if !(guess && at == place.base) { names = detect_secrets.git.ls_files(at)? }
     if move names is .Some(n) { return (all, .Some((at, n))) }
     (all, .None)
 }

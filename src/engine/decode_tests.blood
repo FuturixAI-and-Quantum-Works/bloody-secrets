@@ -1,0 +1,20 @@
+namespace detect_secrets.engine
+
+fn read(text: str) -> str {
+    let data = std.bytes.Bytes.new()
+    data.push_str(text)
+    decode(move data) ?? "not text"
+}
+
+test "decode translates newlines like Python" {
+    assert read("") == ""
+    assert read("a\nb") == "a\nb"
+    assert read("a\r\nb\rc\r\r\n\n\r") == "a\nb\nc\n\n\n\n"
+}
+
+test "decode refuses bytes that are not UTF-8" {
+    let data = std.bytes.Bytes.new()
+    data.push_str("a")
+    data.push_byte(0xff)
+    assert decode(move data) is .None
+}

@@ -210,6 +210,7 @@ def check_flow(probe: Path, rounds: int, rng: random.Random) -> bool:
         for name in NAMES[:-1]:
             (base / 'top' / name).write_bytes(random_file(rng))
         (base / 'top/link.txt').symlink_to('c.txt')
+        os.mkfifo(base / 'top/pipe.txt')
         # What a backslash turns into, sometimes.
         if rng.random() < 0.5:
             (base / 'top/back').mkdir()
@@ -223,13 +224,16 @@ def check_flow(probe: Path, rounds: int, rng: random.Random) -> bool:
                 cwd, root = 'top', ''
             if mode == 'string':
                 files = [random_file(rng).decode(errors='ignore').replace('\n', ' ').replace('\r', ' ')]
+            if mode != 'custom' or len(files) > 1:
+                # Nobody writes to it, so opening it the wrong way hangs. The original hangs with `-C`.
+                files += ['pipe.txt'] if mode != 'string' and rng.random() < 0.2 else []
             os.chdir(base / cwd)
             try:
                 want = reference(state, mode, root, files)
             except ValueError as error:
                 want = str(error)
             for cores in ('1', '3'):
-                run = subprocess.run([probe, 'scan', mode, cores, root, *files], capture_output=True)
+                run = subprocess.run([probe, 'scan', mode, cores, root, *files], capture_output=True, timeout=20)
                 counts[mode] += 1
                 if isinstance(want, str):
                     counts['crashes'] += 1
