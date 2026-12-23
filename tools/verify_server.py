@@ -197,7 +197,8 @@ class Server:
     def relay(self, outer, opened: list):
         """`ssl` can't wrap a TLS connection in another one."""
         near, far = socket.socketpair()
-        opened += [near, far]
+        # The pump closes `far`, once it has passed on everything.
+        opened.append(near)
         near.settimeout(20)
 
         def pump() -> None:
@@ -211,11 +212,11 @@ class Server:
                         if source in ready:
                             data = source.recv(65536)
                             if not data:
-                                far.shutdown(socket.SHUT_RDWR)
-                                outer.close()
                                 return
                             target.sendall(data)
             except (OSError, ValueError):
+                pass
+            finally:
                 far.close()
                 outer.close()
 
