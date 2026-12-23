@@ -83,6 +83,23 @@ Each step ends with its cases passing in `tools/parity.py`.
   wrap them.
 - **Verification sends live credentials over TLS**, and Blood's TLS is unaudited. Proposal: use the
   system's `curl` until that changes.
+- **Static linking** would save about 75 us on every start, and only there: a scan of Django did not
+  change. Loading libc is most of what is left of a short run.
+
+  | Median of 400 alternating runs | Dynamic | Static glibc |
+  |---|---|---|
+  | An empty program | 336 us, 56 page faults | 254 us, 32 |
+  | `--version` | 436 us, 97 | 356 us, 71 |
+  | `scan --string` | 536 us, 121 | 463 us, 98 |
+
+  - How it was tried: `package.blood` refuses `-static` in `ld_flags`, so `BLOOD_CC` pointed to a script
+    that adds `-static` to clang's link step. That gives a static glibc, which is under the LGPL. It was
+    for measuring only and must not be released.
+  - The way to do it is `blood build --target x86_64-unknown-linux-musl`, which always links statically.
+    musl is under the MIT licence. It needs `musl-dev`, or `BLOOD_MUSL_SYSROOT` set to a folder with
+    musl's `libc.a` and start files. This has not been tried.
+  - Before switching, check that musl's `malloc` and `memcpy` don't slow down large scans, with one
+    worker and with many.
 
 ## Blood notes
 
