@@ -1,0 +1,190 @@
+/// Python's view of single characters: `str.lower`, `str.isalnum` and friends.
+namespace detect_secrets.pyre
+
+/// Whether sorted inclusive ranges hold `c`.
+priv fn in_table(table: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = table.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < table[mid * 2] {
+            hi = mid
+        } else if c > table[mid * 2 + 1] {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Applies a table of first, last, step, delta rows.
+@overflow(wrap)
+priv fn mapped(table: [u32], c: u32) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = table.len() / 4
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = mid * 4
+        if c < table[row] {
+            hi = mid
+        } else if c > table[row + 1] {
+            lo = mid + 1
+        } else {
+            return if (c - table[row]) % table[row + 2] == 0 { c + table[row + 3] } else { c }
+        }
+    }
+    c
+}
+
+/// The first character of `chr(c).lower()`, which is all of it except for U+0130.
+pub fn lower_char(c: u32) -> u32 {
+    if c < 128 { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+    mapped(LOWER, c)
+}
+
+priv fn upper_char(c: u32) -> u32 {
+    if c < 128 { return if c >= 'a' && c <= 'z' { c - 32 } else { c } }
+    mapped(UPPER, c)
+}
+
+/// `str.isalnum` for one character.
+pub fn is_alnum(c: u32) -> bool {
+    if c < 128 { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+    in_table(ALNUM, c)
+}
+
+/// `str.isspace` for one character.
+pub fn is_space(c: u32) -> bool {
+    if c < 128 { return c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) }
+    c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029
+        || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// One character of valid UTF-8 and where the next one starts.
+@derive(Copy)
+pub struct Step {
+    pub c: u32,
+    pub next: u64,
+}
+
+/// Reads the character at `at`. `text` must be valid UTF-8 and `at` a character boundary.
+@inline
+pub fn step(text: [u8], at: u64) -> Step {
+    let b = text[at].to_u32()
+    if b < 0x80 { return Step { c: b, next: at + 1 } }
+    let c1 = text[at + 1].to_u32() & 0x3f
+    if b < 0xe0 { return Step { c: ((b & 0x1f) << 6) | c1, next: at + 2 } }
+    let c2 = text[at + 2].to_u32() & 0x3f
+    if b < 0xf0 { return Step { c: ((b & 0x0f) << 12) | (c1 << 6) | c2, next: at + 3 } }
+    let c3 = text[at + 3].to_u32() & 0x3f
+    Step { c: ((b & 0x07) << 18) | (c1 << 12) | (c2 << 6) | c3, next: at + 4 }
+}
+
+/// Where the character before `at` starts. `at` must not be 0.
+@inline
+pub fn step_back(text: [u8], at: u64) -> u64 {
+    let i = at - 1
+    while i > 0 && (text[i] & 0xc0) == 0x80 { i -= 1 }
+    i
+}
+
+/// Appends `str.lower()` of `text`.
+pub fn push_lower(text: [u8], mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text[at]
+        if b < 128 {
+            out.push_byte(std.text.ascii_lower(b))
+            at += 1
+            continue
+        }
+        let s = step(text, at)
+        if s.c == 0x3a3 {
+            let _ = out.push_scalar(if sigma_is_final(text, at, s.next) { 0x3c2 } else { 0x3c3 })
+        } else {
+            let _ = out.push_scalar(lower_char(s.c))
+            if s.c == 0x130 { let _ = out.push_scalar(0x307) }
+        }
+        at = s.next
+    }
+}
+
+/// CPython's `handle_capital_sigma`.
+priv fn sigma_is_final(text: [u8], at: u64, next: u64) -> bool {
+    let i = at
+    let after_cased = false
+    while i > 0 {
+        i = step_back(text, i)
+        let c = step(text, i).c
+        if in_table(CASE_IGNORABLE, c) { continue }
+        after_cased = in_table(CASED, c)
+        break
+    }
+    if !after_cased { return false }
+    let j = next
+    while j < text.len() {
+        let s = step(text, j)
+        if !in_table(CASE_IGNORABLE, s.c) { return !in_table(CASED, s.c) }
+        j = s.next
+    }
+    true
+}
+
+/// `str.isalpha` for one character.
+priv fn is_alpha(c: u32) -> bool {
+    if c < 128 { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+    if !is_alnum(c) { return false }
+    // Numbers are rare in the one place this is used: the wording of an error message.
+    let text = std.bytes.Bytes.new()
+    let _ = text.push_scalar(c)
+    let letter = regex.compile_pcre("\\p{L}") catch { regex.Refused { .. } => { return false } }
+    letter.is_match(text)
+}
+
+/// `str.isidentifier`.
+priv fn is_identifier(name: [u32]) -> bool {
+    if name.len() == 0 || !in_table(NAME_START, name[0]) { return false }
+    for i in 1..name.len() {
+        if !in_table(NAME_REST, name[i]) { return false }
+    }
+    true
+}
+
+/// `repr(str)`.
+priv fn repr(text: [u32]) -> str {
+    let single = false
+    let double = false
+    for c in text {
+        if c == '\'' { single = true }
+        if c == '"' { double = true }
+    }
+    let quote: u32 = if single && !double { '"' } else { '\'' }
+    let out = std.bytes.Bytes.new()
+    let _ = out.push_scalar(quote)
+    for c in text {
+        if c == '\\' || c == quote {
+            out.push_byte('\\')
+            let _ = out.push_scalar(c)
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if in_table(PRINTABLE, c) {
+            let _ = out.push_scalar(c)
+        } else if c < 0x100 {
+            out.push_str("\\x")
+            out.push_hex(c.to_u64(), 2, .Lower)
+        } else if c < 0x10000 {
+            out.push_str("\\u")
+            out.push_hex(c.to_u64(), 4, .Lower)
+        } else {
+            out.push_str("\\U")
+            out.push_hex(c.to_u64(), 8, .Lower)
+        }
+    }
+    let _ = out.push_scalar(quote)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
