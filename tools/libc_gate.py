@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
-"""Check that only `src/engine/git_stat.blood` calls the C library.
+"""Check that only the two files in `CALLERS` call the C library or start processes by themselves.
 
-Elsewhere `std.os.Libc` may only be handed on in `needs`, or provided by a test. The code that scans may
-not even do that, so it has no way to reach it.
+Elsewhere `std.os.Libc` and `std.sys.ProcSys` may only be handed on in `needs`, or provided by a test. The code that scans may
+not even do that, so it has no way to reach them.
 """
 import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CALLER = 'src/engine/git_stat.blood'
+CALLERS = {
+    # Who owns a file.
+    'src/engine/git_stat.blood',
+    # The Python that runs custom plugins and filters, and the pipes to it.
+    'src/python/process.blood',
+}
+# Python code in text constants, which a search for calls would misread.
+TEXTS = 'src/python/sources.blood'
+SERVICE = r'\b(Libc|ProcSys)\b'
 WITHOUT = (
     'src/model/', 'src/detect/', 'src/filters/', 'src/transform/', 'src/state/',
     'src/engine/engine.blood', 'src/engine/pool.blood', 'src/engine/decode.blood', 'src/engine/log.blood',
@@ -17,13 +25,13 @@ WITHOUT = (
 
 
 def needing_libc() -> set:
-    """Every function of `std` that needs `std.os.Libc`, from the toolchain's own list."""
+    """Every function of `std` that needs one of the two, from the toolchain's own list."""
     version = re.search(r'toolchain: "(.*?)"', (ROOT / 'package.blood').read_text())[1]
     listing = Path.home() / f'.blood/toolchains/v{version}/share/skill/std.sig'
     names = set()
     for line in listing.read_text().splitlines():
         found = re.match(r'fn (std\.[\w.]+)', line)
-        if found and re.search(r'needs \{[^}]*\bstd\.os\.Libc\b', line):
+        if found and re.search(r'needs \{[^}]*\bstd\.(os\.Libc|sys\.ProcSys)\b', line):
             names.add(found[1])
     if 'std.os.lstat' not in names:
         sys.exit(f'{listing} no longer lists std.os.lstat; fix this check')
@@ -31,20 +39,25 @@ def needing_libc() -> set:
 
 
 def problems(name: str, text: str, banned: set):
-    code = re.sub(r'//.*', '', text)
-    if name == CALLER:
+    if name in CALLERS:
         return
-    if name.startswith(WITHOUT) and 'Libc' in code:
-        yield 'mentions Libc, but scanning must not need it'
+    if name == TEXTS:
+        rest = re.sub(r'^const \w+: str = "(?:[^"\\$]|\\.|\$\$)*"$', '', text, flags=re.M)
+        if re.sub(r'^(///.*|namespace .*)$', '', rest, flags=re.M).strip():
+            yield 'holds more than text constants'
+        return
+    code = re.sub(r'//.*', '', text)
+    if name.startswith(WITHOUT) and re.search(SERVICE, code):
+        yield 'mentions Libc or ProcSys, but scanning must not need them'
     body = re.sub(r'\bneeds\s*\{[^}]*\}', '', code)
     if name.endswith('_tests.blood'):
         body = re.sub(r'\bprovide\s*\{[^}]*\}', '', body)
-    if 'Libc' in body:
-        yield 'uses Libc outside `needs`'
+    if re.search(SERVICE, body):
+        yield 'uses Libc or ProcSys outside `needs`'
     if re.search(r'\bextern\s+service\b|@export|@c_fn', body):
         yield 'declares C functions'
     for word in sorted(set(re.findall(r'\bstd\.[\w.]+', body)) & banned):
-        yield f'calls {word}, which needs Libc'
+        yield f'calls {word}, which needs Libc or ProcSys'
     # The same functions, called on a value.
     methods = {word.rpartition('.')[2] for word in banned if re.match(r'std\.os\.\w*Fd\.', word)}
     methods.discard('close')  # Channels have one too, and closing tells nothing.
