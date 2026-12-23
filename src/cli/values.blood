@@ -42,6 +42,7 @@ priv fn check_value(kind: Kind, text: str, known: Vec<str>) -> f64 needs { std.s
             if !is_file(text) { fail .Rejected("$text is not a valid file.") }
         },
         .PluginName => {
+            if known.is_empty() { require_plugins()? }
             if !known.contains(text) && !detect_secrets.detect.class_names().contains(text) {
                 fail .Rejected("Invalid plugin classname: $text")
             }
