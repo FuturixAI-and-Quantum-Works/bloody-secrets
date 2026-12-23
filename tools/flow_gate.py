@@ -5,6 +5,10 @@
 
 Uses `parity.py`'s comparison: exit status, stdout, stderr and changed files. The files scanned
 hold tokens that few filters care about, so a difference points at the command, not at a detector.
+
+`DECLARED` holds runs the port refuses and the original can't answer or answers in a way the port can't.
+They run on the port alone, and must exit with NOT_PORTED, write nothing to stdout, leave every file
+alone and name the file in one line on stderr.
 """
 import argparse
 import sys
@@ -32,6 +36,15 @@ OLD = EDIT % (
 NEW = EDIT % "b['version'] = '9.0.0'"
 MOVED = "sed -i '1i # first' a.py"
 GONE = 'echo nothing > a.py'
+# Repositories for `-C`: one is the root itself, the other is above it.
+NESTED = (*START, 'git init -q sub && git -C sub add . && git rm -q --cached sub/b.py')
+LINES = f"printf 'one\\ntwo\\n%s\\nfour\\n' \"x = '{AWS}'\" > a.py; git add ."
+CRASH = "echo 'a: 2001-99-99' > crash.yaml"
+ENDLESS = "echo '&a [*a]' > endless.yaml"
+ODD_KEY = "echo 'a: {<<: !x {__line__: 1, __value__: foo, __original_key__: 1.5}}' > odd.yaml"
+IMAGE = "cp a.py a.png"
+# A key the upgrade keeps, nested deeper than `json.dumps` can go.
+DEEP = "sed -i '1s/{/{\"deep\": '$(printf '[%.0s' $(seq 996))$(printf ']%.0s' $(seq 996))',/' b.json; git add ."
 
 
 def scan(name: str, *args: str, setup=START, **kwargs) -> Case:
@@ -43,6 +56,7 @@ def hook(name: str, *args: str, setup=BASE, **kwargs) -> Case:
 
 
 B = ('--baseline', 'b.json')
+NON_TEXT = 'detect_secrets.filters.heuristic.is_non_text_file'
 CASES = [
     scan('git', '-n'),
     scan('slim', '-n', '--slim'),
@@ -87,7 +101,51 @@ CASES = [
     scan('allowlisted-empty-file', '-n', '--only-allowlisted', 'e.py', setup=(*START, ': > e.py; git add .')),
     scan('allowlisted-slim', '-n', '--only-allowlisted', '--slim'),
     scan('allowlisted-baseline', '-n', '--only-allowlisted', *B, setup=BASE),
+    scan('allowlisted-unread', '-n', '--only-allowlisted', 'nope'),
+    scan('allowlisted-latin1', '-n', '--only-allowlisted', '--all-files', 'l.py',
+         setup=(*START, r"printf 'caf\\351\\n' > l.py")),
+    scan('allowlisted-previous-line', '-n', '--only-allowlisted', 'p.py',
+         setup=(*START, f"printf '# pragma: allowlist nextline secret\\n%s\\n' \"x = '{GITHUB}'\" > p.py")),
+    scan('allowlisted-crash', '-n', '--only-allowlisted', 'allowed.py', 'crash.yaml', setup=(*START, CRASH)),
+    scan('allowlisted-bad-pattern', '-n', '--only-allowlisted', '--exclude-lines', '(', 'nope'),
+    scan('string-bad-pattern', '-n', '--exclude-secrets', '(', '--string', 'hello'),
+    scan('later-line', '-n', setup=(*START, LINES)),
+    scan('dot-slash', '-n', './a.py'),
+    scan('dot-slash-two', '-n', './a.py', './sub/b.py'),
+    scan('crash', '-n', 'crash.yaml', setup=(*START, CRASH)),
+    scan('crash-among-others', '-n', '--all-files', setup=(*START, CRASH)),
+    scan('crash-keeps-baseline', '-n', '--all-files', *B, setup=(*BASE, CRASH)),
+    scan('non-text', '-n', '--all-files', setup=(*START, IMAGE)),
+    scan('non-text-one', '-n', '--disable-filter', NON_TEXT, 'a.png', setup=(*START, IMAGE)),
+    # The original's worker processes turn this filter on again.
+    scan('non-text-two', '-n', '--disable-filter', NON_TEXT, 'a.png', 'a.py', setup=(*START, IMAGE)),
+    *(Case(f'root/{name}', args, tree='empty', setup=setup) for name, args, setup in (
+        ('all', ('-C', 'sub', 'scan', '-n', '--all-files'), START),
+        ('git', ('-C', 'sub', 'scan', '-n'), NESTED),
+        ('inside-repository', ('-C', 'sub', 'scan', '-n'), START),
+        ('two', ('-C', 'sub', 'scan', '-n', '--all-files'), (*START, 'cp a.py sub/c.py')),
+        ('dot-slash', ('-C', './sub', 'scan', '-n', '--all-files'), (*START, 'cp a.py sub/c.py')),
+        ('up', ('-C', 'sub/..', 'scan', '-n', '--all-files', '.'), START),
+        ('allowlisted', ('-C', 'sub', 'scan', '-n', '--only-allowlisted', '--all-files'),
+         (*START, 'cp allowed.py sub/allowed.py')),
+        ('update', ('-C', 'sub', 'scan', '-n', '--all-files', *B),
+         (*START, 'cp a.py sub/c.py', '$REF -C sub scan -n --all-files > b.json')),
+        ('cores-one', ('-c', '1', 'scan', '-n', '--all-files'), START),
+        ('cores-many', ('-c', '7', 'scan', '-n', '--all-files'), START),
+        ('cores-zero', ('-c', '0', 'scan', '-n', '--all-files'), START),
+        ('cores-negative', ('-c', '-1', 'scan', '-n', '--all-files'), START),
+        ('cores-negative-one-file', ('-c', '-1', 'scan', '-n', 'a.py'), START),
+        ('cores-negative-allowlisted', ('-c', '-1', 'scan', '-n', '--only-allowlisted'), START),
+    )),
     hook('nothing', '-n'),
+    hook('dot-slash', '-n', '--json', './a.py', './sub/b.py'),
+    hook('dot-slash-one', '-n', './a.py'),
+    hook('dot-slash-known', '-n', *B, './a.py', 'sub/b.py'),
+    hook('same-file-twice', '-n', '--json', 'a.py', './a.py', 'a.py'),
+    hook('crash', '-n', 'a.py', 'crash.yaml', setup=(*BASE, CRASH)),
+    hook('crash-keeps-baseline', '-n', *B, 'a.py', 'crash.yaml', setup=(*BASE, MOVED, CRASH)),
+    hook('non-text-two', '-n', '--disable-filter', NON_TEXT, 'a.png', 'a.py', setup=(*BASE, IMAGE)),
+    hook('old-too-deep', '-n', *B, 'a.py', setup=(*BASE, OLD, DEEP)),
     hook('clean', '-n', 'clean.py'),
     hook('found', '-n', 'a.py', 'sub/b.py'),
     hook('found-json', '-n', '--json', 'a.py', 'sub/b.py'),
@@ -115,6 +173,28 @@ CASES = [
     hook('verifiable', 'a.py'),
 ]
 
+DECLARED = [
+    (case, name) for name, setup in (('endless.yaml', ENDLESS), ('odd.yaml', ODD_KEY)) for case in (
+        scan(f'one/{name}', '-n', name, setup=(*START, setup)),
+        scan(f'among-others/{name}', '-n', '--all-files', setup=(*START, setup)),
+        scan(f'update/{name}', '-n', '--all-files', *B, setup=(*BASE, setup)),
+        scan(f'allowlisted/{name}', '-n', '--only-allowlisted', '--all-files', setup=(*START, setup)),
+        hook(f'found/{name}', '-n', 'a.py', name, setup=(*BASE, setup)),
+        hook(f'known/{name}', '-n', *B, 'a.py', name, setup=(*BASE, MOVED, setup)),
+    )
+]
+
+
+def declared(case: Case, name: str, profile: str) -> tuple:
+    got = parity.execute(case, profile, parity.BUILD / profile / case.program)
+    if 'plugins are not ported yet' in got['stderr']:
+        return 'missing', ''
+    error = got['stderr']
+    if got['status'] == parity.NOT_PORTED and not got['stdout'] and not got['files'] \
+            and name in error and error.count('\n') == 1 and error.endswith('\n'):
+        return 'declared', ''
+    return 'WRONG', f'  {got}'
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -126,15 +206,15 @@ def main() -> int:
     (parity.CACHE / 'home').mkdir(parents=True, exist_ok=True)
     for name, entry in parity.ENTRIES[args.profile].items():
         parity.build(entry, f'{args.profile}/{name}')
-    counts = {'same': 0, 'missing': 0, 'WRONG': 0}
-    for case in CASES:
+    counts = {'same': 0, 'declared': 0, 'missing': 0, 'WRONG': 0}
+    for case, name in [(case, None) for case in CASES] + DECLARED:
         if args.k in case.name:
-            result, detail = parity.verdict(case, args.profile)
+            result, detail = declared(case, name, args.profile) if name else parity.verdict(case, args.profile)
             counts[result] += 1
             print(f'{result:8} {case.name}')
             if args.show and detail:
                 print(detail)
-    print(f"{args.profile}: {counts['same']} same, {counts['missing']} missing, {counts['WRONG']} wrong")
+    print(f"{args.profile}: {counts['same']} same, {counts['declared']} declared, {counts['missing']} missing, {counts['WRONG']} wrong")
     return 1 if counts['WRONG'] else 0
 
 
