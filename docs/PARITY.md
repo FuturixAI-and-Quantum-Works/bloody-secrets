@@ -100,6 +100,17 @@ Each of these was measured, not guessed.
 - When a baseline has another version, the hook saves the old file with new results. Unknown keys and
   `generated_at` stay.
 
+### Audit
+
+- The prompt goes to stderr on a terminal and to stdout otherwise.
+- Answering "no" stores `is_secret: true`, because the question is whether the string may be committed.
+  Skipping takes back a label given earlier in the same session.
+- `--diff` skips all consecutive secrets with the same hash, even across files. `--stats --diff`
+  crashes.
+- Audit never loads custom plugins, so it crashes when it saves a baseline that names one.
+- The original may contact services while it looks for a secret again, and ignores the answer. The
+  port never does.
+
 ## Known gaps
 
 The port reports each of these. It never passes them off as "no secrets", except where noted.
