@@ -334,7 +334,6 @@ fn Exchange.follow(mut x: Exchange, env: Environment, r: Reply, where_to: str) -
     let old = parse_url(x.url)?
     let asked_host = x.cookie_host(old)
     x.redirects += 1
-    if x.redirects > MAX_REDIRECTS { return .Some(.Broken) }
 
     let next = parse_url(if where_to.starts_with("//") { "${old.scheme}:$where_to" } else { where_to })?
     if next.fragment.is_empty() { next.fragment = x.fragment.clone() } else { x.fragment = next.fragment.clone() }
@@ -366,7 +365,8 @@ fn Exchange.follow(mut x: Exchange, env: Environment, r: Reply, where_to: str) -
     if chosen.contains("[") != chosen.contains("]") { fail crash("ValueError: Invalid IPv6 URL") }
     if find_header(x.headers, "Authorization").is_some() && strips_login(old, u)? { drop_header(mut x.headers, "Authorization") }
     if env.login_for(u.netloc) is .Some(login) { set_header(mut x.headers, header("Authorization", login.basic()?)) }
-    .None
+    // `requests` prepares even the request that is one too many, and may crash on it.
+    if x.redirects > MAX_REDIRECTS { .Some(.Broken) } else { .None }
 }
 
 fn copy_headers(headers: Vec<Header>) -> Vec<Header> {
