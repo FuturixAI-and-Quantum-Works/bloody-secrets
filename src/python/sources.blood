@@ -8176,12 +8176,21 @@ class Bridge:
         return [type(p).__name__ for p in self.settings.get_plugins() if self.verifies(p)]
 
     def connect_plugins(self) -> None:
-        \"\"\"Lets the port verify what its own plugins find. Upstream's code still decides when to ask.\"\"\"
-        if POLICY not in self.settings.get_settings().filters:
-            return
         for plugin in self.settings.get_plugins():
-            if self.verifies(plugin) and 'verify' not in vars(plugin):
-                plugin.verify = self.verify_of(type(plugin))
+            self.connect(plugin)
+
+    def connect(self, plugin):
+        \"\"\"Lets the port do what `verify` of a built-in plugin does, also for custom plugins that inherit it.
+        Upstream's code still decides when to ask.\"\"\"
+        kind = next(c for c in type(plugin).__mro__ if 'verify' in vars(c))
+        if (
+            POLICY in self.settings.get_settings().filters and 'verify' not in vars(plugin)
+            and kind is not self.base and kind.__module__.startswith('detect_secrets.plugins.')
+            # The only one that looks at its plugin.
+            and (kind.__name__ != 'AWSKeyDetector' or plugin.denylist[0] == kind.denylist[0])
+        ):
+            plugin.verify = self.verify_of(kind)
+        return plugin
 
     def verify_of(self, kind):
         def ask(secret, **context):
@@ -8421,9 +8430,13 @@ class Bridge:
         return {'plugins': json.loads(json.dumps(self.settings.get_settings().json()['plugins_used']))}
 
     def string(self, message):
+        from detect_secrets.core.plugins import initialize
         from detect_secrets.main import scan_adhoc_string
         self.apply(message['settings'])
         self.connect_plugins()
+        # The answer comes from another instance of the plugin.
+        make = initialize.from_secret_type
+        initialize.from_secret_type = lambda kind: self.connect(make(kind))
         return {'text': scan_adhoc_string(message['line'])}
 
     def scan_here(self, message):

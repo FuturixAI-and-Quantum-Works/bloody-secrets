@@ -266,3 +266,12 @@ pub fn Verifier.verify_string(
 ) -> Vec<str> fails { Stop } {
     fail .NotPorted("not part of this comparison")
 }
+
+@derive(Copy)
+pub enum Verdict { Refuted, Unknown, Confirmed }
+
+pub fn Verifier.verify_secret(
+    _v: Verifier, _class_name: str, _secret: str, _near: Option<Vec<str>>, mut _work: Work,
+) -> Verdict fails { Stop } {
+    fail .NotPorted("not part of this comparison")
+}

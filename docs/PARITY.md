@@ -175,7 +175,8 @@ The port reports each of these. It never passes them off as "no secrets", except
 - **Not reported:** custom code that changes `context.lines` or the settings during a scan. The port's own
   filters don't see it.
 - **Not reported:** packages that custom code imports must be installed for the Python in use. The
-  original's own `requests` and PyYAML aren't supplied.
+  original's own `requests` and PyYAML aren't supplied. A plugin that inherits a built-in `verify` needs
+  neither, unless it calls `super().verify`.
 - **Not reported:** what custom code prints in worker processes. The original loses some of it by chance;
   the port prints it if the scan succeeds.
 - **Not reported:** if a plugin's `json()` can't be written as JSON, the original empties the baseline
