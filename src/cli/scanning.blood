@@ -33,18 +33,23 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stop, 
     // Python loads the plugins and compiles the patterns when the first file needs them.
     if job.files.is_empty() { return Found { secrets: detect_secrets.state.Collection.new() } }
     if p.options.verbose > 0 { fail .NotPorted("log output (--verbose) is not ported yet") }
-    let settings = if job.how == .Together && job.files.len() != 1 {
-        detect_secrets.state.worker_settings(p.settings)
-    } else {
-        p.settings.clone()
+    let settings = p.settings.clone()
+    let inputs = p.inputs.clone()
+    if job.how == .Together && job.files.len() != 1 {
+        // The original's worker processes configure themselves, which merges the model once more.
+        settings = detect_secrets.state.worker_settings(p.settings)
+        let n = inputs.gibberish_models.len()
+        if n > 0 && detect_secrets.state.find_entry(settings.filters, detect_secrets.state.FILTER_GIBBERISH).is_some() {
+            inputs.gibberish_models.push(inputs.gibberish_models[n - 1].clone())
+        }
     }
     if job.how == .Allowlisted { let _ = detect_secrets.state.remove_entry(mut settings.filters, ALLOWLIST) }
-    let scanner = try { scanner_for(settings, p.inputs)? } catch {
+    let scanner = try { scanner_for(settings, inputs)? } catch {
         detect_secrets.filters.Error { message } => {
             // A bad `--exclude-secrets` pattern only matters once there is a secret to test.
             let without = settings.clone()
             let _ = detect_secrets.state.remove_entry(mut without.filters, detect_secrets.state.FILTER_EXCLUDE_SECRET)
-            let lenient = try { scanner_for(without, p.inputs)? } catch {
+            let lenient = try { scanner_for(without, inputs)? } catch {
                 detect_secrets.filters.Error { .. } => fail .Crash(message.clone()),
                 _ => ?
             }
@@ -91,7 +96,6 @@ priv fn scan_failure(error: detect_secrets.engine.ScanError) -> Stop {
 
 priv fn scanner_for(settings: detect_secrets.model.Settings, inputs: detect_secrets.filters.Inputs)
 -> detect_secrets.engine.Scanner fails { Stop, detect_secrets.filters.Error } {
-    require_filters()?
     detect_secrets.engine.Scanner {
         settings: settings.clone(),
         detectors: detectors_for(settings)?,
