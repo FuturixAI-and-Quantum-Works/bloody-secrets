@@ -66,6 +66,9 @@ def install_fakes():
         def analyze_line(self, filename, line, line_number=0, context=None, **kwargs):
             if determine_file_type(filename) == FileType.GO:
                 return set()
+            for word in ('BOOM', 'SLOWLY'):
+                if word in line:
+                    raise RecursionError(word)
             return super().analyze_line(filename, line, line_number, context, **kwargs)
 
     def is_line_allowlisted(filename, line, context):
@@ -198,8 +201,10 @@ WORDS = [
     '\n', '\r\n', '\r', ' ', '\u3000', '\x1f\n', 'NEXT\n', 'NEXT \n', 'NEXT\r\n', '\u00e9',
 ]
 SWITCHES = ['', '', '', 'INI', 'YAML', 'HEAD', 'INI NONE', 'YAML NONE', 'HEAD NONE', 'INI MORE', 'YAML MORE', 'HEAD MORE',
-            'INI YAML', 'HEAD YAML', 'YAML K1LONE', 'YAML K1LONE SKIPLINE', 'YAML LONE K2', 'YAML LONE9 K19']
-FAILURES = ['RAISE', 'ENDLESS', 'CANNOT', 'YAML K9LONE', 'INI RAISE']
+            'INI YAML', 'HEAD YAML', 'YAML K1LONE', 'YAML K1LONE SKIPLINE', 'YAML LONE K2', 'YAML LONE9 K19',
+            'BOOM SKIPLINE', '\nNEXT\nBOOM\n', '\nALLOW SLOWLY\n', '\nBOOM SKIPLINE\nS1 K1\n']
+FAILURES = ['RAISE', 'ENDLESS', 'CANNOT', 'YAML K9LONE', 'INI RAISE', 'BOOM', 'SLOWLY', '\nBOOM SKIPLINE\nSLOWLY', 'YAML BOOM', 'ALLOW BOOM',
+            'ALLOW SLOWLY']
 NAMES = ['a.py', 'b.yaml', 'c.txt', 'd', 'e.go', 'skipfile.py', 'sub/f.txt', 'back\\slash.txt', 'sub/g.yaml', 'link.txt']
 
 
@@ -251,7 +256,7 @@ def check_flow(probe: Path, rounds: int, rng: random.Random) -> bool:
             os.chdir(base / cwd)
             try:
                 want = reference(state, mode, root, files)
-            except ValueError as error:
+            except (ValueError, RecursionError) as error:
                 want = str(error)
             answers = set()
             for cores in ('1', '3', '8'):
@@ -262,7 +267,7 @@ def check_flow(probe: Path, rounds: int, rng: random.Random) -> bool:
                     counts['crashes'] += 1
                     counts[want.split(' ')[0]] += 1
                     got = run.stderr
-                    kind = b'unsupported: ' if want in ('ENDLESS', 'CANNOT') else b'crash: '
+                    kind = b'unsupported: ' if want in ('ENDLESS', 'CANNOT', 'SLOWLY') else b'crash: '
                     same = run.returncode == 1 and got.startswith(kind) and not run.stdout
                     same = same and got.count(b'\n') == 1 and (kind != b'crash: ' or b': ' in got[7:])
                 else:

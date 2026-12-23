@@ -5,7 +5,19 @@ namespace detect_secrets.detect
 
 pub struct Detectors { priv unused: u64 }
 
-pub struct Work { priv unused: u64 }
+/// As in the real one, `trouble` stays until somebody makes a new `Work`.
+pub struct Work { priv trouble: Option<str> }
+
+pub fn Work.trouble(work: Work) -> Option<str> { work.trouble.clone() }
+
+/// Plugin 1 fails on a line with `BOOM` or `SLOWLY`.
+fn stumble(line: [u8], mut work: Work) {
+    if std.bytes.find(line, 0, line.len(), "BOOM") < line.len() {
+        work.trouble = .Some("RecursionError: BOOM")
+    } else if std.bytes.find(line, 0, line.len(), "SLOWLY") < line.len() {
+        work.trouble = .Some("keyword_exclude took too many steps on one line")
+    }
+}
 
 @derive(Show)
 pub struct Error { pub message: str }
@@ -15,7 +27,7 @@ pub fn Detectors.new(settings: detect_secrets.model.Settings) -> Detectors fails
     Detectors { unused: 0 }
 }
 
-pub fn Work.new(d: Detectors) -> Work { Work { unused: d.unused } }
+pub fn Work.new(d: Detectors) -> Work { Work { trouble: if d.unused == 0 { .None } else { .Some("") } } }
 
 /// A digit, or a byte of the lone surrogate the YAML stand-in makes. No other test character has them.
 fn counts(c: u8, first: u8) -> bool {
@@ -40,11 +52,14 @@ pub fn Detectors.scan(
     d: Detectors, lines: detect_secrets.model.Lines, kind: detect_secrets.model.FileType,
     mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
 ) {
-    work.unused = d.unused
+    assert d.unused == 0
     for i in 0..lines.len() {
         search(lines.line(i), i, 'S', 0, mut hits)
         // The file type reaches the plugins.
-        if !(kind is .Go) { search(lines.line(i), i, 'K', 1, mut hits) }
+        if !(kind is .Go) {
+            search(lines.line(i), i, 'K', 1, mut hits)
+            stumble(lines.line(i), mut work)
+        }
     }
 }
 
@@ -52,8 +67,9 @@ pub fn Detectors.scan_eager(
     d: Detectors, plugin: u32, line: [u8], kind: detect_secrets.model.FileType,
     mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
 ) {
-    work.unused = d.unused
+    assert d.unused == 0
     if kind is .Go { return }
+    if plugin == 1 { stumble(line, mut work) }
     search(line, 0, if plugin == 0 { 'S' } else { 'K' }, plugin, mut hits)
 }
 
