@@ -33,6 +33,9 @@ needs {
     // More workers than CPUs gain nothing, and each one costs a task.
     let workers: u64 = if cores <= 0 { 0 } else { std.num.min(cores.to_u64(), std.tasks.Tasks.width()) }
     let files = list(p.options, workers)?
+    if p.options.verbose > 0 && files.is_empty() && lacks_repository(p.options)? {
+        std.sys.Stdio.eprintln("[scan]\tWARNING\tDid not detect git repository. Try scanning all files instead.")
+    }
     if p.options.only_allowlisted {
         // Neither `--slim` nor `--baseline` changes where this goes.
         let Found { secrets, reached } = scan(p, Job { how: .Allowlisted, files, cores: workers })?
@@ -62,6 +65,23 @@ needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Stop, std.sys.IoE
     }
 }
 
+/// Whether `list` found nothing because git knows of no repository, which it doesn't say.
+priv fn lacks_repository(options: Options) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if options.all_files { return false }
+    let asks = false
+    for path in options.paths {
+        if detect_secrets.pypath.kind_of(path) is .Some(.Dir) { asks = true }
+    }
+    if !asks { return false }
+    let git = std.sys.command("git")
+    if !options.custom_root.is_empty() { git.args = ["-C", options.custom_root.clone()] }
+    git.args.push("rev-parse")
+    git.args.push("--show-toplevel")
+    // Listing the files has already shown what git has to say.
+    git.stderr = .Null
+    !(std.sys.Process.run_status(git)?.status is .Code(0))
+}
+
 /// `sys.stdin.read().splitlines()[0]`.
 priv fn line_from_stdin() -> str needs { std.sys.Stdio } fails { Stop, std.sys.IoError } {
     let data = std.bytes.Bytes.new()
@@ -76,14 +96,16 @@ priv fn line_from_stdin() -> str needs { std.sys.Stdio } fails { Stop, std.sys.I
 }
 
 /// `scan_adhoc_string`, with the newline `print` adds.
-priv fn scan_string(p: Prepared, line: str) -> str fails { Stop } {
-    if p.options.verbose > 0 { fail .NotPorted("log output (--verbose) is not ported yet") }
+priv fn scan_string(p: Prepared, line: str) -> str needs { std.sys.Stdio } fails { Stop } {
     if p.settings.plugins.is_empty() { fail .Crash("ValueError: max() arg is an empty sequence") }
     // Keeps `is_line_allowlisted`, unlike `--only-allowlisted`: `scan_line` applies it.
     let scanner = scanner_for(p.settings, p.inputs)?
+    scanner.log = log_for(p.options.verbose, p.settings, p.inputs)?
     let work = detect_secrets.engine.Work.new(scanner)
     let secrets: Vec<detect_secrets.model.Secret> = []
     try { scanner.scan_line(line, mut work, mut secrets)? } catch { failure => fail scan_failure(failure) }
+    let log = work.take_log()
+    if log.ends_with("\n") { std.sys.Stdio.eprintln(log[0..log.len() - 1].clone()) }
 
     let rule = policy(p.settings)
     let rows: Vec<(str, str)> = []
