@@ -1,0 +1,162 @@
+/// Reading git's configuration, only to say that it can't matter.
+namespace detect_secrets.git
+
+/// Sections `rev-parse` and `ls-files` never look at, whatever is in them.
+priv const UNUSED: [str; 33] = [
+    "alias", "blame", "commit", "credential", "delta", "diff", "difftool", "filter", "format", "gpg", "gui", "help",
+    "http", "init", "interactive", "lfs", "log", "maintenance", "merge", "mergetool", "protocol", "pull", "rebase",
+    "remote", "rerere", "safe", "sendemail", "sequence", "stash", "status", "submodule", "tag", "url",
+]
+
+/// Whether git surely accepts this configuration, and nothing in it changes what `rev-parse
+/// --show-toplevel` and `ls-files` do. Reads only plain, common syntax and knows only common settings;
+/// anything else is a no.
+pub fn is_harmless_config(text: [u8]) -> bool {
+    for c in text { if c < 0x20 && c != '\n' && c != '\t' || c == 0x7f { return false } }
+    let section = ""
+    let nested = false
+    let name_lo: u64 = 0
+    let name_hi: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let i = skip_blanks(text, at, end)
+        if i == end || is_comment(text[i]) {
+            at = end + 1
+            continue
+        }
+        if text[i] == '[' {
+            let from = i + 1
+            i = word_end(text, from, end)
+            section = lower(text[from..i]) ?? { return false }
+            nested = i + 1 < end && text[i] == ' ' && text[i + 1] == '"'
+            if nested {
+                name_lo = i + 2
+                i = std.bytes.find_byte(text, name_lo, end, '"')
+                name_hi = i
+                if std.bytes.find_byte(text, from, i, '\\') < i || i == end { return false }
+                i += 1
+            }
+            if section.is_empty() || i == end || text[i] != ']' { return false }
+            i = skip_blanks(text, i + 1, end)
+            // Git also takes a setting on the same line.
+            if i < end && !is_comment(text[i]) { return false }
+        } else {
+            let from = i
+            i = word_end(text, from, end)
+            let key = lower(text[from..i]) ?? { return false }
+            let named = i > from && std.text.is_ascii_alpha(text[from])
+            i = skip_blanks(text, i, end)
+            if !named || section.is_empty() || i == end || text[i] != '=' { return false }
+            let .Some(value) = read_value(text[skip_blanks(text, i + 1, end)..end]) else { return false }
+            if !is_harmless_setting(section, nested, text[name_lo..name_hi], key, value) { return false }
+        }
+        at = end + 1
+    }
+    true
+}
+
+/// A value without the comment after it. One with quotes or escapes comes back as `"`, which no check
+/// of a value accepts. `.None` if git might refuse it or read on in the next line.
+priv fn read_value(line: [u8]) -> Option<str> {
+    let quoted = false
+    let special = false
+    let end = line.len()
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line[i]
+        if !quoted && is_comment(c) { end = i; break }
+        if c == '"' { quoted = !quoted; special = true }
+        if c == '\\' {
+            i += 1
+            if i == line.len() || !(line[i] == 'n' || line[i] == 't' || line[i] == '"' || line[i] == '\\') { return .None }
+            special = true
+        }
+        i += 1
+    }
+    if quoted { return .None }
+    if special { return .Some("\"") }
+    while end > 0 && (line[end - 1] == ' ' || line[end - 1] == '\t') { end -= 1 }
+    try { .Some(std.text.from_utf8_slice(line[0..end])?) } catch { std.Malformed { .. } => .Some("\"") }
+}
+
+/// `nested` is for a section with a second name, as in `[branch "main"]`, and `name` is that name.
+priv fn is_harmless_setting(section: str, nested: bool, name: [u8], key: str, value: str) -> bool {
+    if is_one_of(section, UNUSED) { return true }
+    if nested {
+        // Git checks the colors of its advice at once, and the others when it needs them.
+        return section == "branch" || section == "color" && is_word_of(name, ["branch", "diff", "grep", "interactive", "status"])
+    }
+    match section {
+        "core" => is_harmless_core(key, value),
+        "user" | "author" | "committer" => is_one_of(key, ["name", "email", "signingkey"]),
+        "i18n" => is_one_of(key, ["commitencoding", "logoutputencoding"]),
+        "advice" => is_bool(value),
+        "branch" => match key {
+            // The other values are newer than some git versions, and those refuse them.
+            "autosetupmerge" => is_bool(value) || value == "always",
+            "autosetuprebase" => is_one_of(value, ["never", "local", "remote", "always"]),
+            _ => key == "sort",
+        },
+        "color" => match key {
+            "pager" => false,
+            _ => is_bool(value) || is_one_of(value, ["auto", "always", "never"]),
+        },
+        "fetch" => is_one_of(key, ["prune", "prunetags"]),
+        "gc" => key == "auto",
+        "push" => match key {
+            "default" => is_one_of(value, ["nothing", "matching", "simple", "upstream", "tracking", "current"]),
+            _ => is_one_of(key, ["autosetupremote", "followtags"]) && is_bool(value),
+        },
+        _ => false,
+    }
+}
+
+priv fn is_harmless_core(key: str, value: str) -> bool {
+    match key {
+        "repositoryformatversion" => value == "0",
+        "bare" => value == "false",
+        "filemode" | "ignorecase" | "symlinks" | "precomposeunicode" => is_bool(value),
+        "logallrefupdates" => is_bool(value) || value == "always",
+        "autocrlf" => is_bool(value) || value == "input",
+        "safecrlf" => is_bool(value) || value == "warn",
+        // `crlf` clashes with `autocrlf = input`, maybe from another file.
+        "eol" => value == "lf" || value == "native",
+        "editor" | "pager" | "askpass" | "sshcommand" => true,
+        // Git expands these, and stops if it can't: `~name`, for example.
+        "excludesfile" | "attributesfile" | "hookspath" => value.starts_with("/") || value.starts_with("~/"),
+        _ => false,
+    }
+}
+
+priv fn is_bool(value: str) -> bool { is_one_of(value, ["true", "false", "yes", "no", "on", "off"]) }
+
+priv fn is_one_of(word: str, words: [str]) -> bool {
+    for w in words { if w == word { return true } }
+    false
+}
+
+priv fn is_word_of(word: [u8], words: [str]) -> bool {
+    for w in words { if std.bytes.eq(word, w) { return true } }
+    false
+}
+
+priv fn is_comment(c: u8) -> bool { c == '#' || c == ';' }
+
+priv fn skip_blanks(text: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end && (text[i] == ' ' || text[i] == '\t') { i += 1 }
+    i
+}
+
+/// The end of the letters, digits and dashes at `from`.
+priv fn word_end(text: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end && (std.text.is_ascii_alpha(text[i]) || text[i] >= '0' && text[i] <= '9' || text[i] == '-') { i += 1 }
+    i
+}
+
+/// A word in lower case.
+priv fn lower(word: [u8]) -> Option<str> {
+    try { .Some(std.text.ascii_lower_str(std.text.from_utf8_slice(word)?)) } catch { std.Malformed { .. } => .None }
+}

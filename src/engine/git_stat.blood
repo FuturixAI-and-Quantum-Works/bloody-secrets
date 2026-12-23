@@ -1,0 +1,34 @@
+/// Who owns a file, and what device it is on. `std.sys` doesn't tell, so this asks the C library.
+///
+/// The only file that may call it: `tools/libc_gate.py` checks that. Git's trust in a repository
+/// depends on these answers, so an error is never taken for a good one.
+namespace detect_secrets.git
+
+/// A file itself, not what a link points to.
+@derive(Copy)
+priv struct Entry {
+    dev: u64,
+    mode: u16,
+    /// It belongs to the effective user.
+    mine: bool,
+}
+
+/// `.None` after any error.
+priv fn entry(path: str) -> Option<Entry> needs { std.os.Libc } {
+    let st = try { std.os.lstat(path)? } catch { std.os.Errno { .. } => return .None }
+    let .Some(user) = std.os.current_euid() else { return .None }
+    .Some(Entry { dev: std.sys.stat_dev(st), mode: std.sys.stat_mode(st), mine: std.sys.stat_uid(st) == user })
+}
+
+/// Whether `path` surely doesn't exist, not even as a broken link. After any other error, `false`.
+priv fn is_missing(path: str) -> bool needs { std.os.Libc } {
+    try { let _ = std.os.lstat(path)? } catch { std.os.Errno { code } => return code == std.os.ENOENT }
+    false
+}
+
+/// A real directory of the effective user, who may list and enter it.
+priv fn is_usable_dir(e: Entry) -> bool {
+    e.mine && e.mode & 0o170000 == 0o040000 && e.mode & 0o500 == 0o500
+}
+
+priv fn is_regular(e: Entry) -> bool { e.mode & 0o170000 == 0o100000 }

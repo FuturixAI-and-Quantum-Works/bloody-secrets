@@ -3,7 +3,7 @@ namespace detect_secrets
 
 /// Runs `detect-secrets`.
 pub fn main() -> u8
-needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty }
+needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty }
 fails { std.sys.IoError } {
     provide { std.tasks.PoolTasks } { start(.Main, .Plain)? }
 }
@@ -11,7 +11,7 @@ fails { std.sys.IoError } {
 /// Runs `program` with this process's arguments.
 pub fn start(program: detect_secrets.cli.Parser, profile: detect_secrets.model.Profile) -> u8
 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks,
+    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks,
 } fails { std.sys.IoError } {
     let args = std.os.args()
     for i in 0..args.len() {

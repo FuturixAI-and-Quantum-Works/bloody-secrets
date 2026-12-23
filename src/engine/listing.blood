@@ -39,13 +39,13 @@ priv struct Place {
 /// One difference: with two or more files, files in a directory that may be listed but not entered
 /// are included, where the original leaves them out. Nobody can read them, so no scan can tell.
 pub fn list_files(paths: Vec<str>, all_files: bool, root: str) -> Vec<str>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     list_files_with(paths, all_files, root, 0)?
 }
 
 /// `list_files` with at most `cores` workers; 0 means one per CPU.
 pub fn list_files_with(paths: Vec<str>, all_files: bool, root: str, cores: u64) -> Vec<str>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     let cwd = std.sys.Fs.resolve(".")?
     let base = if root.is_empty() { cwd.clone() } else { detect_secrets.pypath.realpath(cwd, root)? }
     let place = Place { checked: cwd == base, all_files, cwd, base }
@@ -111,27 +111,29 @@ priv fn Place.relative(p: Place, real: str) -> Option<str> needs { std.sys.Fs } 
 /// Lists every directory below `dirs`, and asks git for the tracked files at the same time.
 priv fn walk(place: Place, move dirs: Vec<Dir>, git_dir: str, workers: u64)
     -> (Found, Option<(str, detect_secrets.git.Tracked)>)
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     // While git runs, the walk is free.
     let ask = !place.all_files
-    let guess = ask && has_git_dir(place.base)
-    // Whether git's index can be read here. Finding the repository is always left to git, because it
-    // refuses one that belongs to somebody else, and std can't tell whose a file is.
-    let plain = ask && detect_secrets.git.is_plain_setup()
+    // In an ordinary repository git isn't needed at all.
+    let known: Option<str> = if ask { detect_secrets.git.find_top(place.base) } else { .None }
+    let guess = ask && known is .None && has_git_dir(place.base)
     let left = std.sync.Atomic.new<u64>(dirs.len())
     let waiting = std.sync.Atomic.new<u64>(0)
     let stop = std.sync.Atomic.new<bool>(false)
     let queue = std.sync.Channel.unbounded<Vec<Dir>>()
     let _ = queue.send(move dirs)
     // Git runs in processes of its own, so the tasks that wait for it come on top of the workers.
+    // So does the one that reads the index, which takes less time than one that waits.
     let jobs: u64 = if guess { 2 } else if ask { 1 } else { 0 }
     let parts = std.tasks.run_workers(jobs + workers) { i =>
         let found = Found {}
         let git: Result<GitPart, std.sys.IoError> = .Ok(.Nothing)
         if i >= jobs {
             walk_worker(place, queue, left, waiting, stop, mut found)
+        } else if known is .Some(top) {
+            git = try { GitPart.Names(tracked_files(top, true)?) }
         } else if i == 1 {
-            git = try { GitPart.Names(tracked_files(place.base, plain)?) }
+            git = try { GitPart.Names(tracked_files(place.base, false)?) }
         } else {
             let top = try detect_secrets.git.top_level(git_dir)
             // Without a repository nothing is scanned, and the tree may be huge.
@@ -145,7 +147,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.
     }
     queue.release()
     let all = Found {}
-    let top: Option<str> = .None
+    let top = known.clone()
     let names: Option<detect_secrets.git.Tracked> = .None
     for part in move parts {
         let (found, git) = move part
@@ -164,14 +166,14 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.
     if ask && top is .None { return (all, .None) }
     if all.error is .Some(e) { fail e.clone() }
     let .Some(at) = top else { return (all, .None) }
-    if !(guess && at == place.base) { names = tracked_files(at, plain)? }
+    if known is .None && !(guess && at == place.base) { names = tracked_files(at, false)? }
     if move names is .Some(n) { return (all, .Some((at, n))) }
     (all, .None)
 }
 
-/// What `git -C top ls-files` prints. With `plain`, tries to read the index first.
+/// What `git -C top ls-files` prints. With `plain`, for a `top` from `find_top`, tries to read the index first.
 priv fn tracked_files(top: str, plain: bool) -> Option<detect_secrets.git.Tracked>
-needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if plain && detect_secrets.git.read_index(top) is .Some(names) { return .Some(names) }
     detect_secrets.git.ls_files(top)?
 }

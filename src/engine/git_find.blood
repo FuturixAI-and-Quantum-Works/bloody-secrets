@@ -1,0 +1,209 @@
+/// `git rev-parse --show-toplevel` without starting git, for ordinary repositories.
+///
+/// Answers `.None` unless it is certain what git would say, and then git is asked. That covers every
+/// failure: git's own words and exit status always come from git.
+///
+/// Whoever changes the repository between these checks and the reading of its index can change which
+/// files are scanned, as they could between git's own two runs. Nothing more: no command from a
+/// configuration file is ever run here, which is what git's check of the owner guards against.
+///
+/// It relies on these rules, which hold in every git since 2.35.2, the first with `safe.directory`:
+/// - Git walks up from the working directory to the first `.git`, without leaving the file system, and
+///   prints the directory's real path.
+/// - A `.git` directory counts if `HEAD` is a reference below `refs/` or an object name, and `objects`
+///   and `refs` may be entered.
+/// - It is trusted if it and the directory around it belong to the effective user.
+/// - The configuration is one system-wide file, whose path is fixed when git is built, then
+///   `git/config` below `$XDG_CONFIG_HOME` or `~/.config`, then `~/.gitconfig`, then `.git/config`.
+/// - The index is `.git/index`, and `ls-files` prints its names in order.
+namespace detect_secrets.git
+
+/// Environment variables that start with `GIT_` and can't change what `rev-parse` or `ls-files` print.
+priv const HARMLESS: [str; 14] = [
+    "GIT_ASKPASS", "GIT_AUTHOR_DATE", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_NAME", "GIT_COMMITTER_DATE",
+    "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_NAME", "GIT_EDITOR", "GIT_PAGER", "GIT_PS1_SHOWDIRTYSTATE",
+    "GIT_SEQUENCE_EDITOR", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_TERMINAL_PROMPT",
+]
+
+/// More than any ordinary configuration file has.
+priv const MAX_CONFIG: u64 = 1 << 20
+
+/// The end of the path of the system-wide configuration, as it stands in the git program.
+priv const SYSTEM_CONFIG: str = "etc/gitconfig\0"
+
+/// The top of the work tree around `dir`, which must be a real absolute path.
+pub fn find_top(dir: str) -> Option<str> needs { std.os.Libc, std.sys.Env, std.sys.Fs } {
+    if !std.os.linux() { return .None }
+    let .Some(top) = nearest_top(dir) else { return .None }
+    if !is_plain_repository("$top/.git") || !has_plain_surroundings() { return .None }
+    .Some(top)
+}
+
+/// The first directory with a `.git` directory, from `dir` upwards.
+priv fn nearest_top(dir: str) -> Option<str> needs { std.os.Libc } {
+    let at = dir.clone()
+    let .Some(here) = entry(at) else { return .None }
+    loop {
+        // Python strips what git prints.
+        if at == "/" || !at.starts_with("/") { return .None }
+        let git = "$at/.git"
+        if !is_missing(git) {
+            let .Some(top) = entry(at) else { return .None }
+            let .Some(found) = entry(git) else { return .None }
+            if !top.mine || !is_usable_dir(found) || detect_secrets.pytext.strip_end(at) != at.len() { return .None }
+            return .Some(at)
+        }
+        // It could be a repository without a work tree.
+        if !is_missing("$at/HEAD") { return .None }
+        let cut = at.len()
+        while at.byte(cut - 1) != '/' { cut -= 1 }
+        let up: view str = at[0..if cut == 1 { 1 } else { cut - 1 }]
+        at = up.to_owned()
+        let .Some(parent) = entry(at) else { return .None }
+        if parent.dev != here.dev { return .None }
+    }
+}
+
+priv fn is_plain_repository(dir: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    for name in ["objects", "refs"] {
+        let .Some(e) = entry("$dir/$name") else { return false }
+        if !is_usable_dir(e) { return false }
+    }
+    if !is_missing("$dir/commondir") { return false }
+    let .Some(head) = entry("$dir/HEAD") else { return false }
+    let .Some(text) = read_small("$dir/HEAD", 200) else { return false }
+    if !is_regular(head) || !is_plain_head(text) { return false }
+    let .Some(config) = read_small("$dir/config", MAX_CONFIG) else { return false }
+    is_harmless_config(config)
+}
+
+/// Whether `text` names a branch or a SHA-1 object.
+priv fn is_plain_head(text: [u8]) -> bool {
+    let n = text.len()
+    if n == 0 || text[n - 1] != '\n' { return false }
+    if std.bytes.starts_with(text, "ref: refs/heads/") {
+        for c in text[0..n - 1] { if c < 0x20 || c == 0x7f { return false } }
+        return true
+    }
+    if n != 41 { return false }
+    for c in text[0..40] { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
+    true
+}
+
+/// The regular file `path`, or `.None` if it can't be read or is longer than `most`.
+priv fn read_small(path: str, most: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_regular_bounded(path, most)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Whether the environment and the configuration outside the repository are ordinary.
+priv fn has_plain_surroundings() -> bool needs { std.os.Libc, std.sys.Env, std.sys.Fs } {
+    let home = ""
+    let config = ""
+    let path = ""
+    let vars = std.os.environ_bytes()
+    for i in 0..vars.len() {
+        let b = vars[i].view_of()
+        let cut = std.bytes.find_byte(b, 0, b.len(), '=')
+        if cut == b.len() { continue }
+        let name = b[0..cut]
+        let target = std.bytes.eq(name, "HOME") || std.bytes.eq(name, "XDG_CONFIG_HOME") || std.bytes.eq(name, "PATH")
+        if target {
+            let value = try { std.text.from_utf8_slice(b[cut + 1..b.len()])? } catch { std.Malformed { .. } => return false }
+            if name[0] == 'H' { home = value } else if name[0] == 'X' { config = value } else { path = value }
+        } else if std.bytes.starts_with(name, "GIT_") {
+            let known = false
+            for h in HARMLESS { known = known || std.bytes.eq(name, h) }
+            if !known { return false }
+        } else if std.bytes.eq(name, "SUDO_UID") || std.bytes.eq(name, "LD_PRELOAD") {
+            // Whom git trusts under `sudo` depends on its version. A preloaded library can change anything.
+            return false
+        }
+    }
+    if !home.starts_with("/") { return false }
+    if config.is_empty() { config = "$home/.config" }
+    if !config.starts_with("/") { return false }
+    let .Some(git) = git_program(path) else { return false }
+    let .Some(system) = system_config(git) else { return false }
+    for file in [system, "$config/git/config", "$home/.gitconfig"] {
+        if is_missing(file) { continue }
+        let .Some(text) = read_small(file, MAX_CONFIG) else { return false }
+        if !is_harmless_config(text) { return false }
+    }
+    true
+}
+
+/// The `git` that Python would start: the first along `path` that can be run.
+priv fn git_program(path: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in std.text.split_views(path, ":") {
+        if !dir.starts_with("/") { return .None }
+        let git = "$dir/git"
+        let st = try { std.sys.Fs.stat(git)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound { continue }
+                return .None
+            }
+        }
+        return if st.kind is .File && st.mode & 0o111 == 0o111 { .Some(git) } else { .None }
+    }
+    .None
+}
+
+/// Where the git program `file` looks for the system-wide configuration: a path that is part of the
+/// program. `.None` if `file` isn't a program for this machine, isn't git, is older than the rules
+/// above, or works the path out when it runs.
+priv fn system_config(file: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(file, .Read)?
+        let own = std.sys.Fs.open("/proc/self/exe", .Read) catch { e => { std.sys.Fs.close_quiet(move fd); fail e } }
+        let text = constants(fd, own)
+        std.sys.Fs.close_quiet(move own)
+        std.sys.Fs.close_quiet(move fd)
+        let .Some(data) = move text else { return .None }
+        let b = data.view_of()
+        let n = b.len()
+        let at = std.bytes.find(b, 0, n, SYSTEM_CONFIG)
+        if at == n || std.bytes.find(b, at + 1, n, SYSTEM_CONFIG) < n { return .None }
+        if std.bytes.find(b, 0, n, "safe.directory") == n { return .None }
+        let from = at
+        while from > 0 && b[from - 1] != 0 { from -= 1 }
+        if b[from] != '/' { return .None }
+        return .Some(std.text.from_utf8_slice(b[from..at + SYSTEM_CONFIG.len() - 1])?)
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+}
+
+/// The `.rodata` section of a 64-bit ELF program for the same kind of processor as `own`.
+priv fn constants(fd: std.os.Fd, own: std.os.Fd) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let .Some(head) = read_part(fd, 0, 64) else { return .None }
+    let .Some(mine) = read_part(own, 0, 64) else { return .None }
+    let h = head.view_of()
+    // The same class, byte order and machine as this very program.
+    if !std.bytes.eq(h[0..6], "\x7fELF\x02\x01") || !std.bytes.eq(h[18..20], mine.view_of()[18..20]) { return .None }
+    let size = std.bytes.load_u16_le(h, 58).to_u64()
+    let count = std.bytes.load_u16_le(h, 60).to_u64()
+    let names = std.bytes.load_u16_le(h, 62).to_u64()
+    if size != 64 || names >= count { return .None }
+    let .Some(table) = read_part(fd, std.bytes.load_u64_le(h, 40), size * count) else { return .None }
+    let t = table.view_of()
+    let .Some(words) = read_section(fd, t, names) else { return .None }
+    let w = words.view_of()
+    for i in 0..count {
+        let name = std.bytes.load_u32_le(t, i * 64).to_u64()
+        if name + 8 <= w.len() && std.bytes.eq(w[name..name + 8], ".rodata\0") { return read_section(fd, t, i) }
+    }
+    .None
+}
+
+priv fn read_section(fd: std.os.Fd, table: [u8], index: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    read_part(fd, std.bytes.load_u64_le(table, index * 64 + 24), std.bytes.load_u64_le(table, index * 64 + 32))
+}
+
+/// Exactly `len` bytes from `at`.
+priv fn read_part(fd: std.os.Fd, at: u64, len: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    if len > 1 << 24 || at > 1 << 32 { return .None }
+    let out = std.bytes.Bytes.with_capacity(len)
+    while out.len() < len {
+        let got = std.sys.Fs.read_at(fd, at + out.len(), len - out.len(), mut out) catch { std.sys.IoError { .. } => return .None }
+        if got == 0 { return .None }
+    }
+    .Some(out)
+}

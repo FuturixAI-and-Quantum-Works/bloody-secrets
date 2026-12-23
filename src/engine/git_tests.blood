@@ -1,0 +1,30 @@
+namespace detect_secrets.git
+
+test "ordinary configurations are harmless" {
+    assert is_harmless_config("")
+    assert is_harmless_config("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n")
+    assert is_harmless_config("# note\n[user]\n\tname = Zo\u{eb} \"Z\" X ; note\n\temail=a@example.com")
+    assert is_harmless_config("[remote \"origin\"]\n\turl = https://example.com/a.git\n[branch \"a/b\"]\n\tmerge = refs/heads/a/b\n")
+    assert is_harmless_config("[alias]\n\tlg = \"!f() { git log; }; f\"\n[CORE]\n\tAutoCRLF = input\n")
+}
+
+test "a setting that could matter, or syntax that isn't plain, goes to git" {
+    for text in [
+        "[core]\n\tbare = true\n", "[core]\n\tbare\n", "[core]\n\tworktree = ..\n", "[core]\n\trepositoryformatversion = 1\n",
+        "[core]\n\tquotePath = false\n", "[core]\n\tfsmonitor = true\n", "[core]\n\tfilemode = \"true\"\n", "[core]\n\tfilemode = maybe\n",
+        "[include]\n\tpath = x\n", "[includeIf \"gitdir:/\"]\n\tpath = x\n", "[extensions]\n\tobjectFormat = sha256\n",
+        "[index]\n\tsparse = true\n", "[color \"advice\"]\n\thint = red\n", "[nobody]\n\tknows = this\n", "[core \"x\"]\n\tbare = false\n",
+        "bare = false\n", "[user\n", "[user] name = x\n", "[user]\n\tname = x \\\n", "[user]\n\tname = \"x\n", "[user]\n\tname = \\x\n",
+        "[user]\r\n", "[user.x]\n", "[alias \"a\\b\"]\n", "[user]\n\t1name = x\n", "\u{feff}[user]\n",
+    ] {
+        assert !is_harmless_config(text)
+    }
+}
+
+test "only plain contents of HEAD count" {
+    assert is_plain_head("ref: refs/heads/main\n")
+    assert is_plain_head("0123456789abcdef0123456789abcdef01234567\n")
+    for text in ["", "\n", "ref: refs/heads/main", "ref: elsewhere\n", "ref: refs/heads/a\nb\n", "0123456789abcdef\n"] {
+        assert !is_plain_head(text)
+    }
+}

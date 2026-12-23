@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Check that only `src/engine/git_stat.blood` calls the C library.
+
+Elsewhere `std.os.Libc` may only be handed on in `needs`, or provided by a test. The code that scans may
+not even do that, so it has no way to reach it.
+"""
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CALLER = 'src/engine/git_stat.blood'
+WITHOUT = (
+    'src/model/', 'src/detect/', 'src/filters/', 'src/transform/', 'src/state/',
+    'src/engine/engine.blood', 'src/engine/pool.blood', 'src/engine/decode.blood', 'src/engine/log.blood',
+)
+
+
+def needing_libc() -> set:
+    """Every function of `std` that needs `std.os.Libc`, from the toolchain's own list."""
+    version = re.search(r'toolchain: "(.*?)"', (ROOT / 'package.blood').read_text())[1]
+    listing = Path.home() / f'.blood/toolchains/v{version}/share/skill/std.sig'
+    names = set()
+    for line in listing.read_text().splitlines():
+        found = re.match(r'fn (std\.[\w.]+)', line)
+        if found and re.search(r'needs \{[^}]*\bstd\.os\.Libc\b', line):
+            names.add(found[1])
+    if 'std.os.lstat' not in names:
+        sys.exit(f'{listing} no longer lists std.os.lstat; fix this check')
+    return names
+
+
+def problems(name: str, text: str, banned: set):
+    code = re.sub(r'//.*', '', text)
+    if name == CALLER:
+        return
+    if name.startswith(WITHOUT) and 'Libc' in code:
+        yield 'mentions Libc, but scanning must not need it'
+    body = re.sub(r'\bneeds\s*\{[^}]*\}', '', code)
+    if name.endswith('_tests.blood'):
+        body = re.sub(r'\bprovide\s*\{[^}]*\}', '', body)
+    if 'Libc' in body:
+        yield 'uses Libc outside `needs`'
+    if re.search(r'\bextern\s+service\b|@export|@c_fn', body):
+        yield 'declares C functions'
+    for word in sorted(set(re.findall(r'\bstd\.[\w.]+', body)) & banned):
+        yield f'calls {word}, which needs Libc'
+    # The same functions, called on a value.
+    methods = {word.rpartition('.')[2] for word in banned if re.match(r'std\.os\.\w*Fd\.', word)}
+    methods.discard('close')  # Channels have one too, and closing tells nothing.
+    for word in sorted(set(re.findall(r'\.(\w+)\(', re.sub(r'\b(std|detect_secrets)\.[\w.]+', '', body))) & methods):
+        yield f'calls .{word}(), which needs Libc on a file descriptor'
+
+
+def main() -> int:
+    if 'symbols' in re.sub(r'//.*', '', (ROOT / 'package.blood').read_text()):
+        print('package.blood: lists C symbols')
+        return 1
+    banned, bad, files = needing_libc(), 0, sorted((ROOT / 'src').rglob('*.blood'))
+    for path in files:
+        name = path.relative_to(ROOT).as_posix()
+        for problem in problems(name, path.read_text(), banned):
+            bad += 1
+            print(f'{name}: {problem}')
+    print(f'libc: {bad} wrong in {len(files)} files')
+    return bad != 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

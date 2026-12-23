@@ -2,10 +2,14 @@
 ///
 /// There is no `entry` on purpose. With one, only that `main` may use the file system and stdio;
 /// this package builds several programs, so each `main` must count as a program root.
+///
+/// `ffi` is only there for `std.os.Libc`, and that only for `src/engine/git_stat.blood`: git trusts a
+/// repository by its owner, which `std.sys` doesn't tell. `tools/libc_gate.py` keeps it that way.
 Package {
     name: "detect_secrets"
     version: "0.1.0"
     toolchain: "0.0.19"
     src: "src"
+    ffi: Ffi {}
     deps: [Dep { name: "regex", source: .Blood }]
 }
