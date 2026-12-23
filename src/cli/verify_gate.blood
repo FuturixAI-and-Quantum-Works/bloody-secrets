@@ -38,13 +38,18 @@ priv fn require_unverifiable(policy: Policy, class_name: str) fails { Stop } {
 
 /// The findings the verification filter keeps.
 priv fn after_verification(
-    move found: detect_secrets.state.Collection, settings: detect_secrets.model.Settings,
+    move found: detect_secrets.state.Collection, settings: detect_secrets.model.Settings, how: How,
 ) -> detect_secrets.state.Collection fails { Stop } {
     let rule = policy(settings)
     if rule == .Off { return found }
     for file in found.sorted() {
         for secret in file.secrets {
             if detect_secrets.detect.class_name(secret.kind) is .Some(name) { require_unverifiable(rule, name)? }
+        }
+        // Having dropped all of a file's findings, the original reads it again as INI, and may find
+        // secrets that can be verified. Only files of no known type get that second look.
+        if rule == .DropUnverified && how != .Allowlisted && detect_secrets.detect.file_type(file.name) is .Other {
+            fail .NotPorted("--only-verified is not ported yet for ${py_repr(file.name)}, whose findings can't be verified")
         }
     }
     if rule == .DropUnverified { detect_secrets.state.Collection.new() } else { found }

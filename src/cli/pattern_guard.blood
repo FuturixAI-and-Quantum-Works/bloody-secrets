@@ -1,0 +1,24 @@
+/// Refuses filters that raise when they are used, such as a broken `--exclude-lines` pattern, because
+/// the engine doesn't ask `Work.stopped` yet. Delete this file and its one call once it does.
+namespace detect_secrets.cli
+
+priv fn require_sound_patterns(
+    settings: detect_secrets.model.Settings, inputs: detect_secrets.filters.Inputs,
+) fails { Stop } {
+    for entry in settings.filters {
+        if entry.name != detect_secrets.state.FILTER_EXCLUDE_FILE && entry.name != detect_secrets.state.FILTER_EXCLUDE_LINE
+            && entry.name != detect_secrets.state.FILTER_EXCLUDE_SECRET && entry.name != detect_secrets.state.FILTER_WORD_LIST {
+            continue
+        }
+        let alone = filters_for(detect_secrets.model.Settings { profile: settings.profile, filters: [entry.clone()] }, inputs)?
+        let work = detect_secrets.filters.Work.new(alone)
+        let none: [u8] = ""
+        let subject = detect_secrets.filters.Subject {
+            filename: "", line: none, previous_line: none, plugin: "", secret: detect_secrets.model.Span { lo: 0, hi: 0 },
+        }
+        let _ = alone.skips_file("", mut work)
+        let _ = alone.skips_line("", none, none, mut work)
+        let _ = alone.skips_secret(subject, mut work)
+        if work.stopped() is .Some(why) { fail .NotPorted("filters that raise are not ported yet: $why") }
+    }
+}

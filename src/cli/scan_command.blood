@@ -80,10 +80,7 @@ priv fn scan_string(p: Prepared, line: str) -> str fails { Stop } {
     if p.options.verbose > 0 { fail .NotPorted("log output (--verbose) is not ported yet") }
     if p.settings.plugins.is_empty() { fail .Crash("ValueError: max() arg is an empty sequence") }
     // Keeps `is_line_allowlisted`, unlike `--only-allowlisted`: `scan_line` applies it.
-    let scanner = try { scanner_for(p.settings, p.inputs)? } catch {
-        detect_secrets.filters.Error { message } => fail .Crash(message.clone()),
-        _ => ?
-    }
+    let scanner = scanner_for(p.settings, p.inputs)?
     let work = detect_secrets.engine.Work.new(scanner)
     let secrets: Vec<detect_secrets.model.Secret> = []
     try { scanner.scan_line(line, mut work, mut secrets)? } catch { failure => fail scan_failure(failure) }
