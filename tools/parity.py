@@ -6,7 +6,8 @@
     tools/parity.py --show          also print the first difference of each wrong case
 
 Compared: exit status, stdout, stderr and every file the program changed. Ignored: the
-`generated_at` time, and stderr where the reference crashes with a Python traceback. Exits 0 when every selected case matches.
+`generated_at` time, stderr where the reference crashes with a Python traceback, and the order of files
+in the log of a case that says so. Exits 0 when every selected case matches.
 """
 import argparse
 import dataclasses
@@ -44,6 +45,8 @@ ENTRIES = {
     },
 }
 TIMESTAMP = re.compile(r'("generated_at": ")[^"]*(")')
+# The first line of what `-v` logs about a file. The line about an ignored secret ends with a period.
+NEW_FILE = re.compile(r'^(?=\[scan\]\t(?:INFO\tChecking file: |WARNING\tUnable to open file: |INFO\tSkipping ".*" due to `.*`$))', re.M)
 TRACEBACK = b'Traceback (most recent call last)'
 CRASH = '<python traceback>'
 # A closed port, so neither side can send a test secret to a real service.
@@ -90,6 +93,16 @@ def snapshot(tree: Path) -> dict:
     return files
 
 
+def unordered(log: str, how: str) -> str:
+    """Puts the parts of a log that have no order of their own into one. See `Case.log`."""
+    if how == 'lines':
+        return ''.join(sorted(log.splitlines(keepends=True)))
+    if how == 'files':
+        start, *files = NEW_FILE.split(log)
+        return start + ''.join(sorted(files))
+    return log
+
+
 def execute(case: Case, profile: str, program: Path, seed: int = 0) -> dict:
     tree = prepare(case, profile)
     before = {} if case.tree == 'django' else snapshot(tree)
@@ -105,7 +118,7 @@ def execute(case: Case, profile: str, program: Path, seed: int = 0) -> dict:
     return {
         'status': result.returncode,
         'stdout': text(result.stdout),
-        'stderr': CRASH if TRACEBACK in result.stderr else text(result.stderr),
+        'stderr': CRASH if TRACEBACK in result.stderr else unordered(text(result.stderr), case.log),
         'files': {
             path: text(after[path]) if path in after else None
             for path in sorted({*before, *after})
@@ -116,7 +129,9 @@ def execute(case: Case, profile: str, program: Path, seed: int = 0) -> dict:
 
 def reference(case: Case, profile: str) -> list:
     """Every distinct outcome the reference gives. Cached, because the reference never changes."""
-    key = json.dumps([REF_SHA, profile, dataclasses.astuple(case), environment(0), 3])
+    # Without the field for most cases, so that adding it kept their results.
+    fields = [v for k, v in dataclasses.asdict(case).items() if k != 'log' or v]
+    key = json.dumps([REF_SHA, profile, fields, environment(0), 3])
     cached = CACHE / 'reference' / f'{hashlib.sha256(key.encode()).hexdigest()}.json'
     if cached.exists():
         return json.loads(cached.read_text())

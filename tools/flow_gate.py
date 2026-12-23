@@ -47,6 +47,37 @@ IMAGE = "cp a.py a.png"
 DEEP = "sed -i '1s/{/{\"deep\": '$(printf '[%.0s' $(seq 996))$(printf ']%.0s' $(seq 996))',/' b.json; git add ."
 
 
+# Lines that every kind of filter ignores, in files of every kind.
+MANY = (*START, f"""python3 - <<'E'
+import os
+text = '''x = '{AWS}' + '{AWS}'
+password = "$hunter2hunter2"
+password = "hunter2hunter2"
+y = '{GITHUB}'  # pragma: allowlist secret
+# pragma: allowlist nextline secret
+token = get_secret("abc")
+secret = get_secret("abc")  # pragma: allowlist secret
+secret = "12345678-1234-1234-1234-123456789abc"
+secret = "ABCDEFGHIJKLMNOP"
+api_key = "{{{{ template }}}}"
+'''
+os.makedirs('files/swagger')
+os.makedirs('swagger')
+for at in ('', 'files/'):
+    for name in ('many.py', 'many.txt', 'many.go', 'swagger/package-lock.json', 'package-lock.json', 'a.png'):
+        open(at + name, 'w').write(text)
+    open(at + 'many.ini', 'w').write('[a]\\npassword = hunter2hunter2\\nkey = {AWS}\\n    {GITHUB}\\n')
+    open(at + 'many.yaml', 'w').write('a: {AWS}\\npassword: $hunter2hunter2\\nb: [x, "{GITHUB}"]\\nc: !!binary QUtJQQ==\\n')
+    open(at + 'found.txt', 'w').write("x = '{GITHUB}'\\nok\\n")
+    open(at + 'e.py', 'w').close()
+    open(at + 'l.py', 'wb').write(b'caf\\xe9\\n')
+E""", 'git add .')
+INVALID = '$REF scan -n clean.py > b.json; ' + EDIT % (
+    "b['filters_used'].insert(1, {'path': 'detect_secrets.filters.heuristic.gone'})\n"
+    "b['filters_used'].append({'path': 'detect_secrets.filters.nope.gone'})")
+NO_FILTERS = '$REF scan -n clean.py > b.json; ' + EDIT % "b['filters_used'] = []"
+
+
 def scan(name: str, *args: str, setup=START, **kwargs) -> Case:
     return Case(f'scan/{name}', ('scan', *args), tree='empty', setup=setup, **kwargs)
 
@@ -106,6 +137,8 @@ CASES = [
          setup=(*START, r"printf 'caf\\351\\n' > l.py")),
     scan('allowlisted-previous-line', '-n', '--only-allowlisted', 'p.py',
          setup=(*START, f"printf '# pragma: allowlist nextline secret\\n%s\\n' \"x = '{GITHUB}'\" > p.py")),
+    scan('allowlisted-only-verified', '--only-verified', '--only-allowlisted', 'allowed.py', 'clean.py'),
+    scan('allowlisted-unverified', '--only-allowlisted', 'allowed.py', 'clean.py'),
     scan('allowlisted-crash', '-n', '--only-allowlisted', 'allowed.py', 'crash.yaml', setup=(*START, CRASH)),
     scan('allowlisted-bad-pattern', '-n', '--only-allowlisted', '--exclude-lines', '(', 'nope'),
     scan('string-bad-pattern', '-n', '--exclude-secrets', '(', '--string', 'hello'),
@@ -136,6 +169,66 @@ CASES = [
         ('cores-negative', ('-c', '-1', 'scan', '-n', '--all-files'), START),
         ('cores-negative-one-file', ('-c', '-1', 'scan', '-n', 'a.py'), START),
         ('cores-negative-allowlisted', ('-c', '-1', 'scan', '-n', '--only-allowlisted'), START),
+    )),
+    *(Case(f'log/{name}', args, tree='empty', setup=setup, unstable=True, log=log) for name, args, setup, log in (
+        ('clean', ('-vv', 'scan', '-n', 'clean.py'), START, ''),
+        ('level-one', ('-v', 'scan', '-n', 'many.py'), MANY, ''),
+        ('level-two', ('-vv', 'scan', '-n', 'many.py'), MANY, ''),
+        ('level-three', ('-vvv', 'scan', '-n', 'many.py'), MANY, ''),
+        ('second-look', ('-vv', 'scan', '-n', 'many.txt'), MANY, ''),
+        ('found-at-once', ('-vv', 'scan', '-n', 'found.txt'), MANY, ''),
+        ('yaml', ('-vv', 'scan', '-n', 'many.yaml'), MANY, ''),
+        ('ini', ('-vv', 'scan', '-n', 'many.ini'), MANY, ''),
+        ('empty-file', ('-vv', 'scan', '-n', 'e.py'), MANY, ''),
+        ('latin1', ('-vv', 'scan', '-n', 'l.py'), MANY, ''),
+        ('non-text', ('-v', 'scan', '-n', 'a.png'), MANY, ''),
+        ('two-reasons-file', ('-v', 'scan', '-n', 'swagger/package-lock.json'), MANY, ''),
+        ('missing-allowed', ('-v', '-C', 'gone', 'scan', '-n', 'a.py'), MANY, ''),
+        ('all', ('-vv', '-c', '1', 'scan', '-n', '--all-files', 'files'), MANY, 'files'),
+        ('all-parallel', ('-vv', 'scan', '-n', '--all-files', 'files'), MANY, 'lines'),
+        ('git', ('-vv', '-c', '1', 'scan', '-n'), MANY, 'files'),
+        ('root', ('-vv', '-c', '1', '-C', 'files', 'scan', '-n', '--all-files'), MANY, 'files'),
+        ('excludes', ('-vv', '-c', '1', 'scan', '-n', '--exclude-lines', 'hunter', '--exclude-files', 'ini$',
+                      '--exclude-secrets', '^A', '--all-files', 'files'), MANY, 'files'),
+        ('exclude-one', ('-v', 'scan', '-n', '--exclude-lines', 'hunter', '--exclude-secrets', '^A', 'many.py'), MANY, ''),
+        ('exclude-file', ('-v', 'scan', '-n', '--exclude-files', 'many', 'many.py'), MANY, ''),
+        ('no-filters', ('-vv', 'scan', '-n', *B, 'many.py'), (*MANY, NO_FILTERS), ''),
+        ('no-plugins', ('-vv', 'scan', '-n', *B, 'many.py', 'a.py'), (*BASE, MANY[4], EDIT % "b['plugins_used'] = []"), ''),
+        ('baseline-itself', ('-v', 'scan', '-n', *B, 'b.json'), BASE, ''),
+        ('invalid-filter', ('-v', 'scan', '-n', *B, 'many.py'), (*MANY, INVALID), ''),
+        ('invalid-filter-unused', ('-v', 'scan', '-n', *B, 'nope'), (*MANY, INVALID), ''),
+        ('invalid-filter-all', ('-v', '-c', '1', 'scan', '-n', *B, '--all-files', 'files'), (*MANY, INVALID), 'files'),
+        ('invalid-filter-string', ('-v', 'scan', '-n', *B, '--string', AWS), (*MANY, INVALID), ''),
+        ('invalid-filter-string-clean', ('-v', 'scan', '-n', *B, '--string', '-'), (*MANY, INVALID), ''),
+        ('invalid-filter-allowlisted', ('-v', 'scan', '-n', *B, '--only-allowlisted', 'clean.py', 'allowed.py',
+                                       'many.py', 'l.py', 'nope', 'a.py'), (*MANY, INVALID), ''),
+        ('allowlisted', ('-vv', 'scan', '-n', '--only-allowlisted', 'allowed.py', 'many.py', 'a.png'), MANY, ''),
+        ('allowlisted-all', ('-vv', '-c', '1', 'scan', '-n', '--only-allowlisted', '--all-files', 'files',
+                             '--exclude-files', 'e.py$'), MANY, 'files'),
+        ('string', ('-vv', 'scan', '-n', '--string', f'{AWS} {AWS} {GITHUB}'), START, ''),
+        ('string-allowlisted', ('-v', 'scan', '-n', '--string', f'{AWS} # pragma: allowlist secret'), START, ''),
+        ('string-only-verified', ('-v', 'scan', '--only-verified', '--string', GITHUB), START, ''),
+        ('only-verified', ('-v', 'scan', '--only-verified', 'sub/b.py'), START, ''),
+        ('no-repository', ('-v', 'scan', '-n', '.', 'a.py'), (*START, 'rm -rf .git'), ''),
+        ('no-repository-quiet', ('scan', '-n'), (*START, 'rm -rf .git'), ''),
+        ('no-repository-file', ('-v', 'scan', '-n', 'clean.py'), (*START, 'rm -rf .git'), ''),
+        ('no-repository-allowlisted', ('-v', 'scan', '-n', '--only-allowlisted'), (*START, 'rm -rf .git'), ''),
+        ('missing-root', ('-v', '-C', 'gone', 'scan', '-n', 'sub'), START, ''),
+        ('nothing-tracked', ('-v', 'scan', '-n'), ('git init -q .', 'echo > a.py'), ''),
+        ('redundant-disable', ('-v', 'scan', '-n', '--disable-filter', 'nope', 'clean.py'), START, ''),
+        ('list-plugins', ('-v', 'scan', '--list-all-plugins'), START, ''),
+        ('update', ('-v', '-c', '1', 'scan', '-n', *B), BASE, 'files'),
+        ('crash', ('-vv', 'scan', '-n', 'crash.yaml'), (*START, CRASH), ''),
+        ('audit-stats', ('-vvv', 'audit', '--stats', 'b.json'), BASE, ''),
+        ('audit-invalid-filter', ('-vvv', 'audit', '--report', 'b.json'), (*MANY, INVALID), ''),
+    )),
+    *(hook(f'log-{name}', *args, setup=setup, unstable=True) for name, args, setup in (
+        ('nothing', ('-n', '-v'), BASE),
+        ('many', ('-n', '-vv', 'many.py', './many.txt', 'nope', 'a.png', 'many.ini', 'many.py'), MANY),
+        ('known', ('-n', '-v', *B, 'a.py', 'sub/b.py'), BASE),
+        ('invalid-filter', ('-n', '-v', *B, 'a.py', 'clean.py'), (*MANY, INVALID, 'git commit -qm x')),
+        ('unread', ('-n', '-v', '--disable-filter', 'detect_secrets.filters.common.is_invalid_file', 'nope', 'sub', 'a.py'), BASE),
+        ('no-plugins', ('-n', '-v', *B, 'a.py', 'clean.py'), (*BASE, EDIT % "b['plugins_used'] = []")),
     )),
     hook('nothing', '-n'),
     hook('dot-slash', '-n', '--json', './a.py', './sub/b.py'),
