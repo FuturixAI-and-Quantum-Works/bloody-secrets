@@ -45,13 +45,17 @@ needs {
         return 0
     }
     if cores < 0 && files.len() != 1 { fail .Crash("ValueError: Number of processes must be at least 1") }
-    let Found { secrets: found, .. } = scan(p, Job { how: .Together, files, root: p.options.custom_root.clone(), cores: workers })?
+    let job = Job { how: .Together, files, root: p.options.custom_root.clone(), cores: workers }
+    let Found { secrets: found, .. } = scan(p, job)?
     if p.baseline is .Some(old) {
         found.merge(old.secrets)
         overwrite(old.filename, report(found, p.settings, false))?
     } else {
         std.sys.Stdio.write_out(report(found, p.settings, p.options.slim))?
     }
+    // Everything is written. Freeing thousands of file names one by one first would take longer than
+    // the report did.
+    std.sys.Process.exit(0)
     0
 }
 
