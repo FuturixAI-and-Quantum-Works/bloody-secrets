@@ -1,0 +1,149 @@
+/// Python strings that Blood's `str` can't hold directly.
+///
+/// A Python `str` may contain a lone surrogate, from JSON such as `"\ud800"` or from a file name
+/// that isn't UTF-8 (`os.fsdecode`). Here the surrogate `S` is stored as U+10FFFF followed by
+/// U+100000 + (S - 0xD800). Text that already looks like that keeps its meaning, because a real
+/// U+10FFFF is doubled when the character after it would make it ambiguous. All other text,
+/// including a single U+10FFFF, is stored as it is.
+namespace detect_secrets.pystr
+
+const MARK: u32 = 0x10ffff
+const FIRST: u32 = 0x100000
+
+/// Builds text in the form above.
+pub struct Text {
+    priv out: std.bytes.Bytes,
+    /// Whether `out` ends in a U+10FFFF that stands for itself and isn't doubled yet.
+    priv mark: bool = false,
+}
+
+/// Empty text.
+pub fn Text.new() -> Text { Text { out: std.bytes.Bytes.new() } }
+
+/// Forgets the text and keeps the memory.
+pub fn Text.clear(mut t: Text) {
+    t.out.clear()
+    t.mark = false
+}
+
+/// Adds one code point, which may be a surrogate.
+pub fn Text.push(mut t: Text, c: u32) {
+    let lone = c >= 0xd800 && c < 0xe000
+    if t.mark && (lone || c == MARK || (c >= FIRST && c < FIRST + 0x800)) { put(mut t.out, MARK) }
+    t.mark = c == MARK
+    if lone {
+        put(mut t.out, MARK)
+        put(mut t.out, FIRST + (c - 0xd800))
+    } else {
+        put(mut t.out, c)
+    }
+}
+
+fn put(mut out: std.bytes.Bytes, c: u32) {
+    let _ = out.push_scalar(c)
+}
+
+/// Adds valid UTF-8 that holds no surrogates.
+pub fn Text.push_plain(mut t: Text, s: [u8]) {
+    if s.len() == 0 { return }
+    if !t.mark && !has_mark(s) {
+        t.out.push_bytes(s)
+        return
+    }
+    let at: u64 = 0
+    while at < s.len() {
+        let d = decode(s, at)
+        t.push(d.c)
+        at += d.len
+    }
+}
+
+/// The text so far.
+pub fn Text.to_str(t: Text) -> str { std.text.from_utf8_lossy(t.out) }
+
+/// Whether `s` contains U+10FFFF, so whether any of this module's work is needed.
+pub fn has_mark(s: [u8]) -> bool {
+    std.bytes.find(s, 0, s.len(), b"\xf4\x8f\xbf\xbf") < s.len()
+}
+
+/// A code point and how many bytes it takes.
+@derive(Copy, Eq, Show)
+pub struct Unit {
+    pub c: u32,
+    pub len: u64,
+}
+
+/// The code point at `at` of stored text, surrogates included.
+pub fn unit(s: [u8], at: u64) -> Unit {
+    let first = decode(s, at)
+    if first.c != MARK || at + first.len >= s.len() { return first }
+    let next = decode(s, at + first.len)
+    if next.c == MARK { return Unit { c: MARK, len: 8 } }
+    if next.c >= FIRST && next.c < FIRST + 0x800 { return Unit { c: next.c - FIRST + 0xd800, len: 8 } }
+    first
+}
+
+/// The code point at `at` of valid UTF-8.
+pub fn decode(s: [u8], at: u64) -> Unit {
+    let a = s[at].to_u32()
+    if a < 0x80 { return Unit { c: a, len: 1 } }
+    let b = s[at + 1].to_u32() & 0x3f
+    if a < 0xe0 { return Unit { c: ((a & 0x1f) << 6) | b, len: 2 } }
+    let c = s[at + 2].to_u32() & 0x3f
+    if a < 0xf0 { return Unit { c: ((a & 0x0f) << 12) | (b << 6) | c, len: 3 } }
+    let d = s[at + 3].to_u32() & 0x3f
+    Unit { c: ((a & 0x07) << 18) | (b << 12) | (c << 6) | d, len: 4 }
+}
+
+/// Python's order of two strings: by code point.
+pub fn cmp(a: [u8], b: [u8]) -> Ordering {
+    // UTF-8 sorts like code points, so only stored surrogates need more care.
+    if !has_mark(a) && !has_mark(b) { return std.bytes.cmp(a, b) }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let x = unit(a, i)
+        let y = unit(b, j)
+        if x.c != y.c { return x.c.cmp(y.c) }
+        i += x.len
+        j += y.len
+    }
+    (a.len() - i).cmp(b.len() - j)
+}
+
+/// `os.fsdecode`: bytes that aren't UTF-8 become surrogates U+DC80 to U+DCFF.
+pub fn from_os(name: [u8]) -> str {
+    if std.bytes.is_valid_utf8(name) && !has_mark(name) { return std.text.from_utf8_lossy(name) }
+    let t = Text.new()
+    let at: u64 = 0
+    while at < name.len() {
+        let d = try std.bytes.decode_utf8_at(name, at)
+        if d is .Ok(ok) {
+            t.push(ok.c)
+            at += ok.len
+        } else {
+            t.push(0xdc00 + name[at].to_u32())
+            at += 1
+        }
+    }
+    t.to_str()
+}
+
+/// `os.fsencode`, or `.None` where Python raises `UnicodeEncodeError`.
+pub fn to_os(name: str) -> Option<Vec<u8>> {
+    let s: [u8] = name
+    if !has_mark(s) { return .Some(std.bytes.of_str(name)) }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let at: u64 = 0
+    while at < s.len() {
+        let u = unit(s, at)
+        if u.c >= 0xd800 && u.c < 0xe000 {
+            if u.c < 0xdc80 || u.c > 0xdcff { return .None }
+            out.push_byte((u.c - 0xdc00).to_u8())
+        } else {
+            put(mut out, u.c)
+        }
+        at += u.len
+    }
+    .Some(out.into_vec())
+}
