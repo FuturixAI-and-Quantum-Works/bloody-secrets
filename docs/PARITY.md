@@ -131,6 +131,7 @@ Each of these was measured, not guessed.
 - The port sends its requests with `curl`. `User-Agent`, header order and `CONNECT` headers differ, and
   without a CA variable it trusts the system's certificates, not certifi's.
 - `curl` runs under `/bin/sh`, which stops it when the program ends, even by `kill -9`.
+- Cookies follow Python 3.12.3 with Ubuntu's fix for CVE-2026-124249, which changed what deletes them.
 - After a crash in a scan of several files, the original's worker may still start on the next file before it
   is stopped. So its requests and `-v` lines for that file come and go; the port makes none.
 

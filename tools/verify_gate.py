@@ -25,6 +25,8 @@ names, the headers of the `CONNECT` request other than its login, and how many c
 import argparse
 import difflib
 import gzip
+import http.cookiejar
+import inspect
 import json
 import multiprocessing
 import os
@@ -718,6 +720,9 @@ def main() -> int:
     parser.add_argument('--show', type=int, default=5)
     args = parser.parse_args()
     check_reference()
+    if 'set_ok' not in inspect.getsource(http.cookiejar.CookieJar._cookie_from_cookie_tuple):
+        # Before CVE-2026-124249 was fixed, a server could delete the cookies of others.
+        sys.exit('this Python lacks a security update that changes how it treats cookies: sudo apt-get install python3.12')
     verify_jail.self_test()
     make_certificates(CERTIFICATES)
     if args.programs:
