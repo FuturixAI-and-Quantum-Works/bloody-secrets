@@ -1,11 +1,13 @@
 """Random trees, files and command lines for `fuzz.py`.
 
 A case is JSON: `{"profile": ..., "steps": [...]}`. Text stands for bytes as in Python's `surrogateescape`,
-and `{cwd}` in an argument or a link for the tree's own path. Steps:
+and `{cwd}` in an argument or a link for the tree's own path, `{samples}` for `python_samples`. With `"guarded"`,
+some `GIT_` variables are set. Steps:
 
     ["write", PATH, TEXT]   ["mkdir", PATH]   ["link", PATH, TARGET]   ["rm", PATH]   ["chmod", PATH, MODE]
     ["prepend", PATH, TEXT]
     ["git", ARG...]   ["copy", PATH]    a folder of the reference repository
+    ["home", NAME, TEXT]   a file in the home directory   ["index", HOW, AT]   damages git's index
     ["make", PATH, ARGS]            PATH becomes what the reference prints
     ["edit", PATH, [[OP, ...]...]]  changes a baseline, see `edit`
     ["run", PROGRAM, ARGS, STDIN, SAVE]   the compared runs; SAVE is null or where to put stdout
@@ -39,6 +41,30 @@ def as_text(data: bytes) -> str:
 
 
 # Text from regular expressions
+
+# From `python_samples`: plugins and filters that end well and don't print. Some remember what they saw, so the
+# order of the files matters to them.
+PLUGIN_FILES = ('simple', 'simple', 'several', 'lines', 'verified', 'twice', 'oddsecret', 'samename', 'sametype', 'static', 'inherits')
+FILTER_NAMES = (
+    'by_file by_line by_line_file by_context by_line_context by_secret by_secret_line by_secret_plugin by_secret_context by_all '
+    'with_default with_rest no_arguments unknown_argument returns_text stateful small is_line_allowlisted is_sequential_string'
+).split()
+ODD_FILTERS = ('type_error', 'os_error', 'value_error', 'missing', 'Callable', 'instance', 'constant')
+OWN_PLUGIN = '''import re
+from detect_secrets.plugins.base import RegexBasedDetector
+
+
+class HippoDetector(RegexBasedDetector):
+    secret_type = 'Hippo'
+    denylist = (re.compile(r'(?:hippo|pass|key)\\w*'),)
+'''
+OWN_FILTER = 'def drop(secret, line="", plugin=None):\n    return len(secret) % 3 == 0\n'
+GIT_CONFIGS = (
+    '[user]\n\tname = Zo\u00eb\n', '[core]\n\tautocrlf = input\n', '[core]\n\tquotePath = false\n', '[core]\n\tquotepath=off\n[alias]\n\tst = status # x\n',
+    '[core]\n\tprecomposeUnicode = true\n\tignoreCase = true\n', '[index]\n\tversion = 4\n', '[feature]\n\tmanyFiles = true\n', '[init]\n\tdefaultBranch = main\n',
+    '[safe]\n\tdirectory = *\n', '; nothing\n', '[core\n', '[include]\n\tpath = other\n', '[core]\n\tbare = false\n', '[column]\n\tui = always\n',
+)
+
 
 PIECES = (
     'api', 'key', 'auth', 'service', 'account', 'db', 'database', 'priv', 'private', 'client', 'pass', 'password', 'passwd', 'pwd', 'secret',
@@ -150,6 +176,9 @@ class Maker:
         self.paths = []         # files that hold text
         self.folders = ['.']
         self.used = []          # secrets, to build patterns and word lists from
+        self.custom = self.maybe(.35)
+        # The original's worker processes share nothing, so what a plugin remembers depends on their number.
+        self.parallel = self.maybe(.1)
 
     def maybe(self, chance: float) -> bool:
         return self.rng.random() < chance
@@ -399,7 +428,51 @@ class Maker:
             steps.append(['chmod', rng.choice(self.paths), rng.choice((0, 0o755))])
         if repository and self.maybe(.93):
             steps.append(['git', 'add', rng.choice(('-A', '-A', '-A', '-A', self.folders[-1]))])
+        if self.custom:
+            steps += [['write', 'plugin.py', OWN_PLUGIN], ['write', 'filter.py', OWN_FILTER]]
+        if repository and self.maybe(.35):
+            steps += [step for _ in range(rng.choice((1, 1, 2, 3))) for step in self.git()]
         return steps
+
+    def git(self) -> list:
+        """Steps that leave a repository in some less usual state."""
+        rng = self.rng
+        path, folder = rng.choice(self.paths), rng.choice(self.folders)
+        other = os.path.normpath(os.path.join(folder, 'moved' + os.path.splitext(path)[1]))
+        commit = ['git', 'commit', '-qm', 'x']
+        config = rng.choice(GIT_CONFIGS)
+        return rng.choice((
+            [commit], [commit], [commit, ['git', 'checkout', '-q', '--detach']], [commit, ['git', 'pack-refs', '--all']],
+            [['git', 'rm', '-q', '-f', '--cached', path]], [commit, ['git', 'mv', path, other]], [commit, ['rm', path]],
+            [['git', 'rm', '-q', '-f', '--cached', path], ['git', 'add', '-N', path]],
+            [['git', 'update-index', rng.choice(('--assume-unchanged', '--skip-worktree', '--chmod=+x', '--force-remove')), path]],
+            [['git', 'update-index', '--index-version', rng.choice('234')]], [['git', 'update-index', rng.choice(('--split-index', '--untracked-cache'))]],
+            [['home', '.gitconfig', config]], [['home', '.gitconfig', config], ['git', 'add', '-A']],
+            [['git', 'config', *rng.choice((
+                ('core.quotePath', 'false'), ('core.bare', 'true'), ('core.worktree', '..'), ('core.ignoreCase', 'true'), ('core.sparseCheckout', 'true'),
+                ('extensions.nonsense', 'x'), ('core.repositoryFormatVersion', '1'), ('user.name', 'y'), ('index.version', '4'), ('core.splitIndex', 'true')))]],
+            [commit, ['git', 'worktree', 'add', '-q', 'tree']], [['git', 'init', '-q', folder], ['git', '-C', folder, *commit[1:], '--allow-empty'], ['git', 'add', '-A']],
+            [['git', 'init', '-q', '--separate-git-dir', '.elsewhere', '.']], [['write', folder + '/.git', 'gitdir: nowhere\n']],
+            [commit, ['git', 'checkout', '-qb', 'b'], ['prepend', path, 'b\n'], ['git', *commit[1:], '-a'], ['git', 'checkout', '-q', '-'], ['prepend', path, 'c\n'],
+             ['git', *commit[1:], '-a'], ['git', 'merge', '-q', 'b']],
+            [['index', rng.choice(('cut', 'flip', 'flip', 'empty')), rng.randrange(100000)]], [['write', '.git/HEAD', rng.choice(('ref: refs/heads/x\n', 'x', ''))]],
+            [['rm', '.git/index']], [['write', '.git/info/exclude', '*.py\n'], ['git', 'add', '-A']],
+        ))
+
+    def custom_options(self) -> list:
+        rng, out = self.rng, []
+        for name in rng.sample(PLUGIN_FILES, rng.choice((0, 1, 1, 1, 2))):
+            out.append(self.option(rng.choice(('-p', '--plugin')), f'{{samples}}/{name}.py'))
+        for _ in range(rng.choice((0, 1, 1, 2)) if out else rng.choice((1, 1, 2, 3))):
+            name = rng.choice(FILTER_NAMES if self.maybe(.95) else ODD_FILTERS)
+            out.append(self.option(rng.choice(('-f', '--filter')), rng.choice((f'{{samples}}/acme_filters.py::{name}', f'acme_filters.{name}'))))
+        if self.maybe(.2):
+            out.append(self.option('-p', 'plugin.py'))
+        if self.maybe(.15):
+            out.append(self.option('-f', 'filter.py::drop'))
+        if self.maybe(.03):
+            out.append(rng.choice((['-p', 'nope.py'], ['-p', '.'], ['-f', 'nope.py::x'], ['-f', 'nodot'], ['-f', 'acme_filters.nope'], ['-f', FILTERS + 'heuristic.is_lock_file'])))
+        return out
 
     def file(self) -> list:
         name = os.path.normpath(os.path.join(self.rng.choice(self.folders), self.name()))
@@ -472,6 +545,8 @@ class Maker:
         ):
             if self.maybe(chance):
                 out.append(make())
+        if self.custom and self.maybe(.6):
+            out += self.custom_options()
         return out
 
     def scan_options(self) -> list:
@@ -505,7 +580,9 @@ class Maker:
         rng, out = self.rng, []
         if root and self.maybe(.1):
             out += ['-C', rng.choice((*self.folders, *self.folders, '{cwd}', 'sub/..', 'missing', './' + self.folders[-1]))]
-        if self.maybe(.1):
+        if self.custom and not self.parallel:
+            out += ['-c', '1']
+        elif self.maybe(.1):
             cores = rng.choice(('1', '1', '2', '4', '0', '-1'))
             out += rng.choice((['-c', cores], [f'-c{cores}'], [f'--cores={cores}'], ['--cores', cores]))
         if self.maybe(.2):
@@ -521,10 +598,12 @@ class Maker:
         if options and self.maybe(.04):
             options.append(list(self.rng.choice(options)))
         words = [w for option in options for w in option]
+        # Then the findings are verified, which fails without a network.
+        silent = ['-n'] if self.maybe(.94) else self.rng.choice(([], [], ['--only-verified']))
         # After `--base64-limit` and the like, a path is safe only because each has its value already.
         if self.maybe(.04):
-            return ['-n', *words, '--', *paths]
-        return ['-n', *paths, *words] if self.maybe(.3) else ['-n', *words, *paths]
+            return [*silent, *words, '--', *paths]
+        return [*silent, *paths, *words] if self.maybe(.3) else [*silent, *words, *paths]
 
     def scan(self, baseline: str = '') -> list:
         options = self.shared_options() + self.scan_options()
@@ -538,7 +617,8 @@ class Maker:
             options.append(['--json'])
         if baseline:
             options.append(self.option('--baseline', baseline))
-        return [*self.before(root=self.maybe(.05)), *self.shuffled(options, self.some_paths(6))]
+        before = [w for w in self.before(root=self.maybe(.05)) if not self.custom or w not in ('-c', '1')]
+        return [*before, *self.shuffled(options, self.some_paths(6))]
 
     def string(self) -> tuple:
         rng = self.rng
@@ -569,6 +649,7 @@ class Maker:
         rng = self.rng
         some = lambda: rng.randrange(1000)  # noqa: E731
         out = []
+        often = .3 if self.custom else .06
         for chance, make in (
             (.5, lambda: ['label', some(), rng.choice((True, False, None)), rng.choice((2, 3, 10))]),
             (.2, lambda: ['verified', some(), rng.choice((True, False))]),
@@ -581,11 +662,14 @@ class Maker:
             (.2, lambda: ['drop-plugin', some()]),
             (.1, lambda: ['limit', rng.choice((0, 2, 3.5, 4.5, 8))]),
             (.1, lambda: ['drop-filter', some()]),
-            (.06, lambda: ['add', 'plugins_used', rng.choice((
+            (often, lambda: ['add', 'plugins_used', rng.choice((
                 {'name': 'NopeDetector'}, {'name': 'HippoDetector', 'path': 'file://plugin.py'}, {'name': 'AWSKeyDetector', 'limit': 3}, {'name': 'HexHighEntropyString'}, {'name': 'Base64HighEntropyString', 'limit': 9},
+                {'name': 'HippoDetector', 'path': 'file://{samples}/simple.py'}, {'name': 'Ant', 'size': 4, 'path': 'file://{samples}/several.py'},
+                {'name': 'Ant', 'sise': 4, 'path': 'file://{samples}/several.py'}, {'name': 'X', 'path': 'file://{samples}/simple.py'},
                 {'name': 'KeywordDetector', 'keyword_exclude': '(?i)token'}, {'name': 'KeywordDetector', 'keyword_exclude': ''}, {'limit': 3}))]),
-            (.06, lambda: ['add', 'filters_used', rng.choice((
-                {'path': FILTERS + 'heuristic.gone'}, {'path': 'file://filter.py::gone'}, {'path': 'somewhere.gone'}, {'path': FILTERS + 'regex.should_exclude_line', 'pattern': ['x', 'pass']}, {'path': 'nothing'},
+            (often, lambda: ['add', 'filters_used', rng.choice((
+                {'path': FILTERS + 'heuristic.gone'}, {'path': 'file://filter.py::gone'}, {'path': 'file://filter.py::drop'}, {'path': 'acme_filters.by_secret', 'limit': 3},
+                {'path': 'file://{samples}/acme_filters.py::by_line'}, {'path': 'somewhere.gone'}, {'path': FILTERS + 'regex.should_exclude_line', 'pattern': ['x', 'pass']}, {'path': 'nothing'},
                 {'path': FILTERS + 'regex.should_exclude_secret', 'pattern': 'ab'}, {'path': FILTERS + 'regex.should_exclude_file'},
                 {'path': FILTERS + 'common.is_baseline_file', 'filename': self.paths[0]}, {'path': FILTERS + 'gibberish.should_exclude_secret', 'limit': 3.7}))]),
             (.05, lambda: ['set', 'version', rng.choice(('1.0.3', '1.1.0', '1.4.0', '1.5.1', '2.0.0'))]),
@@ -613,15 +697,15 @@ class Maker:
             runs = [['run', HOOK, self.hook(), '', None]]
         elif kind < .82:
             # A baseline the original made, perhaps edited.
-            made = ['scan', '-n', *(['--slim'] if self.maybe(.1) else []), *(['--all-files'] if self.maybe(.6) else []),
-                    *(w for option in (self.shared_options() if self.maybe(.4) else []) for w in option)]
+            made = [*(['-c', '1'] if self.custom else []), 'scan', '-n', *(['--slim'] if self.maybe(.1) else []), *(['--all-files'] if self.maybe(.6) else []),
+                    *(w for option in (self.shared_options() if self.maybe(.7 if self.custom else .4) else []) for w in option)]
             runs = [['make', save, made]]
             if self.maybe(.6):
                 runs.append(['edit', save, self.edits()])
             other = ''
             if self.maybe(.3):
                 other = 'c.json'
-                runs += [*(self.change() if self.maybe(.5) else []), ['make', other, ['scan', '-n', '--all-files']]]
+                runs += [*(self.change() if self.maybe(.5) else []), ['make', other, ['-c', '1', 'scan', '-n', '--all-files', *(w for option in (self.custom_options() if self.custom else []) for w in option)]]]
             if self.maybe(.5):
                 runs += self.change()
             runs.append(['git', 'add', '-A'])
@@ -633,7 +717,8 @@ class Maker:
             else:
                 runs.append(['run', MAIN, *self.audit(save, other), None])
         else:
-            runs = [['run', MAIN, [*(['-c', '1'] if self.maybe(.1) else []), 'scan', '-n', *(['--all-files'] if self.maybe(.5) else [])], '', save],
+            runs = [['run', MAIN, [*(['-c', '1'] if self.custom or self.maybe(.1) else []), 'scan', '-n', *(['--all-files'] if self.maybe(.5) else []),
+                                  *(w for option in (self.custom_options() if self.custom else []) for w in option)], '', save],
                     ['git', 'add', '-A']]
             for _ in range(rng.randrange(2, 7)):
                 choice = rng.random()
@@ -652,7 +737,7 @@ class Maker:
             steps.append(['write', 'words.txt', '\n'.join(rng.sample(words, min(len(words), rng.randrange(8)))) + '\n'])
         if any('model.json' in w for w in every):
             steps.append(['write', 'model.json', self.model()])
-        return {'profile': self.profile, 'steps': steps + runs}
+        return {'profile': self.profile, 'steps': steps + runs, 'guarded': self.maybe(.1)}
 
     def model(self) -> str:
         try:
