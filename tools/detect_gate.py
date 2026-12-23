@@ -4,8 +4,8 @@
 Run with the reference interpreter: .venv-extras/bin/python tools/detect_gate.py [--quick] [--seed N] [--jobs N]
 Lines come from the reference repository, Django, upstream's tests and seeded mutations. Each line goes
 through `plugin.analyze_line` for every plugin, and `KeywordDetector` for every kind of file. Both the
-fast scan and the scan without the first pass must give the same secrets, and so must the
-reference's regexes on Blood's PCRE engine.
+fast scan and the scan without the first pass must give the same secrets, whether lines touch in memory
+or lie in the text of a whole file, and so must the reference's regexes on Blood's PCRE engine.
 """
 import argparse
 import ast
@@ -161,11 +161,39 @@ def check_lines(pool, folder, title, lines, options=(4.5, 3.0, ''), eager=False,
         for kind, expect in zip(KINDS, want):
             name = f'{title}, {mode}, {kind}'
             ok &= compare(name, lines, expect, hits_dict(probe(mode, *options, kind, path), name))
+    if not eager:
+        ok &= check_file(folder, title, lines, options, want)
     total = sum(len(s) for kind in want for s in kind.values())
     print(f'{"ok  " if ok else "FAIL"} {title}: {len(lines)} lines x {len(KINDS)} kinds, {total} secrets in the reference')
     for (_, plugin), secrets in want[0].items():
         COVERED[plugin] += len(secrets)
     return ok
+
+
+def check_file(folder, title, lines, options, want):
+    """The same lines as one file, with trailing space for `Lines.adopt` to leave out."""
+    kept = [n for n, line in enumerate(lines) if '\n' not in line]
+    number = {n: i for i, n in enumerate(kept)}
+    path, ok = folder / 'file.txt', True
+    ends = ['\n', '\n', '\n', ' \n', '\t \n', '\r\n', '\u00a0\n', '\u3000\x1f\n', ' ' * 70 + '\n']
+    path.write_bytes(''.join(lines[n] + ends[n * 7 % len(ends)] for n in kept).encode())
+    for kind, expect in zip(KINDS, want):
+        name = f'{title}, adopt, {kind}'
+        expect = {(number[n], p): s for (n, p), s in expect.items() if n in number}
+        ok &= compare(name, [lines[n] for n in kept], expect, hits_dict(probe('adopt', *options, kind, path), name))
+    return ok
+
+
+def split_lines(rng, lines, count):
+    """Consecutive pieces of lines, so that what a rule needs lies across a boundary or right beside one."""
+    out = []
+    while len(out) < count:
+        text = rng.choice(lines)[:300]
+        while text:
+            size = rng.choice([1, 2, 3, 5, 10, 20, 40, 300])
+            out.append(text[:size].rstrip())
+            text = text[size:]
+    return out
 
 
 def hits_dict(output, name):
@@ -554,6 +582,7 @@ def main() -> int:
         changed = mutations(rng, corpus + payloads, args.mutations or (20_000 if args.quick else 300_000))
         ok &= check_lines(pool, folder, f'mutations, seed {args.seed}', changed)
         few = payloads + changed[:20_000]
+        ok &= check_lines(pool, folder, 'lines cut in pieces', split_lines(rng, few, 60_000 if args.quick else 400_000))
         ok &= check_regexes(pool, folder, few)
         ok &= check_lines(pool, folder, 'eager search', few, eager=True)
         for options in ((0.0, 0.0, ''), (3.0, 2.0, 'test|K\\d'), (1.5, 4.4, ''), (6.0, 4.5, ''), (8.0, 8.0, '')):
