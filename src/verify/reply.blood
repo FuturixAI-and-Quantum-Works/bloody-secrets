@@ -46,7 +46,7 @@ fn Reply.check_framing(r: Reply) fails { Stop } {
         if value == "chunked" { plain = true }
     }
     if mentioned && !plain { fail not_ported("a server sent a Transfer-Encoding that curl and Python read differently") }
-    if plain && (r.status == 204 || r.status == 304) { fail not_ported("a server sent a chunked reply that can't have a body") }
+    if plain && (r.status < 200 || r.status == 204 || r.status == 304) { fail not_ported("a server sent a chunked reply that can't have a body") }
 }
 
 /// `read_chunked`. curl passes the chunks on as they are, but stops where they break its rules, which are

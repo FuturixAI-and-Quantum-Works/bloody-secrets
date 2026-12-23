@@ -168,9 +168,8 @@ The port reports each of these. It never passes them off as "no secrets", except
 - User patterns with `\N{...}`, repeat counts above 65,535 or a few unusual back references and
   conditions.
 - Custom plugins: secrets with fields of unusual types, and file names that aren't UTF-8.
-- Server replies too malformed for `curl`, and a few unusual redirects and encodings, while verifying.
-- **Not reported:** `curl` refuses status lines such as `HTTP/1.9 200` that Python accepts. The secret
-  then counts as unverified.
+- Server replies too malformed for `curl`, such as the status line `HTTP/1.9 200`, and a few unusual
+  redirects and encodings, while verifying.
 - **Not reported:** a `git` on `PATH` that is executable but can't run, for example because a library is
   missing. The original crashes there.
 - **Not reported:** custom code that changes `context.lines` or the settings during a scan. The port's own

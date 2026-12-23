@@ -36,6 +36,8 @@ fn send(w: Wire, ca: str, ca_folder: bool) -> Option<Reply> needs { std.sys.Proc
     if code == 2 || code == 4 || code == 26 || code == 27 || code == 43 || code == 48 {
         fail .NotPorted("curl failed with exit status $code; pass --no-verify to do without verification")
     }
+    // Python takes status lines like `HTTP/1.9 200`, and curl doesn't show what it refused.
+    if code == 1 && head.is_empty() { fail not_ported("a server's reply starts in a way that curl doesn't accept") }
     if code == 8 { fail not_ported("a server's reply is too malformed for curl; pass --no-verify to do without verification") }
     if code == 56 && head.len() > MAX_HEAD { fail not_ported("a server's reply has a head too large for curl") }
     parse_reply(head, move body, code)?
@@ -166,7 +168,11 @@ fn parse_reply(head: [u8], move body: std.bytes.Bytes, code: u8) -> Option<Reply
             }
             if first {
                 first = false
-                let .Some(given) = status_of(line) else { return .None }
+                let .Some(given) = status_of(line) else {
+                    // Python also takes tabs, and numbers like `0200`.
+                    if line.starts_with("HTTP/1.") { fail not_ported("a server sent a malformed status line") }
+                    return .None
+                }
                 status = given
                 continue
             }
@@ -193,12 +199,12 @@ fn parse_reply(head: [u8], move body: std.bytes.Bytes, code: u8) -> Option<Reply
             fail .NotPorted("curl failed with exit status $code during a server's reply; pass --no-verify to do without verification")
         }
         let reply = Reply { status, headers, body: move body.into_vec(), whole: code == 0 }
+        reply.check_framing()?
         if status < 200 {
             reply.body = []
             reply.whole = true
             return .Some(reply)
         }
-        reply.check_framing()?
         let .Some(length) = reply.length()? else { return .None }
         if !closed { reply.whole = length == 0 }
         if reply.is_chunked() { reply.join_chunks()? }
