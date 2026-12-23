@@ -86,10 +86,26 @@ def install_fakes():
     def only_first(secret, line, plugin):
         return type(plugin) is Second and 'ONLYFIRST' in line
 
+    def too_slow(secret):
+        # The engine gives up on this one. The original has no such limit.
+        if secret == 'S55':
+            raise RecursionError('STEPS')
+
+    def exclude_file(filename):
+        raise re.error('broken file pattern')
+
+    def exclude_line(line):
+        raise re.error('broken line pattern')
+
+    def exclude_secret(secret):
+        raise re.error('broken secret pattern')
+
     def skip_file(filename):
         return 'skipfile' in filename
 
     def is_invalid_file(filename):
+        # The first filter for every file, so this knows which file a failure belongs to.
+        state.current = filename
         return not os.path.isfile(filename)
 
     def wrap(text, how):
@@ -118,14 +134,16 @@ def install_fakes():
     ]
     transformers.get_transformers = lambda: fakes
     plugins = [First(), Second()]
-    state = SimpleNamespace(allowlist=True, invalid=True)
+    state = SimpleNamespace(allowlist=True, invalid=True, broken=(), current='')
 
     def get_filters():
-        out = [skip_file, skip_line, skip_secret, only_first]
-        if state.invalid:
-            out.append(is_invalid_file)
-        if state.allowlist:
-            out.append(is_line_allowlisted)
+        out = [is_invalid_file] if state.invalid else []
+        out += [skip_file, skip_line, skip_secret, only_first]
+        patterns = {'file': exclude_file, 'line': exclude_line, 'secret': exclude_secret}
+        line_filters = [is_line_allowlisted] if state.allowlist else []
+        # Only the order within a pass matters. A line's secrets come in random order, so a broken
+        # pattern for them must fail before `too_slow`, which fails on some.
+        out += line_filters + [patterns[name] for name in state.broken] + [too_slow]
         for function in out:
             code = function.__code__
             function.injectable_variables = set(code.co_varnames[:code.co_argcount])
@@ -151,7 +169,8 @@ def install_fakes():
 def reference(state, mode: str, root: str, files):
     """Rows as the probe prints them. The pool is replaced by a loop, with the pool's own rules."""
     from detect_secrets.core import scan, secrets_collection
-    state.allowlist, state.invalid = True, mode != 'custom'
+    mode, *state.broken = mode.split('+')
+    state.allowlist, state.invalid, state.current = True, mode != 'custom', None
     if mode == 'string':
         return [('', s) for s in scan.scan_line(files[0])]
     if mode == 'hook':
@@ -202,13 +221,23 @@ WORDS = [
 ]
 SWITCHES = ['', '', '', 'INI', 'YAML', 'HEAD', 'INI NONE', 'YAML NONE', 'HEAD NONE', 'INI MORE', 'YAML MORE', 'HEAD MORE',
             'INI YAML', 'HEAD YAML', 'YAML K1LONE', 'YAML K1LONE SKIPLINE', 'YAML LONE K2', 'YAML LONE9 K19',
-            'BOOM SKIPLINE', '\nNEXT\nBOOM\n', '\nALLOW SLOWLY\n', '\nBOOM SKIPLINE\nS1 K1\n']
+            'BOOM SKIPLINE', '\nNEXT\nBOOM\n', '\nALLOW SLOWLY\n', '\nBOOM SKIPLINE\nS1 K1\n', '\nSKIPLINE S55 ', '\nS55 ALLOW\n']
 FAILURES = ['RAISE', 'ENDLESS', 'CANNOT', 'YAML K9LONE', 'INI RAISE', 'BOOM', 'SLOWLY', '\nBOOM SKIPLINE\nSLOWLY', 'YAML BOOM', 'ALLOW BOOM',
-            'ALLOW SLOWLY']
+            'ALLOW SLOWLY', 'S55 ', 'S55 BOOM', 'SKIPLINE S55\nK1LONE BOOM']
 NAMES = ['a.py', 'b.yaml', 'c.txt', 'd', 'e.go', 'skipfile.py', 'sub/f.txt', 'back\\slash.txt', 'sub/g.yaml', 'link.txt']
 
 
 ODD = ['./b.yaml', './/d', '.\\a.py', 'sub\\f.txt', 'sub\\..\\d', 'sub/../back\\slash.txt', './sub/./g.yaml', '../top/c.txt']
+
+
+# What an exception's text turns into: the kind of failure, and part of the message.
+REASONS = {
+    'utf-8': ('crash', 'UnicodeEncodeError: '), 'not enough': ('crash', 'ValueError: not enough'),
+    'RAISE': ('crash', 'Exception: '), 'ENDLESS': ('unsupported', 'never finishes'), 'CANNOT': ('unsupported', 'original_key'),
+    'BOOM': ('crash', 'RecursionError: BOOM'), 'SLOWLY': ('unsupported', 'keyword_exclude'),
+    'STEPS': ('unsupported', 'too many steps on this text'), 'broken file': ('crash', 're.error: broken file'),
+    'broken line': ('crash', 're.error: broken line'), 'broken secret': ('crash', 're.error: broken secret'),
+}
 
 
 def random_file(rng: random.Random) -> bytes:
@@ -253,23 +282,28 @@ def check_flow(probe: Path, rounds: int, rng: random.Random) -> bool:
             if mode != 'custom' or len(files) > 1:
                 # Nobody writes to it, so opening it the wrong way hangs. The original hangs with `-C`.
                 files += ['pipe.txt'] if mode != 'string' and rng.random() < 0.2 else []
+            full = mode
+            if rng.random() < 0.3:
+                full = '+'.join([mode, *sorted(rng.sample(['file', 'line', 'secret'], rng.choice([1, 1, 2])))])
             os.chdir(base / cwd)
             try:
-                want = reference(state, mode, root, files)
-            except (ValueError, RecursionError) as error:
+                want = reference(state, full, root, files)
+            except (ValueError, RecursionError, re.error) as error:
                 want = str(error)
             answers = set()
             for cores in ('1', '3', '8'):
-                run = subprocess.run([probe, 'scan', mode, cores, root, *files], capture_output=True, timeout=20)
+                run = subprocess.run([probe, 'scan', full, cores, root, *files], capture_output=True, timeout=20)
                 counts[mode] += 1
                 answers.add((run.returncode, run.stdout, run.stderr))
                 if isinstance(want, str):
                     counts['crashes'] += 1
-                    counts[want.split(' ')[0]] += 1
+                    counts[next(key for key in REASONS if key in want)] += 1
                     got = run.stderr
-                    kind = b'unsupported: ' if want in ('ENDLESS', 'CANNOT', 'SLOWLY') else b'crash: '
-                    same = run.returncode == 1 and got.startswith(kind) and not run.stdout
-                    same = same and got.count(b'\n') == 1 and (kind != b'crash: ' or b': ' in got[7:])
+                    kind, reason = next(value for key, value in REASONS.items() if key in want)
+                    # In string mode, and with `-C` and one file, no filter told the name.
+                    name = os.fsencode(state.current) if state.current else b''
+                    same = run.returncode == 1 and not run.stdout and got.count(b'\n') == 1
+                    same = same and got.startswith(f'{kind}: '.encode() + name) and reason.encode() in got
                 else:
                     got = rows_of(run.stdout)
                     if mode == 'allowlisted':
@@ -292,7 +326,7 @@ def check_flow(probe: Path, rounds: int, rng: random.Random) -> bool:
                 if not same or len(answers) > 1:
                     bad += 1
                     if bad <= 3:
-                        print(f'FAIL {base} cwd={cwd} root={root!r} {mode} {files} cores={cores}')
+                        print(f'FAIL {base} cwd={cwd} root={root!r} {full} {files} cores={cores}')
                         print('   status', run.returncode, run.stderr[:200])
                         if isinstance(want, str):
                             print('   want', want, 'got', got)

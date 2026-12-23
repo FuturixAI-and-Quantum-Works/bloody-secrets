@@ -10,7 +10,8 @@ namespace detect_secrets.engine_probe
 ///   records per line, stripped and not.
 /// - `paths FILE` reads records in groups of three, CWD PATH START, and answers `normpath(PATH)`,
 ///   `relpath(PATH, START)` and `PATH[len(START + '/'):]` as records.
-/// - `scan MODE CORES ROOT FILE...` scans with the default settings. Six records per secret: the name
+/// - `scan MODE[+WHAT...] CORES ROOT FILE...` scans with the default settings, plus a broken
+///   `--exclude-WHAT` pattern for each of `file`, `line` and `secret`. Six records per secret: the name
 ///   it is filed under, its own file name, its kind, line, hash and value. MODE is `files`, `hook`,
 ///   `bare` (as `hook`, with no filter but `is_invalid_file`), `custom`
 ///   (as `-C` does, without `is_invalid_file`), `allowlisted` (first record: `1` if any file was
@@ -50,9 +51,14 @@ fails { std.sys.IoError, std.Malformed, std.Overflow } {
 fn scan(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let settings = detect_secrets.state.default_settings(.Plain)
-    if args[1] == "custom" { drop_filter(mut settings, "detect_secrets.filters.common.is_invalid_file") }
-    if args[1] == "allowlisted" { drop_filter(mut settings, "detect_secrets.filters.allowlist.is_line_allowlisted") }
-    if args[1] == "bare" { settings.filters.retain({ f => f.name == "detect_secrets.filters.common.is_invalid_file" }) }
+    let words = std.text.split_views(args[1], "+")
+    let mode = words[0].to_owned()
+    for i in 1..words.len() {
+        detect_secrets.state.set_patterns(mut settings, "detect_secrets.filters.regex.should_exclude_${words[i]}", ["("])
+    }
+    if mode == "custom" { drop_filter(mut settings, "detect_secrets.filters.common.is_invalid_file") }
+    if mode == "allowlisted" { drop_filter(mut settings, "detect_secrets.filters.allowlist.is_line_allowlisted") }
+    if mode == "bare" { settings.filters.retain({ f => f.name == "detect_secrets.filters.common.is_invalid_file" }) }
     let detectors = try { detect_secrets.detect.Detectors.new(settings)? } catch {
         detect_secrets.detect.Error { message } => { std.sys.Stdio.eprintln(message); return 1 }
     }
@@ -65,16 +71,16 @@ fails { std.sys.IoError, std.Malformed, std.Overflow } {
     for i in 4..args.len() { files.push(args[i].clone()) }
     let out = std.bytes.Bytes.new()
     try {
-        if args[1] == "string" {
+        if mode == "string" {
             let work = detect_secrets.engine.Work.new(s)
             let secrets: Vec<detect_secrets.model.Secret> = []
             s.scan_line(files[0], mut work, mut secrets)?
             for secret in secrets { put(mut out, "", secret) }
-        } else if args[1] == "allowlisted" {
+        } else if mode == "allowlisted" {
             let all = s.find_allowlisted(files, cores)?
             record(mut out, if all.reached { "1" } else { "0" })
             for f in all.findings { put(mut out, f.file, f.secret) }
-        } else if args[1] == "hook" || args[1] == "bare" {
+        } else if mode == "hook" || mode == "bare" {
             put_all(mut out, s.scan_each(files, cores)?)
         } else {
             put_all(mut out, s.scan_files(files, args[3], cores)?)
@@ -186,7 +192,12 @@ fails { std.sys.IoError } {
             filters: detect_secrets.filters.Filters.new(settings, detect_secrets.filters.Inputs {})?,
             settings,
         }
-    } catch { _ => { std.sys.Stdio.eprintln("bad settings"); return 1 } }
+    } catch {
+        detect_secrets.detect.Error { message } | detect_secrets.filters.Error { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        }
+    }
     let t5 = std.perf.now_ns()
     let found = try { s.scan_files(files, "", cores)?.len() } catch {
         detect_secrets.engine.ScanError.Crash { .. } | detect_secrets.engine.ScanError.Unsupported { .. } => { std.sys.Stdio.eprintln("the original fails here"); return 1 }
