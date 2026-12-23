@@ -46,7 +46,7 @@ fails { std.sys.IoError, std.Malformed, std.Overflow } {
     std.sys.Stdio.write_out(out)?
 }
 
-fn scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+fn scan(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let settings = detect_secrets.state.default_settings(.Plain)
     if args[1] == "custom" { drop_filter(mut settings, "detect_secrets.filters.common.is_invalid_file") }
@@ -73,9 +73,9 @@ fails { std.sys.IoError, std.Malformed, std.Overflow } {
             record(mut out, if all.reached { "1" } else { "0" })
             for f in all.findings { put(mut out, f.file, f.secret) }
         } else if args[1] == "hook" {
-            for f in s.find_each(files, cores)? { put(mut out, f.file, f.secret) }
+            put_all(mut out, s.scan_each(files, cores)?)
         } else {
-            for f in s.find_secrets(files, args[3], cores)? { put(mut out, f.file, f.secret) }
+            put_all(mut out, s.scan_files(files, args[3], cores)?)
         }
     } catch {
         detect_secrets.engine.ScanError.Crash { file, message } => {
@@ -94,6 +94,12 @@ fails { std.sys.IoError, std.Malformed, std.Overflow } {
 
 fn drop_filter(mut settings: detect_secrets.model.Settings, name: str) {
     settings.filters.retain({ f => f.name != name })
+}
+
+fn put_all(mut out: std.bytes.Bytes, all: detect_secrets.state.Collection) {
+    for f in all.sorted() {
+        for secret in f.secrets { put(mut out, f.name, secret) }
+    }
 }
 
 fn put(mut out: std.bytes.Bytes, file: str, secret: detect_secrets.model.Secret) {
