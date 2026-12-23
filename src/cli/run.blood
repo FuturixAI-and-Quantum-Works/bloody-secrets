@@ -1,0 +1,82 @@
+/// Runs a command line and turns every way it can end into output and an exit status.
+namespace detect_secrets.cli
+
+/// Exit status for a command line this port does not handle yet. The original never uses it, so
+/// the parity harness can tell "missing" from "wrong".
+pub const NOT_PORTED: u8 = 70
+
+/// Runs `program` (`.Main` or `.Hook`) with `args`, which exclude the program's own name.
+pub fn run(program: Parser, profile: detect_secrets.model.Profile, args: Vec<str>) -> u8
+needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    if program == .Main && args.is_empty() { return finish(.Help { parser: program }, program, profile)? }
+    let prepared = try { prepare(program, profile, parse(program, profile, args, [])?, [])? } catch {
+        Stop.Crash { message } => {
+            // The hook turns any `ValueError` from this stage into a silent failure.
+            if program == .Hook && is_value_error(message) { return 1 }
+            return finish(.Crash(message.clone()), program, profile)?
+        },
+        stop => return finish(stop, program, profile)?
+    }
+    try {
+        if program == .Hook {
+            hook_command(prepared)?
+        } else if prepared.options.action == "audit" {
+            audit(prepared.options, profile)?
+        } else {
+            scan_command(prepared)?
+        }
+    } catch {
+        std.sys.IoError { path, .. } => finish(.Crash("OSError: cannot read or write $path"), program, profile)?,
+        stop => finish(stop, program, profile)?
+    }
+}
+
+/// Whether a crash message names `ValueError` or one of its subclasses.
+priv fn is_value_error(message: str) -> bool {
+    let name = message[0..message.find(":") ?? message.len()].clone()
+    name == "ValueError" || name == "UnicodeDecodeError" || name == "UnicodeEncodeError"
+        || name == "JSONDecodeError" || name == "InvalidFile" || name == "InvalidBaselineError"
+        || name == "UnableToReadBaselineError"
+}
+
+/// Prints what `stop` calls for and returns the exit status.
+priv fn finish(stop: Stop, program: Parser, profile: detect_secrets.model.Profile) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    match stop {
+        .Help { parser } => {
+            std.sys.Stdio.write_out(help_text(parser, profile, terminal_columns()))?
+            0
+        },
+        .Version => {
+            std.sys.Stdio.write_out("${detect_secrets.VERSION}\n")?
+            0
+        },
+        .Usage { parser, message } => {
+            std.sys.Stdio.eprintln("${usage_text(parser, profile, terminal_columns())}${prog(parser)}: error: $message")
+            2
+        },
+        .Rejected { message } => {
+            std.sys.Stdio.eprintln("${usage_text(program, profile, terminal_columns())}error: $message")
+            1
+        },
+        .Crash { message } => {
+            std.sys.Stdio.eprintln("${prog(program)}: $message")
+            1
+        },
+        .NotPorted { message } => {
+            std.sys.Stdio.eprintln("${prog(program)}: $message")
+            NOT_PORTED
+        },
+    }
+}
+
+/// `shutil.get_terminal_size().columns`.
+priv fn terminal_columns() -> i64 needs { std.sys.Env, std.sys.Tty } {
+    if std.sys.Env.var("COLUMNS") is .Some(text) && py_int(text) is .Some(n) && n > 0 { return n }
+    let stdout = std.os.from_raw(1)
+    let columns: i64 = try { std.sys.Tty.winsize(stdout)?.cols.to_i64() } catch { std.sys.IoError { .. } => 0 }
+    let _ = std.os.into_raw(move stdout)
+    if columns > 0 { columns } else { 80 }
+}

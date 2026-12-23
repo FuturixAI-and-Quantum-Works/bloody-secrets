@@ -1,0 +1,78 @@
+/// Changes to `Settings` that the command line asks for.
+namespace detect_secrets.cli
+
+priv const INVALID_FILE: str = "detect_secrets.filters.common.is_invalid_file"
+priv const ALLOWLIST: str = "detect_secrets.filters.allowlist.is_line_allowlisted"
+priv const VERIFICATION: str = "detect_secrets.filters.common.is_ignored_due_to_verification_policies"
+priv const EXCLUDE_SECRET: str = "detect_secrets.filters.regex.should_exclude_secret"
+priv const WORD_LIST: str = "detect_secrets.filters.wordlist.should_exclude_secret"
+priv const GIBBERISH: str = "detect_secrets.filters.gibberish.should_exclude_secret"
+
+/// `default_settings()`. `known` names the plugins while the shared list is still empty.
+priv fn defaults(profile: detect_secrets.model.Profile, known: Vec<str>) -> detect_secrets.model.Settings {
+    let settings = detect_secrets.state.default_settings(profile)
+    if settings.plugins.is_empty() {
+        for name in known { settings.plugins.push(detect_secrets.model.Entry { name: name.clone() }) }
+    }
+    settings
+}
+
+priv fn position(entries: Vec<detect_secrets.model.Entry>, name: str) -> Option<u64> {
+    for i in 0..entries.len() { if entries[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// `entries[name] = options`: a known name keeps its place.
+priv fn put(
+    mut entries: Vec<detect_secrets.model.Entry>, name: str, move options: Vec<detect_secrets.pyjson.Pair>,
+) {
+    if position(entries, name) is .Some(i) {
+        entries[i].options = options
+    } else {
+        entries.push(detect_secrets.model.Entry { name: name.clone(), options })
+    }
+}
+
+/// `entries.pop(name, None)`.
+priv fn drop_entry(mut entries: Vec<detect_secrets.model.Entry>, name: str) {
+    entries.retain { e => e.name != name }
+}
+
+/// `options.get(key)`.
+priv fn option(entry: detect_secrets.model.Entry, key: str) -> Option<view detect_secrets.pyjson.Value> {
+    for i in 0..entry.options.len() {
+        if entry.options[i].key == key { return .Some(entry.options[i].value) }
+    }
+    .None
+}
+
+/// `get_settings().plugins[name]['limit'] = value`, a `KeyError` for a disabled plugin.
+priv fn set_limit(mut settings: detect_secrets.model.Settings, name: str, value: f64) fails { Stop } {
+    let .Some(at) = position(settings.plugins, name) else { fail .Crash("KeyError: '$name'") }
+    for i in 0..settings.plugins[at].options.len() {
+        if settings.plugins[at].options[i].key == "limit" {
+            settings.plugins[at].options[i].value = .Float(value)
+            return
+        }
+    }
+    settings.plugins[at].options.push(pair("limit", .Float(value)))
+}
+
+priv fn pair(key: str, move value: detect_secrets.pyjson.Value) -> detect_secrets.pyjson.Pair {
+    detect_secrets.pyjson.Pair { key: key.clone(), value }
+}
+
+/// `{'pattern': patterns}`.
+priv fn pattern_options(patterns: Vec<str>) -> Vec<detect_secrets.pyjson.Pair> {
+    let items: Vec<detect_secrets.pyjson.Value> = []
+    for p in patterns { items.push(.Text(p.clone())) }
+    [pair("pattern", .List(items))]
+}
+
+/// `compute_file_hash`.
+priv fn hash_of(data: [u8]) -> str {
+    let digest = std.crypto.sha1(data)
+    let out: str = ""
+    for b in digest { std.text.push_hex_u64(mut out, b.to_u64(), 2) }
+    out
+}

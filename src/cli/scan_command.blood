@@ -1,0 +1,116 @@
+/// `detect-secrets scan`: `handle_scan_action`.
+namespace detect_secrets.cli
+
+/// The file name `scan --string` reports to filters.
+priv const ADHOC: str = "adhoc-string-scan"
+
+priv fn scan_command(p: Prepared) -> u8
+needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
+} fails { Stop, std.sys.IoError } {
+    if p.options.list_all_plugins {
+        if p.options.baseline is .None { require_plugins()? }
+        let out: str = ""
+        for i in 0..p.settings.plugins.len() {
+            if i > 0 { out.push("\n") }
+            out.push(p.settings.plugins[i].name)
+        }
+        out.push("\n")
+        std.sys.Stdio.write_out(out)?
+        return 0
+    }
+    match p.options.string {
+        .Given { text } => {
+            // Python treats an empty string as a missing option.
+            if !text.is_empty() {
+                std.sys.Stdio.write_out(scan_string(p, text)?)?
+                return 0
+            }
+        },
+        .FromStdin => {
+            std.sys.Stdio.write_out(scan_string(p, line_from_stdin()?)?)?
+            return 0
+        },
+        .Absent => {},
+    }
+    if p.options.only_allowlisted { fail .NotPorted("--only-allowlisted is not ported yet") }
+
+    require_plugins()?
+    let files = detect_secrets.engine.list_files(p.options.paths, p.options.all_files, p.options.custom_root)?
+    let cores = p.options.cores.unwrap_or(0)
+    if cores < 0 && files.len() != 1 { fail .Crash("ValueError: Number of processes must be at least 1") }
+    let found = scan(p, files, p.options.custom_root, std.num.max(cores, 0).to_u64())?
+    if p.baseline is .Some(old) {
+        found.merge(old.secrets)
+        overwrite(old.filename, report(found, p.settings, false))?
+    } else {
+        std.sys.Stdio.write_out(report(found, p.settings, p.options.slim))?
+    }
+    0
+}
+
+/// `sys.stdin.read().splitlines()[0]`.
+priv fn line_from_stdin() -> str needs { std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut data)? > 0 {}
+    // Only the first line matters, and Python lets bytes that aren't UTF-8 through.
+    let end = std.bytes.find_byte(data, 0, data.len(), '\n')
+    let text = try { data.to_str_range(0, end)? } catch {
+        std.Malformed { .. } => fail .NotPorted("standard input that is not UTF-8 is not ported yet")
+    }
+    if data.is_empty() { fail .Crash("IndexError: list index out of range") }
+    first_line(text) ?? ""
+}
+
+/// `scan_adhoc_string`, with the newline `print` adds.
+priv fn scan_string(p: Prepared, line: str) -> str fails { Stop } {
+    require_plugins()?
+    if p.options.verbose > 0 { fail .NotPorted("log output (--verbose) is not ported yet") }
+    if p.settings.plugins.is_empty() { fail .Crash("ValueError: max() arg is an empty sequence") }
+    let text: [u8] = line
+    let detectors = detectors_for(p.settings)?
+    let filters = try { detect_secrets.filters.Filters.new(p.settings, p.inputs.clone())? } catch {
+        detect_secrets.filters.Error { message } => fail .Crash(message.clone())
+    }
+    let work = detect_secrets.detect.Work.new(detectors)
+    let filter_work = detect_secrets.filters.Work.new(filters)
+    let rule = policy(p.settings)
+    let kind = detect_secrets.detect.file_type(ADHOC)
+    // `is_line_allowlisted` wants the context, so here it runs once per secret, not once per line.
+    let allowlisted = position(p.settings.filters, ALLOWLIST).is_some()
+        && detect_secrets.filters.is_allowlisted(ADHOC, line, "", mut filter_work)
+
+    let rows: Vec<(str, str)> = []
+    let widest: u64 = 0
+    let hits: Vec<detect_secrets.model.Hit> = []
+    for i in 0..p.settings.plugins.len() {
+        let name = p.settings.plugins[i].name.clone()
+        widest = std.num.max(widest, name.len())
+        let verdict: str = "False"
+        hits.clear()
+        detectors.scan_eager(i.to_u32(), line, kind, mut work, mut hits)
+        for hit in hits {
+            let subject = detect_secrets.filters.Subject {
+                filename: ADHOC, line: text, previous_line: text[0..0], plugin: name, secret: hit.secret,
+            }
+            if allowlisted || filters.skips_secret(subject, mut filter_work) { continue }
+            require_unverifiable(rule, name)?
+            if rule == .DropUnverified { continue }
+            let secret: str = line[hit.secret.lo.to_u64()..hit.secret.hi.to_u64()].clone()
+            let entropy = name == "Base64HighEntropyString" || name == "HexHighEntropyString"
+            verdict = if rule == .Off || entropy {
+                detectors.describe(i.to_u32(), secret)
+            } else {
+                "True  (unverified)"
+            }
+        }
+        rows.push((name, verdict))
+    }
+    rows.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    let out: str = ""
+    for row in rows {
+        std.text.push_pad_end(mut out, row.0, widest, std.text.Char(32))
+        out.push(": ${row.1}\n")
+    }
+    out
+}

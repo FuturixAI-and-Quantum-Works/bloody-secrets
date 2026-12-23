@@ -1,0 +1,164 @@
+/// Python's text rules that show up in messages and option values.
+namespace detect_secrets.cli
+
+/// Whether `c` is in a sorted table of inclusive ranges.
+priv fn in_ranges(table: [(u32, u32)], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = table.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if c > table[mid].1 { lo = mid + 1 } else { hi = mid }
+    }
+    lo < table.len() && c >= table[lo].0
+}
+
+/// `\w`.
+priv fn is_word(c: u32) -> bool {
+    if c < 128 { return std.text.is_ascii_alnum(c.to_u8()) || c == '_' }
+    in_ranges(WORD, c)
+}
+
+/// The value of a character `\d` matches.
+priv fn digit_value(c: u32) -> Option<u8> {
+    if c < 128 { return if c >= '0' && c <= '9' { .Some(c.to_u8() - '0') } else { .None } }
+    for r in DECIMAL {
+        if c < r.0 { return .None }
+        if c <= r.1 { return .Some(((c - r.0) % 10).to_u8()) }
+    }
+    .None
+}
+
+/// `str.isspace` for one character.
+priv fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 0x85 || c == 0xa0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f
+        || c == 0x3000
+}
+
+/// `repr(str)`.
+priv fn py_repr(text: str) -> str {
+    let quote: str = if text.contains("'") && !text.contains("\"") { "\"" } else { "'" }
+    let out = quote.clone()
+    for c in text.chars() {
+        if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\'' && quote == "'" {
+            out.push("\\'")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if (c >= 32 && c < 127) || (c > 127 && !in_ranges(UNPRINTABLE, c)) {
+            std.text.push_scalar(mut out, c)
+        } else if c < 256 {
+            out.push("\\x")
+            std.text.push_hex_u64(mut out, c.to_u64(), 2)
+        } else if c < 65536 {
+            out.push("\\u")
+            std.text.push_hex_u64(mut out, c.to_u64(), 4)
+        } else {
+            out.push("\\U")
+            std.text.push_hex_u64(mut out, c.to_u64(), 8)
+        }
+    }
+    out.push(quote)
+    out
+}
+
+/// What `int` and `float` see: other digits as ASCII, other spaces as a space, `?` for the rest,
+/// and no space at either end.
+priv fn number_text(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() {
+        if c < 127 {
+            std.text.push_scalar(mut out, c)
+        } else if is_space(c) {
+            out.push(" ")
+        } else if digit_value(c) is .Some(d) {
+            out.push_u64(d.to_u64())
+        } else {
+            out.push("?")
+        }
+    }
+    let b: [u8] = out
+    let lo: u64 = 0
+    let hi = b.len()
+    while lo < hi && is_c_space(b[lo]) { lo += 1 }
+    while hi > lo && is_c_space(b[hi - 1]) { hi -= 1 }
+    out[lo..hi].clone()
+}
+
+priv fn is_c_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// `text` without the underscores Python allows between two digits; `.None` for one elsewhere.
+priv fn without_underscores(text: str) -> Option<str> {
+    if !text.contains("_") { return .Some(text.clone()) }
+    let b: [u8] = text
+    for i in 0..b.len() {
+        if b[i] == '_' && (i == 0 || i + 1 == b.len() || !is_digit(b[i - 1]) || !is_digit(b[i + 1])) {
+            return .None
+        }
+    }
+    .Some(text.replace("_", ""))
+}
+
+/// `int(text)`, held at the ends of `i64`; `.None` where Python raises `ValueError`.
+priv fn py_int(text: str) -> Option<i64> {
+    let .Some(clean) = without_underscores(number_text(text)) else { return .None }
+    let b: [u8] = clean
+    let negative = b.len() > 0 && b[0] == '-'
+    let at: u64 = if b.len() > 0 && (b[0] == '-' || b[0] == '+') { 1 } else { 0 }
+    // Python refuses to convert more than 4300 digits.
+    if at == b.len() || b.len() - at > 4300 { return .None }
+    let limit: i64 = 9_000_000_000_000_000_000
+    let value: i64 = 0
+    for c in b[at..] {
+        if !is_digit(c) { return .None }
+        value = if value >= limit / 10 { limit } else { value * 10 + (c - '0').to_i64() }
+    }
+    .Some(if negative { -value } else { value })
+}
+
+/// `float(text)`; `.None` where Python raises `ValueError`.
+priv fn py_float(text: str) -> Option<f64> {
+    let .Some(clean) = without_underscores(number_text(text)) else { return .None }
+    let b: [u8] = clean
+    let negative = b.len() > 0 && b[0] == '-'
+    let at: u64 = if b.len() > 0 && (b[0] == '-' || b[0] == '+') { 1 } else { 0 }
+    let word = std.text.ascii_lower_str(clean[at..].clone())
+    let zero: f64 = 0.0
+    let one: f64 = 1.0
+    if word == "inf" || word == "infinity" { return .Some(if negative { -one / zero } else { one / zero }) }
+    if word == "nan" { return .Some(zero / zero) }
+    let digits: u64 = 0
+    while at < b.len() && is_digit(b[at]) { at += 1; digits += 1 }
+    if at < b.len() && b[at] == '.' {
+        at += 1
+        while at < b.len() && is_digit(b[at]) { at += 1; digits += 1 }
+    }
+    if digits == 0 { return .None }
+    if at < b.len() && (b[at] == 'e' || b[at] == 'E') {
+        at += 1
+        if at < b.len() && (b[at] == '-' || b[at] == '+') { at += 1 }
+        let from = at
+        while at < b.len() && is_digit(b[at]) { at += 1 }
+        if at == from { return .None }
+    }
+    if at != b.len() { return .None }
+    (try std.num.parse_f64(clean)).ok()
+}
+
+/// `text.splitlines()[0]`, or `.None` for empty text.
+priv fn first_line(text: str) -> Option<str> {
+    if text.is_empty() { return .None }
+    for (at, c) in std.text.char_indices(text) {
+        if (c >= 10 && c <= 13) || (c >= 28 && c <= 30) || c == 0x85 || c == 0x2028 || c == 0x2029 {
+            return .Some(text[0..at].clone())
+        }
+    }
+    .Some(text.clone())
+}

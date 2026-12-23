@@ -1,0 +1,164 @@
+/// `argparse.HelpFormatter`: usage and help text for a line width.
+namespace detect_secrets.cli
+
+/// `parser.format_usage()`. `columns` is the terminal width.
+priv fn usage_text(parser: Parser, profile: detect_secrets.model.Profile, columns: i64) -> str {
+    let width = columns - 2
+    let name = prog(parser)
+    let optional = option_parts(parser, profile)
+    let positional = positional_parts(parser)
+    let line = "usage: $name"
+    for p in optional { line.push(" $p") }
+    for p in positional { line.push(" $p") }
+    if line.len().to_i64() <= width {
+        line.push("\n")
+        return line
+    }
+    let lines: Vec<str> = []
+    // Python compares with 0.75 * width.
+    if (7 + name.len().to_i64()) * 4 <= width * 3 {
+        let indent = std.text.repeat(" ", 8 + name.len())
+        usage_lines("usage: $name", optional, indent, width, mut lines)
+        usage_lines("", positional, indent, width, mut lines)
+    } else {
+        lines.push("usage: $name")
+        let all = optional.clone()
+        all.append_cloned(positional)
+        let together: Vec<str> = []
+        usage_lines("", all, "       ", width, mut together)
+        if together.len() > 1 {
+            usage_lines("", optional, "       ", width, mut lines)
+            usage_lines("", positional, "       ", width, mut lines)
+        } else {
+            lines.append_cloned(together)
+        }
+    }
+    let out = std.text.join(lines, "\n")
+    out.push("\n")
+    out
+}
+
+/// Fills lines with `parts`. The first one continues `start` when that isn't empty.
+priv fn usage_lines(start: str, parts: Vec<str>, indent: str, width: i64, mut out: Vec<str>) {
+    let line = start.clone()
+    let used = if start.is_empty() { indent.len().to_i64() - 1 } else { start.len().to_i64() }
+    for p in parts {
+        if used + 1 + p.len().to_i64() > width && !line.is_empty() {
+            out.push(std.mem.take(mut line))
+            used = indent.len().to_i64() - 1
+        }
+        line.push(if line.is_empty() { indent } else { " " })
+        line.push(p)
+        used += p.len().to_i64() + 1
+    }
+    if !line.is_empty() { out.push(line) }
+}
+
+/// The options in a usage line, in the pieces it may be broken into.
+priv fn option_parts(parser: Parser, profile: detect_secrets.model.Profile) -> Vec<str> {
+    let out: Vec<str> = []
+    let rival: Rival = .No
+    for a in ARGS {
+        if a.group == .Positional || !has(a, parser, profile) { continue }
+        let part: str = if a.short.is_empty() { a.long.clone() } else { a.short.clone() }
+        if a.nargs != .Zero { part.push(" ${value_text(a)}") }
+        if a.rival != .No && a.rival == rival {
+            let last = out.len() - 1
+            let joined = out[last][0..out[last].len() - 1].clone()
+            joined.push(" | $part]")
+            out[last] = joined
+        } else {
+            out.push("[$part]")
+        }
+        rival = a.rival
+    }
+    out
+}
+
+priv fn positional_parts(parser: Parser) -> Vec<str> {
+    match parser {
+        .Main => [command_names(), "..."],
+        .Scan => ["[path ...]"],
+        .Audit => ["filename", "[filename ...]"],
+        .Hook => ["[filenames ...]"],
+    }
+}
+
+/// `{scan,audit}`.
+priv fn command_names() -> str {
+    let out: str = "{"
+    for c in COMMANDS {
+        if out.len() > 1 { out.push(",") }
+        out.push(c.0)
+    }
+    out.push("}")
+    out
+}
+
+/// How an option's value is shown.
+priv fn value_text(a: Arg) -> str {
+    if a.nargs == .Optional { "[${a.metavar}]" } else { a.metavar.clone() }
+}
+
+/// How the option list names an argument: `-c NUM_CORES, --cores NUM_CORES`.
+priv fn invocation(a: Arg) -> str {
+    if a.group == .Positional {
+        return if a.nargs == .Rest { command_names() } else { a.metavar.clone() }
+    }
+    let value: str = if a.nargs == .Zero { "" } else { " ${value_text(a)}" }
+    if a.short.is_empty() { return "${a.long}$value" }
+    if a.long.is_empty() { return "${a.short}$value" }
+    "${a.short}$value, ${a.long}$value"
+}
+
+/// `parser.format_help()`.
+priv fn help_text(parser: Parser, profile: detect_secrets.model.Profile, columns: i64) -> str {
+    let width = columns - 2
+    let longest: i64 = 0
+    for a in ARGS {
+        if has(a, parser, profile) { longest = std.num.max(longest, invocation(a).len().to_i64() + 2) }
+    }
+    let limit = std.num.min(24, std.num.max(width - 20, 4))
+    let column = std.num.min(longest + 2, limit)
+    let out = usage_text(parser, profile, columns)
+    let about = description(parser)
+    if !about.is_empty() { out.push("\n${fill(about, std.num.max(width, 11), "", "")}\n") }
+    for g in GROUPS {
+        let items: str = ""
+        for a in ARGS {
+            if a.group == g.0 && has(a, parser, profile) {
+                list_item(invocation(a), a.help, 2, column, width, mut items)
+                if a.nargs == .Rest {
+                    for c in COMMANDS { list_item(c.0, c.1, 4, column, width, mut items) }
+                }
+            }
+        }
+        if items.is_empty() { continue }
+        out.push("\n${g.1}:\n")
+        if !g.2.is_empty() { out.push("${fill(g.2, std.num.max(width - 2, 11), "  ", "  ")}\n\n") }
+        out.push(items)
+    }
+    out
+}
+
+/// `_format_action`: a name at `indent` and its help from `column` on.
+priv fn list_item(name: str, help: str, indent: i64, column: i64, width: i64, mut out: str) {
+    let pad = std.text.repeat(" ", column.to_u64())
+    let row = std.text.repeat(" ", indent.to_u64())
+    row.push(name)
+    if help.is_empty() {
+        out.push("$row\n")
+        return
+    }
+    let first = name.len().to_i64() <= column - indent - 2
+    if !first { out.push("$row\n") }
+    for text in wrap(help, std.num.max(width - column, 11), "", "") {
+        if first {
+            std.text.push_pad_end(mut out, row, column.to_u64(), std.text.Char(32))
+            first = false
+        } else {
+            out.push(pad)
+        }
+        out.push("$text\n")
+    }
+}

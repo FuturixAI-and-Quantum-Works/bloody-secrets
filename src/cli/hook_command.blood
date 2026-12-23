@@ -1,0 +1,95 @@
+/// `detect-secrets-hook`: `pre_commit_hook.main` after its arguments are read.
+namespace detect_secrets.cli
+
+/// How the hook ends when a file it relies on has a problem it has already explained.
+priv const REFUSED: u8 = 1
+/// The baseline was rewritten.
+priv const UPDATED: u8 = 3
+
+priv fn hook_command(p: Prepared) -> u8
+needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
+} fails { Stop, std.sys.IoError } {
+    // A baseline without secrets counts as no baseline.
+    let known: Option<Known> = if p.baseline is .Some(b) && b.secrets.len() > 0 { .Some(b.clone()) } else { .None }
+    if known is .Some(b) && !baseline_is_staged(b.filename)? { return REFUSED }
+
+    let found = scan(p, p.options.paths, "", 0)?
+    let fresh = if known is .Some(b) { found.minus(b.secrets) } else { found.clone() }
+    if fresh.len() > 0 {
+        let out = if p.options.json { report(fresh, p.settings, false) } else { diagnostics(fresh)? }
+        std.sys.Stdio.write_out(out)?
+        return REFUSED
+    }
+    let .Some(old) = known else { return 0 }
+
+    let kept = old.secrets.clone()
+    kept.trim(.Some(found), p.options.paths, { path => path_exists(path) })
+    let outdated = old.version != detect_secrets.VERSION
+    if !outdated && kept.exactly_equals(old.secrets) { return 0 }
+    if outdated {
+        fail .NotPorted("upgrading the baseline of an older version from the hook is not ported yet")
+    }
+    overwrite(old.filename, report(kept, p.settings, false))?
+    std.sys.Stdio.write_out(
+        "The baseline file was updated.\nProbably to keep line numbers of secrets up-to-date.\nPlease `git add ${old.filename}`, thank you.\n\n\n",
+    )?
+    UPDATED
+}
+
+/// `os.path.exists`.
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+/// `raise_exception_if_baseline_file_is_unstaged`: false when the hook must stop.
+priv fn baseline_is_staged(filename: str) -> bool needs { std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let git = std.sys.command("git")
+    git.args = ["diff", "--name-only"]
+    git.stderr = .Inherit
+    let result = try { std.sys.Process.run_status(git)? } catch {
+        std.sys.IoError { .. } => fail .Crash("FileNotFoundError: cannot run git")
+    }
+    if !(result.status is .Code(0)) { return false }
+    for name in result.stdout.split("\n") {
+        if name == filename {
+            std.sys.Stdio.write_out(
+                "Your baseline file ($filename) is unstaged.\n`git add $filename` to fix this.\n",
+            )?
+            return false
+        }
+    }
+    true
+}
+
+/// `pretty_print_diagnostics`.
+priv fn diagnostics(secrets: detect_secrets.state.Collection) -> str
+needs { std.sys.Env, std.sys.Stdio } fails { Stop } {
+    let colors = colors_wanted()
+    let team: str = "in #security"
+    if std.sys.Env.var_bytes("DETECT_SECRETS_SECURITY_TEAM") is .Some(raw) {
+        team = try { raw.to_str()? } catch {
+            std.Malformed { .. } => fail .NotPorted("DETECT_SECRETS_SECURITY_TEAM is not UTF-8")
+        }
+    }
+    let out = fill(red("ERROR: Potential secrets about to be committed to git repo!", colors), 80, "", "")
+    out.push("\n\n")
+    for file in secrets.sorted() {
+        for s in file.secrets {
+            out.push("Secret Type: ${bold(s.kind, colors)}\nLocation:    ${s.filename}:${s.line_number}\n\n")
+        }
+    }
+    out.push("\nTotal secrets detected: ${secrets.len()}\nPossible mitigations:\n")
+    out.push(fill("For information about putting your secrets in a safer place, please ask $team", 80, "  - ", "    "))
+    out.push("\n")
+    let pragma = bold("pragma: allowlist secret", colors)
+    out.push(fill("Mark false positives with an inline `$pragma` comment", 80, "  - ", "    "))
+    out.push("\n\n")
+    out.push(fill(
+        "If a secret has already been committed, visit https://help.github.com/articles/removing-sensitive-data-from-a-repository",
+        80, "", "",
+    ))
+    out.push("\n")
+    out
+}

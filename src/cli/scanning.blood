@@ -1,0 +1,61 @@
+/// What both programs share once their settings are known.
+namespace detect_secrets.cli
+
+/// `SecretsCollection.scan_files`, then verification.
+priv fn scan(p: Prepared, files: Vec<str>, root: str, cores: u64) -> detect_secrets.state.Collection
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
+    require_plugins()?
+    // Python loads the plugins and compiles the patterns when the first file needs them.
+    if files.is_empty() { return detect_secrets.state.Collection.new() }
+    if p.options.verbose > 0 { fail .NotPorted("log output (--verbose) is not ported yet") }
+    let scanner = try { scanner_for(p.settings, p.inputs)? } catch {
+        detect_secrets.filters.Error { message } => {
+            // A bad `--exclude-secrets` pattern only matters once there is a secret to test.
+            let without = p.settings.clone()
+            drop_entry(mut without.filters, EXCLUDE_SECRET)
+            let lenient = try { scanner_for(without, p.inputs)? } catch {
+                detect_secrets.filters.Error { .. } => fail .Crash(message.clone()),
+                _ => ?
+            }
+            if lenient.scan_files(files, root, cores)?.len() > 0 { fail .Crash(message.clone()) }
+            return detect_secrets.state.Collection.new()
+        },
+        _ => ?
+    }
+    after_verification(scanner.scan_files(files, root, cores)?, p.settings)?
+}
+
+priv fn scanner_for(settings: detect_secrets.model.Settings, inputs: detect_secrets.filters.Inputs)
+-> detect_secrets.engine.Scanner fails { Stop, detect_secrets.filters.Error } {
+    detect_secrets.engine.Scanner {
+        settings: settings.clone(),
+        detectors: detectors_for(settings)?,
+        filters: detect_secrets.filters.Filters.new(settings, inputs.clone())?,
+    }
+}
+
+priv fn detectors_for(settings: detect_secrets.model.Settings) -> detect_secrets.detect.Detectors fails { Stop } {
+    try { detect_secrets.detect.Detectors.new(settings)? } catch {
+        detect_secrets.detect.Error { message } => fail .Crash(message.clone())
+    }
+}
+
+/// `json.dumps(baseline.format_for_output(secrets, is_slim_mode=slim), indent=2)` and a newline.
+priv fn report(secrets: detect_secrets.state.Collection, settings: detect_secrets.model.Settings, slim: bool) -> str
+needs { std.sys.Clock } {
+    let now: Option<str> = .None
+    if !slim {
+        let ns = std.sys.Clock.wall().ns
+        now = .Some(std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1_000_000_000 }))
+    }
+    let text = detect_secrets.pyjson.dumps(detect_secrets.state.format(secrets, settings, now), 2, false)
+    text.push("\n")
+    text
+}
+
+/// `open(filename, 'w').write(text)`: keeps the file's mode, and writes through a symbolic link.
+priv fn overwrite(filename: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(filename, .Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, text)?
+}
