@@ -1,6 +1,344 @@
 /// `YAMLTransformer`: rewrites YAML values as `key: "value"` lines. Owner: yaml.
+///
+/// `yaml/scan.blood` and `yaml/parse.blood` turn the text into nodes, `yaml/build.blood` applies
+/// PyYAML's safe constructor, and this file is upstream's own walk over the result.
 namespace detect_secrets.transform.yaml
 
+/// What `YAMLTransformer.parse_file` does with a file.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    /// It returns lines. With `surrogates`, some line holds a lone surrogate (from an escape such as
+    /// `"\ud83d"`), written as three bytes that aren't valid UTF-8.
+    Lines { surrogates: bool },
+    /// It raises `ParsingError`, so upstream reads the file as plain lines instead.
+    Refused,
+    /// It raises something else (`ValueError`, `RecursionError`, ...). Nothing catches that: upstream
+    /// prints a traceback and exits with status 1.
+    Crash,
+    /// It never returns, because a list contains itself.
+    Endless,
+    /// It returns a line this port can't write: `__original_key__` was given by hand as a float, a
+    /// date, bytes or an integer beyond 64 bits.
+    Unsupported,
+}
+
 /// Appends the transformed lines to `out`. Returns false where the original raises
-/// `ParsingError`, leaving `out` empty.
-pub fn transform(text: str, mut out: detect_secrets.model.Lines) -> bool { false }
+/// `ParsingError`, leaving `out` empty. Traps where the original crashes or hangs; `parse_file`
+/// reports those instead.
+pub fn transform(text: str, mut out: detect_secrets.model.Lines) -> bool {
+    let outcome = parse_file(text, mut out)
+    if outcome is .Refused { return false }
+    assert outcome is .Lines(_)
+    true
+}
+
+/// Appends the transformed lines to `out`, and nothing unless the outcome is `Lines`. `text` has had
+/// universal newlines applied.
+pub fn parse_file(text: str, mut out: detect_secrets.model.Lines) -> Outcome {
+    let src: [u8] = text
+    // Offsets are 32 bits wide.
+    assert src.len() < 1 << 31
+    let printable = check_printable(src)
+    if printable is .No { return .Refused }
+    let d = new_doc(src, printable is .Ascii)
+    try { write_lines(mut d, src, mut out)? } catch {
+        Stop.Yaml => .Refused,
+        Stop.Crash => .Crash,
+    }
+}
+
+/// `YAMLValue`
+priv struct Item {
+    key: Text,
+    /// The key as Python compares it, if it isn't text. `key` is then what `str()` makes of it.
+    other_key: Key = .SharedNan,
+    value: Text,
+    binary: bool,
+    line: i64,
+    /// Index of the source line its comment comes from.
+    source: u64,
+}
+
+@derive(Copy)
+priv struct Walk {
+    /// A `YAMLValue` that can't be hashed or has no `replace`. It raises only after the whole walk.
+    late_crash: bool = false,
+    unsupported: bool = false,
+}
+
+priv fn write_lines(mut d: Doc, src: [u8], mut out: detect_secrets.model.Lines) -> Outcome fails { Stop } {
+    let .Some(root) = compose_stream(mut d, src)? else { return .Lines(false) }
+    construct_document(mut d, src, root)?
+    let items: Vec<Item> = []
+    let found = walk(mut d, src, root, mut items)?
+    if d.recursive && has_cycle(mut d, root) { return .Endless }
+    if found.late_crash { return .Crash }
+    if found.unsupported { return .Unsupported }
+    .Lines(emit(d, src, items, mut out))
+}
+
+priv fn has_magic(d: [u8]) -> bool { std.bytes.find(d, 0, d.len(), LINE_KEY) != d.len() }
+
+priv fn is_text(n: Node) -> bool { n.tag is .Str && !(n.kind is .Tagged) }
+
+/// `YAMLFileParser.__iter__`. A node met again is skipped: its values would repeat ones already
+/// found, which upstream drops later.
+priv fn walk(mut d: Doc, src: [u8], root: u32, mut items: Vec<Item>) -> Walk fails { Stop } {
+    let found = Walk {}
+    // Where the original asks `'__line__' in item`, which is also true for a longer string.
+    let magic = has_magic(src) || has_magic(d.s.arena.view_of())
+    let lines = d.s.starts.len()
+    if d.s.starts[lines - 1].to_u64() == src.len() { lines -= 1 }
+    let queue: Vec<u32> = [root]
+    let next: u64 = 0
+    while next < queue.len() {
+        let id = queue[next]
+        next += 1
+        let n = at(d, id)
+        if n.seen != 0 { continue }
+        d.nodes[id.to_u64()].seen = 1
+        let first = n.out_first.to_u64()
+        let count = n.out_count.to_u64()
+        match n.kind {
+            .Tagged => {
+                // `lines[line - 1]`: IndexError
+                if n.line.to_u64() > lines { fail Stop.Crash }
+                if n.value_list || n.key_list { found.late_crash = true }
+                let binary = n.tag is .Binary
+                items.push(Item {
+                    key: n.key, value: if binary { n.result } else { n.value }, binary,
+                    line: n.line.to_i64(), source: n.line.to_u64() - 1,
+                })
+            }
+            .Pair => for i in 0..2 { queue.push(d.kids[first + i]) },
+            _ => match n.tag {
+                // Subscripting a string with `__original_key__`: TypeError
+                .Str => if magic && has_magic(text_of(d.s, src, n.result)) { fail Stop.Crash },
+                .Set => if magic {
+                    for i in 0..count { queue.push(d.kids[first + 2 * i]) }
+                },
+                .Map => {
+                    if magic && lookup(d, src, id, LINE_KEY) is .Some(line) {
+                        handmade(mut d, src, id, line, lines, mut found, mut items)?
+                        continue
+                    }
+                    for i in 0..count { push_child(d, d.kids[first + 2 * i + 1], magic, mut queue) }
+                }
+                .Seq | .Omap | .Pairs => for i in 0..count { push_child(d, d.kids[first + i], magic, mut queue) },
+                _ => (),
+            },
+        }
+    }
+    found
+}
+
+/// Scalars matter only when they could hold `__line__`.
+@inline
+priv fn push_child(d: Doc, id: u32, magic: bool, mut queue: Vec<u32>) {
+    if magic || !is_leaf(at(d, id)) { queue.push(id) }
+}
+
+priv fn is_leaf(n: Node) -> bool {
+    !(n.kind is .Tagged | .Pair || n.tag is .Seq | .Map | .Set | .Omap | .Pairs)
+}
+
+/// The value under a text key of a constructed dictionary.
+priv fn lookup(d: Doc, src: [u8], id: u32, name: [u8]) -> Option<u32> {
+    let n = at(d, id)
+    for i in 0..n.out_count.to_u64() {
+        let slot = n.out_first.to_u64() + 2 * i
+        let key = at(d, d.kids[slot])
+        if is_text(key) && std.bytes.eq(text_of(d.s, src, key.result), name) { return .Some(d.kids[slot + 1]) }
+    }
+    .None
+}
+
+/// A dictionary with a `__line__` key of its own, which upstream takes for one it tagged.
+priv fn handmade(
+    mut d: Doc, src: [u8], id: u32, line_id: u32, lines: u64, mut found: Walk, mut items: Vec<Item>,
+) fails { Stop } {
+    let .Some(key_id) = lookup(d, src, id, NAME_KEY) else { fail Stop.Crash }
+    let .Some(value_id) = lookup(d, src, id, VALUE_KEY) else { fail Stop.Crash }
+    let l = at(d, line_id)
+    let scratch = std.bytes.Bytes.new()
+    let number: Option<i64> = .None
+    if !(l.kind is .Tagged) {
+        if l.tag is .Int { number = yaml_int(text_of(d.s, src, l.result), mut scratch)?.exact }
+        if l.tag is .Bool {
+            number = .Some(if key_of(d, src, line_id, mut scratch) == number_key(small(1)) { 1 } else { 0 })
+        }
+    }
+    // Not an integer, or outside `lines`, where a negative index counts from the end.
+    let .Some(line) = number else { fail Stop.Crash }
+    let size = lines.to_i64()
+    if line > size || line < 1 - size { fail Stop.Crash }
+    let source = if line >= 1 { line - 1 } else { line - 1 + size }
+    // Upstream doesn't look inside, so a cycle through here doesn't count.
+    d.nodes[id.to_u64()].seen = 3
+    let k = at(d, key_id)
+    let v = at(d, value_id)
+    let key = k.result
+    let other: Key = .SharedNan
+    if !is_hashable(k) || k.value_list || v.value_list || v.kind is .Tagged || !(v.tag is .Str | .Binary) {
+        found.late_crash = true
+    } else if !(k.tag is .Str) {
+        other = key_of(d, src, key_id, mut scratch)
+        let mark = d.s.arena.len()
+        match k.tag {
+            .Null => d.s.arena.push_str("None"),
+            .Bool => d.s.arena.push_str(if other == number_key(small(1)) { "True" } else { "False" }),
+            .Int => if yaml_int(text_of(d.s, src, k.result), mut scratch)?.exact is .Some(x) {
+                d.s.arena.push_i64(x)
+            } else { found.unsupported = true },
+            _ => found.unsupported = true,
+        }
+        key = arena_since(d.s, mark)
+    }
+    items.push(Item { key, other_key: other, value: v.result, binary: v.tag is .Binary, line, source: source.to_u64() })
+}
+
+/// Whether `walk` met a list again inside itself.
+priv fn has_cycle(mut d: Doc, root: u32) -> bool {
+    let leave: u32 = 1 << 31
+    let stack: Vec<u32> = [root]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let id = stack[last]
+        stack.truncate(last)
+        if id >= leave {
+            d.nodes[(id - leave).to_u64()].seen = 3
+            continue
+        }
+        let n = at(d, id)
+        if n.seen == 2 { return true }
+        if n.seen != 1 { continue }
+        d.nodes[id.to_u64()].seen = 2
+        stack.push(id + leave)
+        if n.kind is .Tagged || (!(n.kind is .Pair) && is_leaf(n)) || n.tag is .Set { continue }
+        let first = n.out_first.to_u64()
+        let is_map = n.tag is .Map
+        for i in 0..n.out_count.to_u64() {
+            let child = d.kids[if is_map { first + 2 * i + 1 } else { first + i }]
+            if !is_leaf(at(d, child)) { stack.push(child) }
+        }
+    }
+    false
+}
+
+/// The rest of `YAMLTransformer.parse_file`. Returns whether a line holds a lone surrogate.
+priv fn emit(d: Doc, src: [u8], items: Vec<Item>, mut out: detect_secrets.model.Lines) -> bool {
+    let bias: i64 = 1 << 31
+    let order: Vec<u64> = Vec.with_capacity<u64>(items.len())
+    let sorted = true
+    for i in 0..items.len() {
+        let rank = (items[i].line + bias).to_u64() << 32 | i
+        if i > 0 && order[i - 1] > rank { sorted = false }
+        order.push(rank)
+    }
+    if !sorted { order.sort() }
+
+    let surrogates = false
+    let written = out.len()
+    let buffer = std.bytes.Bytes.new()
+    let table = table_new()
+    // `order[group..]` are the items of the current line; `kept` the distinct ones.
+    let kept: Vec<u32> = []
+    let line: i64 = 0
+    for n in 0..order.len() {
+        let id = (order[n] & 0xFFFF_FFFF).to_u32()
+        let item = items[id.to_u64()]
+        if n == 0 || item.line != line {
+            line = item.line
+            kept.clear()
+        }
+        if is_repeat(d, src, items, id, mut kept, mut table) { continue }
+        while (out.len() - written).to_i64() < line - 1 { out.push("") }
+
+        buffer.clear()
+        buffer.push_bytes(text_of(d.s, src, item.key))
+        buffer.push_str(": \"")
+        push_escaped(text_of(d.s, src, item.value), mut buffer)
+        buffer.push_byte('"')
+        let from = d.s.starts[item.source].to_u64()
+        let to = if item.source + 1 < d.s.starts.len() { d.s.starts[item.source + 1].to_u64() } else { src.len() }
+        push_comment(src[from..to], mut buffer)
+        if d.s.surrogates && !std.bytes.is_valid_utf8(buffer.view_of()) { surrogates = true }
+        out.push(buffer.view_of())
+    }
+    surrogates
+}
+
+/// `item in seen`, for items on one line. Adds it if it is new.
+priv fn is_repeat(d: Doc, src: [u8], items: Vec<Item>, id: u32, mut kept: Vec<u32>, mut table: Table) -> bool {
+    let few: u64 = 8
+    if kept.len() < few {
+        for k in kept { if same_item(d, src, items[id.to_u64()], items[k.to_u64()]) { return true } }
+        kept.push(id)
+        return false
+    }
+    if kept.len() == few {
+        table_reset(mut table, few * 2)
+        for k in kept { table_insert(mut table, hash_item(d, src, items[k.to_u64()]), k) }
+    }
+    let hash = hash_item(d, src, items[id.to_u64()])
+    let slot = table_start(table, hash)
+    while table_next(table, mut slot, hash) is .Some(k) {
+        if same_item(d, src, items[id.to_u64()], items[k.to_u64()]) { return true }
+    }
+    table_insert(mut table, hash, id)
+    kept.push(id)
+    false
+}
+
+priv fn same_item(d: Doc, src: [u8], a: Item, b: Item) -> bool {
+    if a.binary != b.binary || !std.bytes.eq(text_of(d.s, src, a.value), text_of(d.s, src, b.value)) { return false }
+    // `True` and `1` are equal but read differently.
+    if a.other_key != b.other_key { return false }
+    !(a.other_key is .SharedNan) || std.bytes.eq(text_of(d.s, src, a.key), text_of(d.s, src, b.key))
+}
+
+@overflow(wrap)
+priv fn hash_item(d: Doc, src: [u8], a: Item) -> u64 {
+    let key: u64 = if a.other_key is .SharedNan { hash_bytes(text_of(d.s, src, a.key)) } else { 0 }
+    key * 31 + hash_bytes(text_of(d.s, src, a.value))
+}
+
+priv fn push_escaped(v: [u8], mut out: std.bytes.Bytes) {
+    let run: u64 = 0
+    loop {
+        let quote = std.bytes.find_byte(v, run, v.len(), '"')
+        out.push_bytes(v[run..quote])
+        if quote == v.len() { return }
+        out.push_str("\\\"")
+        run = quote + 1
+    }
+}
+
+/// The first match of `\s+#[\S ]*` in the stripped line.
+priv fn push_comment(whole: [u8], mut out: std.bytes.Bytes) {
+    let hash = std.bytes.find_byte(whole, 0, whole.len(), '#')
+    if hash == whole.len() { return }
+    let lo: u64 = 0
+    while white_len(whole, lo) != 0 { lo += white_len(whole, lo) }
+    let hi = whole.len()
+    loop {
+        let before = white_before(whole, lo, hi)
+        if before == hi { break }
+        hi = before
+    }
+    while hash < hi {
+        let from = hash
+        loop {
+            let before = white_before(whole, lo, from)
+            if before == from { break }
+            from = before
+        }
+        if from != hash {
+            let to = hash
+            while to < hi && (whole[to] == ' ' || white_len(whole, to) == 0) { to += 1 }
+            out.push_bytes(whole[from..to])
+            return
+        }
+        hash = std.bytes.find_byte(whole, hash + 1, whole.len(), '#')
+    }
+}

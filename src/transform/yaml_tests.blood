@@ -1,0 +1,66 @@
+namespace detect_secrets.transform.yaml
+
+/// The transformed lines, each followed by `|`, or the outcome if there are none.
+priv fn show(text: str) -> str {
+    let lines = detect_secrets.model.Lines.new()
+    let outcome = parse_file(text, mut lines)
+    if !(outcome is .Lines(_)) {
+        assert lines.len() == 0
+        return "$outcome"
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        out.push_bytes(lines.line(i))
+        out.push_byte('|')
+    }
+    out.to_str() ?? "not UTF-8"
+}
+
+test "values keep their line and comment" {
+    let text = "keyA: string\nkeyB: string    # with comments\n\nkeyC: !!binary YWJjZGVm\nkeyE: !!binary invalidBinar\n\ndict:\n    keyD: nested string\n\nnum: 1  # don't care"
+    assert show(text) == "keyA: \"string\"|keyB: \"string\"    # with comments||keyC: \"YWJjZGVm\"|keyE: \"invalidBinar\"|||keyD: \"nested string\"|"
+}
+
+test "flow mappings report the line they start on" {
+    assert show("a:\n    {b: \"2\"}\n") == "|b: \"2\"|"
+    assert show("{\n    a: \"1\",\n    b: \"2\",\n}\n") == "|a: \"1\"|b: \"2\"|"
+    assert show("x:\n  - {keyB: valueB, keyC: valueC}\n\n") == "|keyB: \"valueB\"|keyC: \"valueC\"|"
+}
+
+test "an alias repeats nothing" {
+    let text = "groupA: &groupA\n    keyA: valueA\n    keyB: valueB\n\ngroupB: &groupB\n    keyC: valueC\n    keyD: *groupA"
+    assert show(text) == "|keyA: \"valueA\"|keyB: \"valueB\"|||keyC: \"valueC\"|"
+}
+
+test "quotes are escaped and block scalars keep their breaks" {
+    assert show("a: 'say \"hi\"'") == "a: \"say \\\"hi\\\"\"|"
+    assert show("a: |  # c\n  x\n  y\n") == "a: \"x\ny\n\"  # c|"
+}
+
+test "files PyYAML refuses" {
+    for text in ["a: b\n---\nc: d\n", "a: b: c", "a: *x", "a: !foo b", "? [a]\n: b", "\ta: b", "a: \"b", "a: !!binary Y"] {
+        let lines = detect_secrets.model.Lines.new()
+        assert !transform(text, mut lines)
+        assert lines.len() == 0
+    }
+}
+
+test "exceptions nobody catches" {
+    for text in ["a: 2001-02-30", "a: !!int x", "a: \"\\U00110000\"", "- x__line__", "a: 0b_", "a: !!str [b]"] {
+        let lines = detect_secrets.model.Lines.new()
+        assert parse_file(text, mut lines) is .Crash
+        assert lines.len() == 0
+    }
+}
+
+test "a list inside itself never ends" {
+    let lines = detect_secrets.model.Lines.new()
+    assert parse_file("&a [*a]", mut lines) is .Endless
+    assert parse_file("&a [{<<: x, k: *a}]", mut lines) is .Lines(_)
+}
+
+test "lone surrogates are reported" {
+    let lines = detect_secrets.model.Lines.new()
+    assert parse_file("a: \"\\ud83d\"", mut lines) == Outcome.Lines(true)
+    assert std.bytes.eq(lines.line(0), b"a: \"\xED\xA0\xBD\"")
+}

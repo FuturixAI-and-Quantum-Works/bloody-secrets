@@ -1,0 +1,489 @@
+/// PyYAML's implicit resolvers and the scalar half of its `SafeConstructor`: which texts are accepted,
+/// which raise, and which mapping keys are equal.
+namespace detect_secrets.transform.yaml
+
+/// `sys.int_info.default_max_str_digits`: `int()` raises ValueError above it.
+priv const MAX_DIGITS: u64 = 4300
+
+/// Four primes below 2^32.
+priv const PRIMES: [u64; 4] = [4294967291, 4294967279, 4294967231, 4294967197]
+
+/// Code points of every decimal zero beyond ASCII in Unicode 15.0; nine more digits follow each.
+priv const ZEROS: [u32; 67] = [
+    0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xde6, 0xe50, 0xed0,
+    0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50,
+    0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30, 0x11066, 0x110f0,
+    0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0, 0x11650, 0x116c0, 0x11730, 0x118e0, 0x11950, 0x11c50,
+    0x11d50, 0x11da0, 0x11f50, 0x16a60, 0x16ac0, 0x16b50, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6,
+    0x1e140, 0x1e2f0, 0x1e4f0, 0x1e950, 0x1fbf0,
+]
+
+// ---- implicit tags ----
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn has_byte(v: [u8], c: u8) -> bool { std.bytes.find_byte(v, 0, v.len(), c) != v.len() }
+
+/// The tag of a plain scalar.
+priv fn implicit_tag(whole: [u8]) -> Tag {
+    if whole.is_empty() { return .Null }
+    // `$` also matches before a final line break, which a quoted scalar tagged `!` can have.
+    let v = if whole.len() > 1 && whole[whole.len() - 1] == '\n' { whole[0..whole.len() - 1] } else { whole }
+    match v[0] {
+        'y' | 'Y' | 't' | 'T' | 'f' | 'F' | 'o' | 'O' => if is_bool(v) { return .Bool },
+        'n' | 'N' => {
+            if is_bool(v) { return .Bool }
+            if any(v, "null", "Null", "NULL") { return .Null }
+        }
+        '~' => if v.len() == 1 { return .Null },
+        '=' => if v.len() == 1 { return .Value },
+        '!' | '&' | '*' => if v.len() == 1 { return .Other },
+        '<' => if std.bytes.eq(v, "<<") { return .Merge },
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' | '+' | '-' | '.' => {
+            if is_float(v) { return .Float }
+            if is_int(v) { return .Int }
+            if is_timestamp(v) { return .Timestamp }
+        }
+        _ => (),
+    }
+    .Str
+}
+
+priv fn any(v: [u8], a: [u8], b: [u8], c: [u8]) -> bool {
+    std.bytes.eq(v, a) || std.bytes.eq(v, b) || std.bytes.eq(v, c)
+}
+
+priv fn is_bool(v: [u8]) -> bool {
+    match v.len() {
+        2 => any(v, "no", "No", "NO") || any(v, "on", "On", "ON"),
+        3 => any(v, "yes", "Yes", "YES") || any(v, "off", "Off", "OFF"),
+        4 => any(v, "true", "True", "TRUE"),
+        5 => any(v, "false", "False", "FALSE"),
+        _ => false,
+    }
+}
+
+/// End of a run of digits and underscores.
+priv fn digits_end(v: [u8], from: u64) -> u64 {
+    let at = from
+    while is_digit(peek(v, at)) || peek(v, at) == '_' { at += 1 }
+    at
+}
+
+/// End of `(?::[0-5]?[0-9])*`.
+priv fn sixties_end(v: [u8], from: u64) -> u64 {
+    let at = from
+    while peek(v, at) == ':' && is_digit(peek(v, at + 1)) {
+        at += if peek(v, at + 1) <= '5' && is_digit(peek(v, at + 2)) { 3 } else { 2 }
+    }
+    at
+}
+
+/// Whether `v[from..]` is empty or an exponent with a sign.
+priv fn is_exponent(v: [u8], from: u64) -> bool {
+    if from == v.len() { return true }
+    if (v[from] | 32) != 'e' || (peek(v, from + 1) != '-' && peek(v, from + 1) != '+') { return false }
+    let at = from + 2
+    while is_digit(peek(v, at)) { at += 1 }
+    at == v.len() && at > from + 2
+}
+
+priv fn is_float(v: [u8]) -> bool {
+    let at: u64 = if v[0] == '+' || v[0] == '-' { 1 } else { 0 }
+    if peek(v, at) == '.' {
+        let rest = v[at + 1..v.len()]
+        if any(rest, "inf", "Inf", "INF") { return true }
+        if at != 0 { return false }
+        return any(rest, "nan", "NaN", "NAN") || (is_digit(peek(v, 1)) && is_exponent(v, digits_end(v, 1)))
+    }
+    if !is_digit(peek(v, at)) { return false }
+    at = digits_end(v, at)
+    if peek(v, at) == '.' { return is_exponent(v, digits_end(v, at + 1)) }
+    let after = sixties_end(v, at)
+    after != at && peek(v, after) == '.' && digits_end(v, after + 1) == v.len()
+}
+
+priv fn is_int(v: [u8]) -> bool {
+    let at: u64 = if v[0] == '+' || v[0] == '-' { 1 } else { 0 }
+    let n = v.len()
+    if !is_digit(peek(v, at)) { return false }
+    if v[at] != '0' {
+        at = digits_end(v, at)
+        return sixties_end(v, at) == n
+    }
+    at += 1
+    if at == n { return true }
+    let base: u8 = if v[at] == 'b' { 2 } else if v[at] == 'x' { 16 } else { 8 }
+    if base != 8 { at += 1 }
+    if at == n { return false }
+    while at < n {
+        let c = v[at]
+        let ok = if base == 16 { is_class(c, 32) } else { is_digit(c) && c - '0' < base }
+        if !ok && c != '_' { return false }
+        at += 1
+    }
+    true
+}
+
+/// The implicit resolver's pattern: a full date alone, or a looser date with a time.
+priv fn is_timestamp(v: [u8]) -> bool {
+    let .Some(t) = read_stamp(v) else { return false }
+    t.timed || v.len() == 10
+}
+
+priv struct Stamp {
+    year: i64 = 0, month: i64 = 0, day: i64 = 0, timed: bool = false, hour: i64 = 0, minute: i64 = 0,
+    second: i64 = 0, micros: i64 = 0, zoned: bool = false, offset: i64 = 0,
+}
+
+/// One or two digits at `at`, exactly two if `two`. -1 if there are none.
+priv fn short_number(v: [u8], mut at: u64, two: bool) -> i64 {
+    let a = peek(v, at)
+    let b = peek(v, at + 1)
+    if !is_digit(a) || (two && !is_digit(b)) { return -1 }
+    at += 1
+    let n = (a - '0').to_i64()
+    if !is_digit(b) { return n }
+    at += 1
+    n * 10 + (b - '0').to_i64()
+}
+
+priv fn skip_blanks(v: [u8], from: u64) -> u64 {
+    let at = from
+    while peek(v, at) == ' ' || peek(v, at) == '\t' { at += 1 }
+    at
+}
+
+/// `SafeConstructor.timestamp_regexp`.
+priv fn read_stamp(v: [u8]) -> Option<Stamp> {
+    let t = Stamp {}
+    for i in 0..4 {
+        let c = peek(v, i)
+        if !is_digit(c) { return .None }
+        t.year = t.year * 10 + (c - '0').to_i64()
+    }
+    let at: u64 = 4
+    if peek(v, at) != '-' { return .None }
+    at += 1
+    t.month = short_number(v, mut at, false)
+    if t.month < 0 || peek(v, at) != '-' { return .None }
+    at += 1
+    t.day = short_number(v, mut at, false)
+    if t.day < 0 { return .None }
+    if at == v.len() { return .Some(t) }
+    if v[at] == 'T' || v[at] == 't' { at += 1 } else {
+        let next = skip_blanks(v, at)
+        if next == at { return .None }
+        at = next
+    }
+    t.timed = true
+    t.hour = short_number(v, mut at, false)
+    if t.hour < 0 || peek(v, at) != ':' { return .None }
+    at += 1
+    t.minute = short_number(v, mut at, true)
+    if t.minute < 0 || peek(v, at) != ':' { return .None }
+    at += 1
+    t.second = short_number(v, mut at, true)
+    if t.second < 0 { return .None }
+    if peek(v, at) == '.' {
+        at += 1
+        let unit: i64 = 100000
+        while is_digit(peek(v, at)) {
+            t.micros += (v[at] - '0').to_i64() * unit
+            unit /= 10
+            at += 1
+        }
+    }
+    if at == v.len() { return .Some(t) }
+    at = skip_blanks(v, at)
+    t.zoned = true
+    let sign = peek(v, at)
+    at += 1
+    if sign == '+' || sign == '-' {
+        let minutes = short_number(v, mut at, false) * 60
+        if minutes < 0 { return .None }
+        if peek(v, at) == ':' {
+            at += 1
+            let rest = short_number(v, mut at, true)
+            if rest < 0 { return .None }
+            minutes += rest
+        }
+        t.offset = if sign == '-' { 0 - minutes } else { minutes }
+    } else if sign != 'Z' { return .None }
+    if at == v.len() { .Some(t) } else { .None }
+}
+
+priv fn days_in(year: i64, month: i64) -> i64 {
+    if month == 2 { return if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 } }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+/// Raises where `datetime.date`, `datetime.datetime` or `datetime.timezone` do.
+priv fn check_stamp(whole: [u8]) -> Stamp fails { Stop } {
+    let v = if ends(whole, "\n") { whole[0..whole.len() - 1] } else { whole }
+    // No match is `None.groupdict()`: AttributeError.
+    let .Some(t) = read_stamp(v) else { fail Stop.Crash }
+    let dated = t.year >= 1 && t.month >= 1 && t.month <= 12 && t.day >= 1 && t.day <= days_in(t.year, t.month)
+    if !dated || t.hour > 23 || t.minute > 59 || t.second > 59 { fail Stop.Crash }
+    if t.offset >= 1440 || t.offset <= -1440 { fail Stop.Crash }
+    t
+}
+
+// ---- numbers ----
+
+/// An integer of any size, known by its remainders. Two integers below 2^126 with the same remainders
+/// are equal; `exact` is the value if it fits.
+@derive(Copy)
+priv struct Num {
+    parts: [u64; 4] = [0, 0, 0, 0],
+    exact: Option<i64> = .Some(0),
+}
+
+/// `n * by + more`, for `by` below 2^32.
+priv fn scale(n: Num, by: u64, more: Num) -> Num {
+    let out = Num {}
+    for i in 0..4 { out.parts[i] = (n.parts[i] * by + more.parts[i]) % PRIMES[i] }
+    out.exact = .None
+    if n.exact is .Some(a) {
+        if more.exact is .Some(b) {
+            out.exact = try { .Some(a.checked_mul(by.to_i64())?.checked_add(b)?) } catch { std.Overflow { .. } => .None }
+        }
+    }
+    out
+}
+
+priv fn small(x: u64) -> Num { Num { parts: [x, x, x, x], exact: .Some(x.to_i64()) } }
+
+priv fn negate(n: Num) -> Num {
+    let out = Num { exact: if n.exact is .Some(a) { Option<i64>.Some(0 - a) } else { .None } }
+    for i in 0..4 { out.parts[i] = (PRIMES[i] - n.parts[i]) % PRIMES[i] }
+    out
+}
+
+/// `v` without underscores and, for text beyond ASCII, with digits and spaces mapped to ASCII, as
+/// `int()` and `float()` do first.
+priv fn plain_number(v: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let ascii = std.bytes.is_ascii(v)
+    let at: u64 = 0
+    while at < v.len() {
+        let c = v[at]
+        if c == '_' {
+            at += 1
+        } else if ascii {
+            out.push_byte(c)
+            at += 1
+        } else if white_len(v, at) != 0 {
+            out.push_byte(' ')
+            at += white_len(v, at)
+        } else if c < 0x80 {
+            out.push_byte(c)
+            at += 1
+        } else {
+            let size: u64 = if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 }
+            let code = c.to_u32() & (0x7F >> size.to_u32())
+            for i in 1..size { code = code << 6 | (v[at + i].to_u32() & 0x3F) }
+            let digit: u8 = '?'
+            for zero in ZEROS { if code >= zero && code < zero + 10 { digit = '0' + (code - zero).to_u8() } }
+            out.push_byte(digit)
+            at += size
+        }
+    }
+}
+
+priv fn trim(v: [u8]) -> [u8] {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi && (v[lo] == ' ' || (v[lo] >= 9 && v[lo] <= 13)) { lo += 1 }
+    while hi > lo && (v[hi - 1] == ' ' || (v[hi - 1] >= 9 && v[hi - 1] <= 13)) { hi -= 1 }
+    v[lo..hi]
+}
+
+/// `int(v, base)`, for text from `plain_number`.
+priv fn python_int(whole: [u8], base: u64) -> Num fails { Stop } {
+    let v = trim(whole)
+    let negative = peek(v, 0) == '-'
+    let at: u64 = if negative || peek(v, 0) == '+' { 1 } else { 0 }
+    let mark = peek(v, at + 1) | 32
+    if peek(v, at) == '0' && ((base == 16 && mark == 'x') || (base == 8 && mark == 'o') || (base == 2 && mark == 'b')) {
+        at += 2
+    }
+    if at >= v.len() || (base == 10 && v.len() - at > MAX_DIGITS) { fail Stop.Crash }
+    let n = Num {}
+    while at < v.len() {
+        let c = v[at]
+        if !is_class(c, 32) || hex(c).to_u64() >= base { fail Stop.Crash }
+        n = scale(n, base, small(hex(c).to_u64()))
+        at += 1
+    }
+    if negative { negate(n) } else { n }
+}
+
+/// `construct_yaml_int`. `scratch` is overwritten.
+priv fn yaml_int(whole: [u8], mut scratch: std.bytes.Bytes) -> Num fails { Stop } {
+    // `replace('_', '')` comes before anything else, and `int()` maps wide digits after the prefixes
+    // are looked at; a wide zero must not look like an octal prefix.
+    let wide_start = whole.len() > 0 && !is_digit(first_mark(whole))
+    plain_number(whole, mut scratch)
+    let v: [u8] = scratch.view_of()
+    if v.is_empty() { fail Stop.Crash }
+    let negative = v[0] == '-'
+    if negative || v[0] == '+' { v = v[1..v.len()] }
+    if v.is_empty() { fail Stop.Crash }
+    let n = Num {}
+    if v[0] == '0' && !wide_start {
+        n = if peek(v, 1) == 'b' { python_int(v[2..v.len()], 2)? } else if peek(v, 1) == 'x' {
+            python_int(v[2..v.len()], 16)?
+        } else { python_int(v, 8)? }
+    } else {
+        let at: u64 = 0
+        loop {
+            let colon = std.bytes.find_byte(v, at, v.len(), ':')
+            n = scale(n, 60, python_int(v[at..colon], 10)?)
+            if colon == v.len() { break }
+            at = colon + 1
+        }
+    }
+    if negative { negate(n) } else { n }
+}
+
+/// The first byte after underscores and one sign.
+priv fn first_mark(v: [u8]) -> u8 {
+    let at: u64 = 0
+    while peek(v, at) == '_' { at += 1 }
+    if peek(v, at) == '-' || peek(v, at) == '+' { at += 1 }
+    while peek(v, at) == '_' { at += 1 }
+    peek(v, at)
+}
+
+/// `float(v)`, for lowercase text from `plain_number`.
+priv fn python_float(whole: [u8]) -> f64 fails { Stop } {
+    let v = trim(whole)
+    let negative = peek(v, 0) == '-'
+    let start: u64 = if negative || peek(v, 0) == '+' { 1 } else { 0 }
+    let body = v[start..v.len()]
+    if std.bytes.eq(body, "inf") || std.bytes.eq(body, "infinity") {
+        return if negative { -1.0 / 0.0 } else { 1.0 / 0.0 }
+    }
+    if std.bytes.eq(body, "nan") { return 0.0 / 0.0 }
+    let at: u64 = 0
+    while is_digit(peek(body, at)) { at += 1 }
+    let digits = at
+    if peek(body, at) == '.' {
+        at += 1
+        while is_digit(peek(body, at)) { at += 1 }
+        digits = at - 1
+    }
+    if digits == 0 { fail Stop.Crash }
+    if peek(body, at) == 'e' {
+        at += 1
+        if peek(body, at) == '+' || peek(body, at) == '-' { at += 1 }
+        if !is_digit(peek(body, at)) { fail Stop.Crash }
+        while is_digit(peek(body, at)) { at += 1 }
+    }
+    if at != body.len() { fail Stop.Crash }
+    let x = decimal(body)
+    if negative { 0.0 - x } else { x }
+}
+
+/// The value of a checked, unsigned decimal.
+priv fn decimal(body: [u8]) -> f64 {
+    let text = std.bytes.Bytes.with_capacity(body.len() + 2)
+    if body[0] == '.' { text.push_byte('0') }
+    for i in 0..body.len() {
+        text.push_byte(body[i])
+        if body[i] == '.' && !is_digit(peek(body, i + 1)) { text.push_byte('0') }
+    }
+    let owned = text.to_str() ?? "0"
+    // Too large is infinite in Python.
+    std.num.parse_f64(owned) ?? 1.0 / 0.0
+}
+
+/// `construct_yaml_float`; `.None` for the one NaN object that every `.nan` shares.
+priv fn yaml_float(whole: [u8], mut scratch: std.bytes.Bytes) -> Option<f64> fails { Stop } {
+    plain_number(whole, mut scratch)
+    for i in 0..scratch.len() {
+        let c = scratch.byte(i)
+        if c >= 'A' && c <= 'Z' { scratch.set(i, c | 32) }
+    }
+    let v: [u8] = scratch.view_of()
+    if v.is_empty() { fail Stop.Crash }
+    let negative = v[0] == '-'
+    if negative || v[0] == '+' { v = v[1..v.len()] }
+    if std.bytes.eq(v, ".nan") { return .None }
+    let sum: f64 = 0.0
+    if std.bytes.eq(v, ".inf") { sum = 1.0 / 0.0 } else if !has_byte(v, ':') { sum = python_float(v)? } else {
+        // Every part is converted first, then `digit * 60**n` raises OverflowError from n = 174 on.
+        let parts: Vec<f64> = []
+        let at: u64 = 0
+        loop {
+            let colon = std.bytes.find_byte(v, at, v.len(), ':')
+            parts.push(python_float(v[at..colon])?)
+            if colon == v.len() { break }
+            at = colon + 1
+        }
+        if parts.len() > 174 { fail Stop.Crash }
+        // From 60**14 on `base` is rounded at every step, where Python rounds once. It only matters
+        // for whether two such keys, written differently, are equal.
+        let base: f64 = 1.0
+        for i in 0..parts.len() {
+            sum += parts[parts.len() - 1 - i] * base
+            base *= 60.0
+        }
+    }
+    .Some(if negative { 0.0 - sum } else { sum })
+}
+
+// ---- base64 ----
+
+priv fn sextet(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { return c - 'A' }
+    if c >= 'a' && c <= 'z' { return c - 'a' + 26 }
+    if is_digit(c) { return c - '0' + 52 }
+    if c == '+' { 62 } else if c == '/' { 63 } else { 64 }
+}
+
+/// `base64.decodebytes(v)` into `out`. Characters outside the alphabet are skipped.
+priv fn decode_base64(v: [u8], mut out: std.bytes.Bytes) fails { Stop } {
+    out.clear()
+    if !std.bytes.is_ascii(v) { fail Stop.Yaml }
+    let place: u64 = 0
+    let pads: u64 = 0
+    let left: u32 = 0
+    for c in v {
+        if c == '=' {
+            if place >= 2 {
+                pads += 1
+                if place + pads >= 4 { return }
+            }
+            continue
+        }
+        let six = sextet(c).to_u32()
+        if six == 64 { continue }
+        pads = 0
+        if place != 0 {
+            let shift: u32 = 6 - 2 * place.to_u32()
+            out.push_byte((left << (6 - shift) | six >> shift).to_u8())
+            left = six & ((1u32 << shift) - 1)
+        } else { left = six }
+        place = (place + 1) % 4
+    }
+    if place != 0 { fail Stop.Yaml }
+}
+
+priv const ALPHABET: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// `base64.b64encode(v)`.
+priv fn encode_base64(v: [u8], mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < v.len() {
+        let bits = v[at].to_u32() << 16 | peek(v, at + 1).to_u32() << 8 | peek(v, at + 2).to_u32()
+        let have = v.len() - at
+        out.push_byte(ALPHABET[(bits >> 18).to_u64()])
+        out.push_byte(ALPHABET[(bits >> 12 & 63).to_u64()])
+        out.push_byte(if have > 1 { ALPHABET[(bits >> 6 & 63).to_u64()] } else { '=' })
+        out.push_byte(if have > 2 { ALPHABET[(bits & 63).to_u64()] } else { '=' })
+        at += 3
+    }
+}
