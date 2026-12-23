@@ -19,9 +19,7 @@ priv const FILES_PER_WORKER: u64 = 16
 pub fn Scanner.scan_files(s: Scanner, files: Vec<str>, root: str, cores: u64) -> detect_secrets.state.Collection
 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError, std.sys.IoError } {
     let all = detect_secrets.state.Collection.new()
-    for f in move s.find_secrets(files, root, cores)? {
-        all.add(move f.secret)
-    }
+    for f in move s.find_secrets(files, root, cores)? { all.add_as(f.file, move f.secret) }
     all
 }
 
@@ -54,7 +52,7 @@ needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError, std.sys.
 pub fn Scanner.scan_each(s: Scanner, files: Vec<str>, cores: u64) -> detect_secrets.state.Collection
 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError } {
     let all = detect_secrets.state.Collection.new()
-    for f in move s.find_each(files, cores)? { all.add(move f.secret) }
+    for f in move s.find_each(files, cores)? { all.add_as(f.file, move f.secret) }
     all
 }
 

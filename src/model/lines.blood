@@ -136,35 +136,9 @@ pub fn Lines.unstripped(lines: Lines, index: u64) -> [u8] {
     text[lo..end]
 }
 
-/// Where `text[lo..hi].rstrip()` ends.
+/// Where `text[lo..hi].rstrip()` ends. Most lines end in a character that plainly isn't a space.
 @inline
 priv fn rstrip_end(text: [u8], lo: u64, hi: u64) -> u64 {
     if hi > lo && text[hi - 1] > ' ' && text[hi - 1] < 128 { return hi }
-    rstrip_slow(text, lo, hi)
-}
-
-@inline(never)
-priv fn rstrip_slow(text: [u8], lo: u64, end: u64) -> u64 {
-    let hi = end
-    while hi > lo {
-        let c = text[hi - 1]
-        let size: u64 = if c < 128 {
-            if c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) { 1 } else { 0 }
-        } else if hi - lo >= 2 && text[hi - 2] == 0xc2 {
-            if c == 0x85 || c == 0xa0 { 2 } else { 0 }
-        } else if hi - lo >= 3 && is_wide_space(text[hi - 3], text[hi - 2], c) { 3 } else { 0 }
-        if size == 0 { break }
-        hi -= size
-    }
-    hi
-}
-
-/// Whether three bytes of UTF-8 are a character `str.isspace` accepts.
-priv fn is_wide_space(a: u8, b: u8, c: u8) -> bool {
-    match a {
-        0xe1 => b == 0x9a && c == 0x80,
-        0xe2 => (b == 0x80 && (c <= 0x8a || c == 0xa8 || c == 0xa9 || c == 0xaf)) || (b == 0x81 && c == 0x9f),
-        0xe3 => b == 0x80 && c == 0x80,
-        _ => false,
-    }
+    lo + detect_secrets.pytext.strip_end(text[lo..hi])
 }

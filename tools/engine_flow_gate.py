@@ -29,15 +29,16 @@ ALLOWLIST = 'detect_secrets.filters.allowlist.is_line_allowlisted'
 
 
 def build_with_fakes() -> Path:
-    """The probe, with the engine and model from `src` and everything else faked."""
+    """The probe, with the engine, model and state from `src` and everything else faked."""
     top = CACHE / 'engine-fakes'
     shutil.rmtree(top / 'src', ignore_errors=True)
     (top / 'src').mkdir(parents=True)
     for name in ('package.blood', 'package.lock'):
         shutil.copy(ROOT / name, top)
-    for part in ('engine', 'model'):
+    for part in ('engine', 'model', 'state'):
         shutil.copytree(ROOT / 'src' / part, top / 'src' / part)
-    shutil.copy(ROOT / 'src/engine_probe.blood', top / 'src')
+    for name in ('engine_probe.blood', 'version.blood'):
+        shutil.copy(ROOT / 'src' / name, top / 'src')
     shutil.copy(ROOT / 'tools/engine_fakes/fakes.blood', top / 'src')
     subprocess.run(
         [str(BLOOD), 'build', 'detect_secrets.engine_probe.main', '-o', str(top / 'probe')],
@@ -155,7 +156,7 @@ def reference(state, mode: str, root: str, files):
         found = SecretsCollection()
         for name in files:
             found.scan_file(name)
-        return [(name, secret) for name, group in found.data.items() for secret in group]
+        return list(found)
     if mode == 'allowlisted':
         rows = []
         for name in files:
@@ -180,7 +181,7 @@ def reference(state, mode: str, root: str, files):
     secrets_collection.get_settings = scan.get_settings
     found = secrets_collection.SecretsCollection(root=root)
     found.scan_files(*files, num_processors=2)
-    return [(name, secret) for name, group in found.data.items() for secret in group]
+    return list(found)
 
 
 def rows_of(data: bytes):
@@ -200,6 +201,9 @@ SWITCHES = ['', '', '', 'INI', 'YAML', 'HEAD', 'INI NONE', 'YAML NONE', 'HEAD NO
             'INI YAML', 'HEAD YAML', 'YAML K1LONE', 'YAML K1LONE SKIPLINE', 'YAML LONE K2', 'YAML LONE9 K19']
 FAILURES = ['RAISE', 'ENDLESS', 'CANNOT', 'YAML K9LONE', 'INI RAISE']
 NAMES = ['a.py', 'b.yaml', 'c.txt', 'd', 'e.go', 'skipfile.py', 'sub/f.txt', 'back\\slash.txt', 'sub/g.yaml', 'link.txt']
+
+
+ODD = ['./b.yaml', './/d', '.\\a.py', 'sub\\f.txt', 'sub\\..\\d', 'sub/../back\\slash.txt', './sub/./g.yaml', '../top/c.txt']
 
 
 def random_file(rng: random.Random) -> bytes:
@@ -222,6 +226,7 @@ def check_flow(probe: Path, rounds: int, rng: random.Random) -> bool:
         for name in NAMES[:-1]:
             (base / 'top' / name).write_bytes(random_file(rng))
         (base / 'top/link.txt').symlink_to('c.txt')
+        (base / 'to\\p').symlink_to('top')
         os.mkfifo(base / 'top/pipe.txt')
         # What a backslash turns into, sometimes.
         if rng.random() < 0.5:
@@ -230,8 +235,8 @@ def check_flow(probe: Path, rounds: int, rng: random.Random) -> bool:
         for _ in range(12):
             mode = rng.choice(['files', 'files', 'custom', 'hook', 'allowlisted', 'string'])
             cwd, root = rng.choice([('top', ''), ('top', '.'), ('.', 'top'), ('.', './top/'), ('top/sub', '..'),
-                                    ('.', str(base / 'top'))])
-            files = rng.sample([*NAMES, 'nope', 'sub', './a.py', 'sub/../c.txt'], rng.choice([1, 1, 2, 5]))
+                                    ('.', str(base / 'top')), ('.', 'to\\p'), ('top/sub', '../../top/sub/..')])
+            files = rng.sample([*NAMES, 'nope', 'sub', './a.py', 'sub/../c.txt', *ODD], rng.choice([1, 1, 2, 5]))
             if rng.random() < 0.25:
                 # Enough for several workers.
                 files = rng.choices(files + NAMES[:-1], k=rng.randrange(40, 90))
@@ -267,16 +272,18 @@ def check_flow(probe: Path, rounds: int, rng: random.Random) -> bool:
                     else:
                         same = True
                     rows = [tuple(got[i:i + 6]) for i in range(0, len(got), 6)]
-                    # A set keeps the first of equal secrets; the probe prints all of them, in order.
-                    first = {}
-                    for row in rows:
-                        first.setdefault((row[0], row[1], row[2], row[4]), row)
-                    expected = {}
-                    for name, s in want:
-                        expected.setdefault((name, s.filename, s.type, s.secret_hash), (
-                            name, s.filename, s.type, str(s.line_number), s.secret_hash, s.secret_value))
+                    expected = [
+                        (name, s.filename, s.type, str(s.line_number), s.secret_hash, s.secret_value) for name, s in want
+                    ]
+                    if mode in ('string', 'allowlisted'):
+                        # The probe prints these as found. A plugin's answer is a set, so its order is random.
+                        rows, expected = sorted(set(rows)), sorted(set(expected))
                     counts['secrets'] += len(expected)
-                    same = same and first == expected and run.returncode == 0
+                    counts['filed under another name'] += sum(row[0] != row[1] for row in expected)
+                    # Equal secrets with different names of their own tie in Python's sort, and then a
+                    # set's random order decides. Everything the sort looks at must match in order.
+                    keys = [[(r[0], r[2], r[3], r[4]) for r in part] for part in (rows, expected)]
+                    same = same and keys[0] == keys[1] and sorted(rows) == sorted(expected) and run.returncode == 0
                 if not same or len(answers) > 1:
                     bad += 1
                     if bad <= 3:
@@ -285,8 +292,8 @@ def check_flow(probe: Path, rounds: int, rng: random.Random) -> bool:
                         if isinstance(want, str):
                             print('   want', want, 'got', got)
                         else:
-                            print('   missing', sorted(set(expected.values()) - set(first.values()))[:4])
-                            print('   extra  ', sorted(set(first.values()) - set(expected.values()))[:4])
+                            print('   missing', sorted(set(expected) - set(rows))[:4])
+                            print('   extra  ', sorted(set(rows) - set(expected))[:4])
         os.chdir(home)
         if not bad:
             shutil.rmtree(base)

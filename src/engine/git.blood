@@ -60,7 +60,7 @@ pub fn Tracked.parse(move text: str) -> Tracked {
     while i < b.len() {
         // Git quotes every ASCII control character, so only `\n` and the wide ones can appear.
         if ascii { i = std.bytes.find_byte(b, i, b.len(), '\n') }
-        let size = if i < b.len() { line_ending(b, i) } else { 0 }
+        let size = detect_secrets.pytext.line_break_at(b, i)
         if size > 0 {
             if b[i] != '\n' { broken = true }
             at.push(Range { lo, hi: i })
@@ -81,19 +81,16 @@ pub fn Tracked.parse(move text: str) -> Tracked {
     Tracked { text, at, broken }
 }
 
-priv fn line_ending(b: [u8], i: u64) -> u64 {
-    if b[i] == '\n' { return 1 }
-    if b[i] == 0xc2 && i + 1 < b.len() && b[i + 1] == 0x85 { return 2 }
-    if b[i] == 0xe2 && i + 2 < b.len() && b[i + 1] == 0x80 && (b[i + 2] == 0xa8 || b[i + 2] == 0xa9) { return 3 }
-    0
-}
-
 /// `get_root_directory`: the top of the work tree around `dir`, or around the working directory if
 /// `dir` is empty. `.None` when git says there is none; git prints why by itself.
 pub fn top_level(dir: str) -> Option<str> needs { std.sys.Process } fails { std.sys.IoError } {
     let out = run(dir, ["rev-parse", "--show-toplevel"], .Inherit)?
     let .Some(text) = out else { return .None }
-    .Some(strip(text))
+    let from = detect_secrets.pytext.strip_start(text)
+    let end = detect_secrets.pytext.strip_end(text)
+    if from >= end { return .Some("") }
+    let name: view str = text[from..end]
+    .Some(name.to_owned())
 }
 
 /// `git -C top ls-files`. `.None` when git fails.
@@ -119,23 +116,4 @@ needs { std.sys.Process } fails { std.sys.IoError } {
         std.Malformed { .. } => fail std.sys.io(.Invalid, "git output")
     }
     .Some(text)
-}
-
-/// Python's `str.strip()`.
-priv fn strip(s: str) -> str {
-    let one = detect_secrets.model.Lines.new()
-    one.push(s)
-    one.rstrip()
-    let end = one.line(0).len()
-    let start: u64 = 0
-    for c in s.chars() {
-        let space = c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xa0
-            || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f
-            || c == 0x205f || c == 0x3000
-        if !space { break }
-        start += if c < 0x80 { 1 } else if c < 0x800 { 2 } else { 3 }
-    }
-    if start >= end { return "" }
-    let kept: view str = s[start..end]
-    kept.to_owned()
 }
