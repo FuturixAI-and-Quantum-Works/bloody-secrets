@@ -367,6 +367,9 @@ def mutate(rng, text):
 def mutations(rng, corpus, count):
     seen = {}
     while len(seen) < count:
+        if rng.random() < .05:
+            seen.setdefault(token(rng) + rng.choice(['', '', ' x', '\nx']))
+            continue
         parts = []
         for _ in range(rng.choice([1, 1, 2, 3])):
             parts.append(rng.choice([
@@ -390,6 +393,9 @@ def long_lines(rng, corpus):
         ';'.join(f'"{bits(rng, ALNUM, 30)}"' for _ in range(400)), 'secret' * 3000, 'password="' * 400, "'a" * 2000,
         'key=' + '"' * 500, 'a`b' * 300 + ' == secret', '1.2.3.4 ' * 500, '"' + 'deadbeef01' * 900 + '"', '"' + '7' * 4300 + '"',
         '"' + '7' * 4301 + '"', '"' + '1234567890' * 431 + '"', 'eyJ' * 1500 + '.', 'sk-' * 1500, '://a:b@' * 700, 'aws' * 300 + 'key' * 300,
+        'secret= `a ' * 60, 'secret= `a ' * 60 + '`', 'secret= `a ' * 30 + 'b`; ' + 'secret `a ' * 30, 'secret `a,` ' * 40 + '`;',
+        '`a ' * 80 + '` == secret', '`a` ' * 40 + '== password `b', '"a` ' * 30 + '` == x == secret', 'secret ' * 200 + '= "x"',
+        '"v" ==' + ' ' * 300 + 'secret', '"v" != ' + 'x' * 300 + 'secret', '"v" == ' + '\u00e9' * 150 + 'secret', ' ' * 300 + 'secret',
     ]
     return lines
 
