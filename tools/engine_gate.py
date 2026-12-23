@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the engine's file listing, path rules and line splitting against the Python reference.
+"""Check the engine's file listing, reading of git's index, path rules and line splitting against the Python reference.
 
 Run with the reference interpreter: .venv-extras/bin/python tools/engine_gate.py [--trees N] [--seed N]
 """
@@ -30,7 +30,7 @@ NAMES = [
     'quo"te', 'back\\slash', '-dash', '.hidden', '..dots', '...', 'sep\u2028x', 'nel\u0085y', 'long' * 9, 'a.b', 'a-b', 'aa',
 ]
 IDENTITY = {
-    'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_AUTHOR_NAME': 'x', 'GIT_AUTHOR_EMAIL': 'x@x',
+    'GIT_AUTHOR_NAME': 'x', 'GIT_AUTHOR_EMAIL': 'x@x',
     'GIT_COMMITTER_NAME': 'x', 'GIT_COMMITTER_EMAIL': 'x@x',
 }
 
@@ -371,6 +371,176 @@ def check_scan(probe: Path, trees, mode: str) -> bool:
     return not bad
 
 
+# Settings in the repository's own configuration, and whether they go wrong on purpose.
+CONFIGS = [
+    'core.quotePath false', 'core.quotePath true', 'core.bare true', 'core.bare maybe', 'core.fsmonitor true',
+    'core.worktree ..', 'core.sparseCheckout true', 'core.untrackedCache true', 'core.commitGraph maybe',
+    'core.ignoreCase true', 'core.autocrlf input', 'core.autocrlf maybe', 'index.sparse maybe', 'index.threads 1',
+    'feature.manyFiles true', 'feature.manyFiles maybe', 'pack.useSparse maybe', 'fetch.writeCommitGraph maybe',
+    'alias.ls-files status', 'pager.ls-files cat', 'advice.addEmbeddedRepo maybe', 'extensions.worktreeConfig true',
+    'extensions.objectFormat sha256', 'extensions.nonsense 1', 'core.repositoryFormatVersion 1',
+    'core.repositoryFormatVersion 7', 'include.path extra', 'user.name someone', 'color.ui auto', 'branch.a.remote origin',
+    'branch.autoSetupMerge maybe', 'push.default nonsense', 'i18n.commitEncoding x', 'submodule.recurse true',
+]
+VARIABLES = [
+    *[{}] * 25, {'GIT_EDITOR': 'vi'}, {'GIT_INDEX_FILE': '.git/other'}, {'GIT_DIR': 'nested/.git'},
+    {'GIT_WORK_TREE': '..'}, {'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'core.quotePath', 'GIT_CONFIG_VALUE_0': 'false'},
+    {'GIT_CONFIG_GLOBAL': 'extra'}, {'GIT_LITERAL_PATHSPECS': '1'}, {'GIT_CEILING_DIRECTORIES': '/tmp'},
+]
+
+
+def damage(rng: random.Random, data: bytearray) -> None:
+    for _ in range(rng.choice([1, 1, 3]) if data else 0):
+        # The header, and the flags and name of an entry, are where reading can go differently.
+        at = rng.choice([rng.randrange(12), rng.randrange(len(data)), 12 + rng.randrange(60, 90), len(data) - rng.randrange(20, 60)])
+        at = min(max(at, 0), len(data) - 1)
+        data[at] = rng.choice([0, 1, 0x40, 0x80, 0xff, data[at] ^ (1 << rng.randrange(8))])
+
+
+def check_damage(probe: Path, count: int, rng: random.Random) -> bool:
+    """Many damaged copies of a few small indexes."""
+    counts, bad = Counter(), 0
+    top = Path(tempfile.mkdtemp(prefix='engine-damage-')).resolve()
+    git(top, 'init', '-q')
+    index = top / '.git/index'
+    sources = []
+    for names in (['a'], ['a', 'b', 'ab', 'dir/x', 'q"'], ['n' * 60, 'm/' + 'o' * 7, 'm.x', 'm0'] + [f'f{i}' for i in range(9)]):
+        for name in names:
+            (top / name).parent.mkdir(exist_ok=True)
+            (top / name).write_text(name)
+        git(top, 'add', '.')
+        sources.append(index.read_bytes())
+        git(top, 'write-tree')
+        sources.append(index.read_bytes())
+        git(top, 'update-index', '--skip-worktree', names[0])
+        sources.append(index.read_bytes())
+    for _ in range(count):
+        data = bytearray(rng.choice(sources))
+        damage(rng, data)
+        if rng.random() < 0.1:
+            del data[rng.randrange(len(data)):]
+        index.write_bytes(data)
+        got = subprocess.run([probe, 'index', str(top)], capture_output=True)
+        want = subprocess.run(['git', '-C', str(top), 'ls-files'], capture_output=True)
+        counts['read' if got.returncode == 0 else 'left to git'] += 1
+        counts['git refuses'] += want.returncode != 0
+        if got.returncode != 3 and (got.returncode or want.returncode or got.stdout != want.stdout):
+            bad += 1
+            if bad <= 5:
+                print(f'FAIL {data.hex()}: engine {got.returncode} {got.stdout}, git {want.returncode} {want.stdout} {want.stderr}')
+    shutil.rmtree(top)
+    print(f'damaged index: {bad} wrong; ' + ', '.join(f'{n} {k}' for k, n in counts.items()))
+    return not bad
+
+
+def change_repository(rng: random.Random, top: Path, home: Path) -> str:
+    """Do something to the repository or its surroundings that may change what `ls-files` prints."""
+    paths = [os.path.relpath(p, top) for p in everything(top) if not os.path.isdir(p)] or ['a']
+    index = top / '.git/index'
+    what = rng.choice([
+        'nothing', 'add', 'intent', 'flags', 'conflict', 'update-index', 'sparse', 'config', 'config', 'config', 'global',
+        'damage', 'damage', 'damage', 'damage', 'head', 'cut', 'garbage', 'lose', 'commit',
+    ])
+    if what == 'add':
+        (top / rng.choice(['tab\there', 'x\x01\x7f\x1b', 'caf\u00e9 "q"', '\u2028', 'a' * 200, 'n\n', '\\'])).write_text('x')
+        git(top, 'add', '.')
+    elif what == 'intent':
+        (top / 'later').write_text('x')
+        git(top, 'add', '-N', 'later')
+    elif what == 'flags':
+        for path in rng.sample(paths, min(3, len(paths))):
+            git(top, 'update-index', rng.choice(['--skip-worktree', '--assume-unchanged']), path)
+    elif what == 'conflict':
+        blob = subprocess.run(['git', '-C', str(top), 'hash-object', '-w', '--stdin'], input=b'x', capture_output=True)
+        stages = rng.sample([1, 2, 3], rng.randint(1, 3))
+        lines = ''.join(f'100644 {blob.stdout.decode().strip()} {n}\tboth {n % 2}\n' for n in stages)
+        subprocess.run(['git', '-C', str(top), 'update-index', '--index-info'], input=lines.encode(), capture_output=True)
+    elif what == 'update-index':
+        what = rng.choice(['--index-version=4', '--index-version=3', '--split-index', '--untracked-cache', '--fsmonitor-valid a'])
+        git(top, 'update-index', *what.split())
+    elif what == 'sparse':
+        git(top, 'sparse-checkout', 'init', '--cone', rng.choice(['--sparse-index', '--no-sparse-index']))
+        git(top, 'sparse-checkout', 'set', 'a')
+    elif what in ('config', 'global'):
+        key, _, value = rng.choice(CONFIGS).partition(' ')
+        if what == 'global':
+            subprocess.run(['git', 'config', '--file', str(home / '.gitconfig'), key, value], check=True)
+        else:
+            subprocess.run(['git', 'config', '--file', str(top / '.git/config'), key, value], capture_output=True)
+        what = f'{what} {key} {value}'
+    elif what == 'commit':
+        git(top, 'commit', '-qm', 'y')
+        if rng.random() < 0.5:
+            git(top, 'gc', '-q')
+        git(top, 'write-tree')
+    elif not index.is_file():
+        return 'no index'
+    elif what in ('damage', 'cut', 'garbage'):
+        data = bytearray(index.read_bytes())
+        if what == 'cut':
+            del data[rng.randrange(len(data)):]
+        elif what == 'garbage':
+            data[-20:-20] = rng.choice([b'link', b'sdir', b'FSMN', b'ABCD', b'abcd', b'\0\0\0\0']) + struct.pack('>I', 4) + b'zzzz'
+        else:
+            damage(rng, data)
+        index.write_bytes(data)
+    elif what == 'head':
+        what = rng.choice(['ref: refs/heads/none\n', 'junk\n', '', 'ref: elsewhere\n', '0' * 40 + '\n', 'ref:refs/heads/a'])
+        (top / '.git/HEAD').write_text(what)
+    elif what == 'lose':
+        victim = top / '.git' / rng.choice(['index', 'config', 'objects', 'refs', 'HEAD'])
+        shutil.rmtree(victim) if victim.is_dir() else victim.unlink(missing_ok=True)
+        what = f'lose {victim.name}'
+    return what
+
+
+def check_index(probe: Path, trees: int, rng: random.Random) -> bool:
+    """The engine's own reading of git's index against `git ls-files`, byte for byte."""
+    counts, bad = Counter(), 0
+    for _ in range(trees):
+        box = Path(tempfile.mkdtemp(prefix='engine-index-')).resolve()
+        base, home = box / 'x', box / 'home'
+        base.mkdir()
+        home.mkdir()
+        make_tree(rng, base)
+        (home / 'extra').write_text('[core]\nquotePath = false\n')
+        (base / 'top/extra').write_text('[core]\nquotePath = false\n')
+        old = os.environ['HOME']
+        os.environ['HOME'] = str(home)
+        done = []
+        for _ in range(8):
+            done.append(change_repository(rng, base / 'top', home) if (base / 'top/.git').is_dir() else 'no repository')
+            extra = rng.choice(VARIABLES)
+            for top in (base / 'top', base / 'top/nested', base / 'top/module', base / 'tree', base / 'top/bare.git', base):
+                if not top.is_dir():
+                    continue
+                env = {**os.environ, **extra}
+                got = subprocess.run([probe, 'index', str(top)], cwd=base / 'top', env=env, capture_output=True)
+                want = subprocess.run(['git', '-C', str(top), 'ls-files'], cwd=base / 'top', env=env, capture_output=True)
+                # The engine always asks git for the top first, and stops if git refuses.
+                asked = subprocess.run(
+                    ['git', '-C', str(top), 'rev-parse', '--show-toplevel'], cwd=base / 'top', env=env, capture_output=True,
+                )
+                if asked.returncode or os.fsdecode(asked.stdout).strip() != str(top):
+                    counts['another top or none'] += 1
+                    continue
+                counts['read' if got.returncode == 0 else 'left to git'] += 1
+                counts['quoted names'] += want.stdout.count(b'\n"') if got.returncode == 0 else 0
+                if got.returncode == 3 and not got.stdout and not got.stderr:
+                    counts['git refuses'] += want.returncode != 0
+                elif got.returncode or want.returncode or got.stdout != want.stdout:
+                    bad += 1
+                    if bad <= 5:
+                        print(f'FAIL {top} after {done}, {extra}: engine {got.returncode}, git {want.returncode} {want.stderr[:200]}')
+            if any(word.startswith(('damage', 'cut', 'garbage', 'lose', 'config', 'global')) for word in done) and rng.random() < 0.7:
+                break
+        os.environ['HOME'] = old
+        subprocess.run(['chmod', '-R', 'u+rwx', str(box)], check=True)
+        shutil.rmtree(box)
+    print(f'index: {bad} wrong; ' + ', '.join(f'{n} {k}' for k, n in counts.items()))
+    return not bad
+
+
 def record(data: bytes) -> bytes:
     return struct.pack('<I', len(data)) + data
 
@@ -476,6 +646,8 @@ def main() -> int:
             lambda broken=broken: check_scan(probe, [troubles, REF], f'hook+{broken}')
             for broken in ('file', 'line', 'secret', 'file+line', 'line+secret')
         ),
+        lambda: check_damage(probe, args.trees * 20, rng),
+        lambda: check_index(probe, args.trees * 2, rng),
         lambda: check_listing(probe, args.trees, rng, django),
         lambda: check_listing(probe, args.trees * 2, rng, make=make_loops),
     ]

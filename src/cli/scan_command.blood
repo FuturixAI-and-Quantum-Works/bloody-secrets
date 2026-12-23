@@ -61,7 +61,7 @@ needs {
 
 /// `get_files_to_scan`.
 priv fn list(options: Options, workers: u64) -> Vec<str>
-needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
     try { detect_secrets.engine.list_files_with(options.paths, options.all_files, options.custom_root, workers)? } catch {
         // Python can carry a file name that isn't UTF-8. The engine reports it instead.
         std.sys.IoError { kind: .Invalid, path } => fail .NotPorted("$path, which is not ported yet"),
