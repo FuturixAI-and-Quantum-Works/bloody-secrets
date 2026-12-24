@@ -8,7 +8,7 @@ downloads="$(mktemp -d)"
 
 if [ "$(uname)" = Darwin ]; then
     export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
-    brew install -q hyperfine gnu-sed
+    brew install -q hyperfine gnu-sed gnu-tar
     # Messages differ between 3.12 releases, and Homebrew only has the last one.
     python="$HOME/.cache/bloody-secrets/python-3.12.3"
     if [ ! -x "$python/bin/python3" ]; then
@@ -19,8 +19,11 @@ if [ "$(uname)" = Darwin ]; then
         tar -xzf "$downloads/python.tar.gz" -C "$python" --strip-components=1
     fi
     mkdir -p .cache/bin
-    ln -sf "$python/bin/python3" .cache/bin/python3
+    # Not a link: this Python looks for its library next to the path it was started by.
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$python/bin/python3" > .cache/bin/python3
+    chmod +x .cache/bin/python3
     ln -sf "$(brew --prefix)/bin/gsed" .cache/bin/sed
+    ln -sf "$(brew --prefix)/bin/gtar" .cache/bin/tar
     if [ -n "${GITHUB_PATH:-}" ]; then echo "$PWD/.cache/bin" >> "$GITHUB_PATH"; fi
 else
     sudo apt-get update -qq

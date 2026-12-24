@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# tools/release.sh: builds the programs of a release, compares them with the original, and packs them
-# into `dist`. Needs `tools/setup.sh` and, for the static programs, `musl-dev`.
+# tools/release.sh: builds the programs of a release for this machine, compares them with the original,
+# and packs them into `dist`. Needs `tools/setup.sh` and, for the static programs, `musl-dev`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export BLOOD_CC="${BLOOD_CC:-clang-19}"
 toolchain="$HOME/.blood/toolchains/v$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)"
 rm -rf dist && mkdir dist
 
@@ -23,7 +22,22 @@ pack() { # pack NAME: compares and packs what the environment asks for.
     done
 }
 
-# Without `BLOOD_NO_RELR`, glibc 2.36 is needed, which Ubuntu 22.04 doesn't have.
-BLOOD_NO_RELR=1 pack x86_64-linux
-DS_TARGET=x86_64-unknown-linux-musl pack x86_64-linux-static
-(cd dist && sha256sum ./*.tar.gz | sed 's| \./| |' > SHA256SUMS && cat SHA256SUMS)
+case "$(uname -sm)" in
+    'Linux x86_64')
+        export BLOOD_CC="${BLOOD_CC:-clang-19}"
+        # Without `BLOOD_NO_RELR`, glibc 2.36 is needed, which Ubuntu 22.04 doesn't have.
+        BLOOD_NO_RELR=1 pack x86_64-linux
+        DS_TARGET=x86_64-unknown-linux-musl pack x86_64-linux-static
+        ;;
+    'Linux aarch64')
+        # The default needs Armv8.2, which the Raspberry Pi 4 doesn't have.
+        export BLOOD_CC="${BLOOD_CC:-clang-19}" BLOOD_CPU=generic
+        BLOOD_NO_RELR=1 pack aarch64-linux
+        DS_TARGET=aarch64-unknown-linux-musl pack aarch64-linux-static
+        ;;
+    'Darwin arm64')
+        export BLOOD_CC="${BLOOD_CC:-clang}"
+        pack aarch64-macos
+        ;;
+    *) echo "no release for $(uname -sm)" >&2; exit 1 ;;
+esac
