@@ -84,7 +84,7 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     let covers = false
     for d in starts { if d.real == place.base { covers = true } }
 
-    let workers = worker_count(cores)
+    let workers = std.num.min(worker_count(cores), MOST_WALKERS)
     let git_dir = if root.is_empty() { "" } else { place.base.clone() }
     let (found, answer) = walk(place, starts, git_dir, workers)?
     for name in move found.files { listed.push(name) }
@@ -108,6 +108,10 @@ priv fn reachable(p: Place, move files: Vec<str>) -> Vec<str> needs { std.sys.Fs
     for i in seen { out.push(files[i].clone()) }
     out
 }
+
+/// More threads than this list a tree no faster. Opening a directory changes a table that all threads of the
+/// process share, so they mostly wait for each other. On 16 CPUs, 16 were slower than 8 for trees of any size.
+priv const MOST_WALKERS: u64 = 8
 
 /// How many workers `cores` asks for.
 priv fn worker_count(cores: u64) -> u64 needs { std.tasks.Tasks } {
