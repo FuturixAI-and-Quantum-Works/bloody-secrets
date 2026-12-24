@@ -20,6 +20,7 @@ So no secret can leave the machine, even in runs without `-n`.
 import argparse
 import collections
 import hashlib
+import itertools
 import json
 import multiprocessing
 import os
@@ -62,6 +63,7 @@ SEEDS = 24
 TIMEOUT = 25
 NOW = r'\g<1>2026-01-01T00:00:00Z\2'
 SIDES = ('ref', 'port')
+INVALID = '\tInvalid filter: '
 ONE_CORE = re.compile(r'^(?:-v+ )?(?:-c ?1|--cores[= ]1) ')
 OPTIONS = (
     '--verbose', '--version', '--cores', '--help', '--string', '--only-allowlisted', '--all-files', '--force-use-all-plugins', '--slim',
@@ -205,21 +207,28 @@ class Box:
                     status = -signal.SIGALRM
         out, err = (self.text(side, Path(paths[key]).read_bytes()) for key in ('stdout', 'stderr'))
         crashed = parity.TRACEBACK.decode() in err
-        if name == MAIN:
-            err = parity.unordered(err, 'files')
-        calls = self.text(side, self.trace.read_bytes())
         # In scans with several processes the order of the calls is chance.
         ordered = name == HOOK or ONE_CORE.search(' '.join(args)) or any(a.startswith('--string') for a in args)
+        if not ordered:
+            # Every process logs these, and the programs start different numbers of them.
+            lines = err.splitlines(keepends=True)
+            err = ''.join(sorted({l for l in lines if INVALID in l}) + [l for l in lines if INVALID not in l])
+        if name == MAIN:
+            # A filter that doesn't exist is run by Python, in several processes that mix their lines.
+            err = parity.unordered(err, 'lines' if not ordered and INVALID in err else 'files')
+        calls = self.text(side, self.trace.read_bytes())
         return {'status': status, 'stdout': out, 'stderr': parity.CRASH if crashed else err, 'files': self.snapshot(side),
                 'calls': calls if ordered else '', 'custom': bool(calls)}
 
     def text(self, side: str, data: bytes) -> str:
+        # The names of these depend on when the files were written.
+        data = re.sub(rb'sharedindex\.[0-9a-f]{40}', b'sharedindex.#', data)
         return parity.TIMESTAMP.sub(NOW, as_text(data).replace(str(self.root(side)), '{cwd}').replace(str(self.samples), '{samples}'))
 
     def snapshot(self, side: str) -> dict:
         found, root = {}, str(self.root(side))
         for folder, folders, names in os.walk(root):
-            folders[:] = [f for f in folders if f not in ('.git', '.elsewhere')]
+            folders[:] = [f for f in folders if f not in ('.git',)]
             for name in names + [f for f in folders if os.path.islink(os.path.join(folder, f))]:
                 path = os.path.join(folder, name)
                 short = path[len(root) + 1:]
@@ -354,12 +363,22 @@ def damaged(index: bytes, how: str, at: int) -> bytes:
     return b''
 
 
+def in_any_order(calls: str) -> str:
+    """Upstream keeps the secrets of a line in a set, so their order depends on the hash seed."""
+    out = []
+    for about_secret, group in itertools.groupby(calls.splitlines(), lambda call: '"secret": ' in call):
+        out += sorted(group) if about_secret else group
+    return '\n'.join(out)
+
+
 def leveled(want: dict, got: dict) -> tuple:
     """Both without what may differ."""
     want, got = {**want, 'custom': False}, {**got, 'custom': False}
     if want['stderr'] == parity.CRASH and got['stderr']:
         got['stderr'] = parity.CRASH
         want['calls'] = got['calls'] = ''
+    if want['calls'] != got['calls']:
+        want['calls'], got['calls'] = in_any_order(want['calls']), in_any_order(got['calls'])
     return want, got
 
 
@@ -544,6 +563,8 @@ def signature(want: dict, got: dict) -> str:
 
 
 def reason(text: str) -> str:
+    if "' can't be scanned: " in text:
+        return text.strip().split("' can't be scanned: ")[-1][:110]
     text = text.strip().split('\n')[-1]
     return re.sub(r"'[^']*'|\"[^\"]*\"|: .*?(?=:|$)", ' …', text.split(': ', 1)[-1], count=2)[:110]
 
@@ -555,9 +576,10 @@ class Count:
         self.runs = 0
         self.runs_last = 0
         self.cases = 0
+        self.refusals = {}      # an example of each
         self.by = {k: collections.Counter() for k in ('verdict', 'command', 'status', 'option', 'plugin', 'kind', 'refused', 'findings', 'about', 'server')}
 
-    def add(self, verdict: str, got: dict, seen: list, case: dict) -> None:
+    def add(self, verdict: str, got: dict, seen: list, case: dict, seed: str) -> None:
         self.cases += 1
         self.runs_last = len(seen)
         for step in case['steps']:
@@ -587,10 +609,12 @@ class Count:
             self.by['findings']['with findings' if found else 'without'] += 1
         if verdict == 'refused':
             self.by['refused'][reason(got['stderr'])] += 1
+            self.refusals[reason(got['stderr'])] = f"{seed}: {seen[-1][0][2]}: {got['stderr'].strip()[-300:]}"
 
     def merge(self, other: 'Count') -> None:
         self.runs += other.runs
         self.cases += other.cases
+        self.refusals = {**other.refusals, **self.refusals}
         for key, counter in other.by.items():
             self.by[key].update(counter)
 
@@ -598,6 +622,8 @@ class Count:
         print(f'\n{self.cases} cases, {self.runs} compared runs')
         for title, counter in self.by.items():
             print(f'  {title}: ' + ', '.join(f'{k} {n}' for k, n in counter.most_common(60)))
+        for why, example in self.refusals.items():
+            print(f'  refused {why!r}, such as {example}')
 
 
 def options(args: list) -> set:
@@ -616,7 +642,7 @@ def options(args: list) -> set:
 def one(box: Box, case: dict, seed: str, count: Count, shrunk: collections.Counter, args: argparse.Namespace) -> dict:
     """Plays a case. Returns a report if something is wrong."""
     verdict, at, want, got, seen = box.play(case)
-    count.add(verdict, got, seen, case)
+    count.add(verdict, got, seen, case, seed)
     if seen and int(hashlib.sha1(seed.encode()).hexdigest(), 16) % args.check == 0 and verdict == 'same':
         # Does the server really do what the program does?
         runs = [n for n, step in enumerate(case['steps']) if step[0] == 'run']

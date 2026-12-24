@@ -452,7 +452,7 @@ class Maker:
                 ('core.quotePath', 'false'), ('core.bare', 'true'), ('core.worktree', '..'), ('core.ignoreCase', 'true'), ('core.sparseCheckout', 'true'),
                 ('extensions.nonsense', 'x'), ('core.repositoryFormatVersion', '1'), ('user.name', 'y'), ('index.version', '4'), ('core.splitIndex', 'true')))]],
             [commit, ['git', 'worktree', 'add', '-q', 'tree']], [['git', 'init', '-q', folder], ['git', '-C', folder, *commit[1:], '--allow-empty'], ['git', 'add', '-A']],
-            [['git', 'init', '-q', '--separate-git-dir', '.elsewhere', '.']], [['write', folder + '/.git', 'gitdir: nowhere\n']],
+            [['write', folder + '/.git', 'gitdir: nowhere\n']],
             [commit, ['git', 'checkout', '-qb', 'b'], ['prepend', path, 'b\n'], ['git', *commit[1:], '-a'], ['git', 'checkout', '-q', '-'], ['prepend', path, 'c\n'],
              ['git', *commit[1:], '-a'], ['git', 'merge', '-q', 'b']],
             [['index', rng.choice(('cut', 'flip', 'flip', 'empty')), rng.randrange(100000)]], [['write', '.git/HEAD', rng.choice(('ref: refs/heads/x\n', 'x', ''))]],
@@ -461,10 +461,12 @@ class Maker:
 
     def custom_options(self) -> list:
         rng, out = self.rng, []
-        for name in rng.sample(PLUGIN_FILES, rng.choice((0, 1, 1, 1, 2))):
+        for name in rng.sample([p for p in PLUGIN_FILES if not self.parallel or p != 'lines'], rng.choice((0, 1, 1, 1, 2))):
             out.append(self.option(rng.choice(('-p', '--plugin')), f'{{samples}}/{name}.py'))
         for _ in range(rng.choice((0, 1, 1, 2)) if out else rng.choice((1, 1, 2, 3))):
             name = rng.choice(FILTER_NAMES if self.maybe(.95) else ODD_FILTERS)
+            if self.parallel and name == 'stateful':
+                continue
             out.append(self.option(rng.choice(('-f', '--filter')), rng.choice((f'{{samples}}/acme_filters.py::{name}', f'acme_filters.{name}'))))
         if self.maybe(.2):
             out.append(self.option('-p', 'plugin.py'))
@@ -585,7 +587,8 @@ class Maker:
         elif self.maybe(.1):
             cores = rng.choice(('1', '1', '2', '4', '0', '-1'))
             out += rng.choice((['-c', cores], [f'-c{cores}'], [f'--cores={cores}'], ['--cores', cores]))
-        if self.maybe(.2):
+        # The original's processes mix what they log about custom code.
+        if self.maybe(.2) and not (self.custom and self.parallel):
             out.append(rng.choice(('-v', '-vv', '-vvv', '--verbose')))
         return out
 

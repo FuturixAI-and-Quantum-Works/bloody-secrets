@@ -36,7 +36,12 @@ baseline, label it, run the hook. It makes a differing case as small as it can a
   and every difference, also runs with the real program.
 - A run the port refuses with status 70 isn't counted as the same, but by its reason.
 - `by seed` counts runs that are only the same under another hash seed (see "Allowed differences").
-- It never uses verification or `--plugin` and `--filter`.
+- Everything runs in the network jail of `tools/verify_gate.py`, so runs without `-n` can't reach a service:
+  they show what happens when nothing answers.
+- Custom plugins and filters come from `tools/python_samples` and from files in the tree, named by options
+  or by the baseline. For the hook, `--string` and `-c 1`, the calls that custom code gets are compared too.
+- Repositories have odd indexes, links, nested repositories, damaged files and other index versions. One in
+  ten cases sets `GIT_` variables, with which the port asks git. Otherwise it reads the index itself.
 
 `tools/fuzz.py --upstream` runs upstream's own tests, records what they pass to the original, and turns
 that into runs of both programs: 941 of the 1,039 tests. The other 98 can't be a run with `-n`:
@@ -190,6 +195,7 @@ The port reports each of these. It never passes them off as "no secrets", except
 - Baselines with secret fields of unusual types, or plugin and filter names that aren't text.
 - Non-empty `custom_plugin_paths` in baselines older than 1.0.
 - YAML mappings that set their own `__line__`, `__value__` and `__original_key__` to unusual values.
+- User patterns that need too many steps on a long line, such as `x.*y.*z` on 10,000 characters.
 - User patterns with `\N{...}`, repeat counts above 65,535 or a few unusual back references and
   conditions.
 - Custom plugins: secrets with fields of unusual types, and file names that aren't UTF-8.
@@ -210,7 +216,7 @@ The port reports each of these. It never passes them off as "no secrets", except
   and the port leaves it alone.
 - **Not reported:** Python's `FutureWarning` text for some user patterns.
 - **Not reported:** with several files and a filter that doesn't exist, every worker process of the
-  original logs `Invalid filter` once. The port logs it once in all.
+  original logs `Invalid filter` once. The port starts fewer of them, so it logs fewer.
 - **Not reported:** in YAML nested 321 to 323 levels deep, Python's recursion limit depends on the
   exact call path, so the port may crash where the original doesn't, or the other way round.
 
