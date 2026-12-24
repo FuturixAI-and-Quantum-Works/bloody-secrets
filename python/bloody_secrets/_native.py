@@ -23,18 +23,30 @@ STACK = 512 << 10
 THREAD = threading.local()
 
 
+# The threads that have a `Guest`, or need none.
+ENTERED = set()
+
+
 class Guest:
     """What a thread has of the library. Python drops it in the thread, right before that ends.
 
-    The library gives a thread's memory back when it ends, too. But it finds that through a variable of the thread, and
-    macOS may have dropped those by then. Then 32 KB would be lost for each thread.
+    The library gives a thread's memory back when it ends, too. But it finds that through variables of the thread, and
+    macOS has dropped those by then, which would lose 33 KB for each thread.
+
+    The library can still be called after `leave`: it has forgotten what it gave back, and starts afresh.
     """
 
     def __init__(self, library) -> None:
+        self.thread = threading.get_ident()
         self.leave = library.blood_thread_leave
+        ENTERED.add(self.thread)
 
-    def __del__(self) -> None:
-        self.leave()
+    # Python may have cleared the names of this module when it ends.
+    def __del__(self, entered=ENTERED, get_ident=threading.get_ident) -> None:
+        entered.discard(self.thread)
+        # After a fork, the child drops those of threads that it doesn't have.
+        if self.thread == get_ident():
+            self.leave()
 
 
 def enter(library) -> None:
@@ -42,7 +54,12 @@ def enter(library) -> None:
     try:
         THREAD.guest
     except AttributeError:
-        THREAD.guest = Guest(library)
+        if threading.get_ident() == threading.main_thread().ident:
+            # It ends with the process, so nothing is lost.
+            ENTERED.add(threading.get_ident())
+            THREAD.guest = None
+        else:
+            THREAD.guest = Guest(library)
 
 
 def has_stack() -> bool:
@@ -55,7 +72,7 @@ def has_stack() -> bool:
 
 
 def stack_size() -> int:
-    if threading.current_thread() is threading.main_thread():
+    if threading.get_ident() == threading.main_thread().ident:
         import resource
         limit, _ = resource.getrlimit(resource.RLIMIT_STACK)
         return STACK if limit == resource.RLIM_INFINITY else limit
@@ -134,9 +151,12 @@ class Session:
             raise Refused("settings")
         self.buffer = ctypes.create_string_buffer(SIZE)
 
-    def __del__(self) -> None:
+    def __del__(self, entered=ENTERED, get_ident=threading.get_ident) -> None:
         if self.handle:
             self.library.bloody_close(self.handle)
+            # Any thread can be the last to hold a session, also one whose `Guest` is gone, or that never had one.
+            if get_ident() not in entered:
+                self.library.blood_thread_leave()
 
     def check_trap(self) -> None:
         if self.library.blood_last_trap_code():
