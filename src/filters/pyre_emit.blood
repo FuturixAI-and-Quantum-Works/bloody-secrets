@@ -160,9 +160,7 @@ priv fn Emitter.repeat(mut e: Emitter, greed: Greed, min: u64, max: u64, body: S
         }
         fail Refused { why: "internal: unsupported template operator $name" }
     }
-    let single = body.nodes.len() == 1
-        && (body.nodes[0] is .Lit { .. } || body.nodes[0] is .In { .. } || body.nodes[0] is .Any
-            || body.nodes[0] is .NotLit { .. })
+    let single = is_single(body)
     let outer = e.loose
     if greed == .Possessive || (body.lo == 0 && max > 1) { e.loose = true }
     if !single { e.out.push("(?:") }
@@ -216,10 +214,45 @@ priv fn resolve(e: Emitter) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+/// `seq` with less at its start, but found in the same texts: where `x{2,}y` is found, `x{2}y` is too, with the
+/// last two `x`.
+priv fn Emitter.shortened(mut e: Emitter, seq: Seq, flags: u32) fails { Refused } {
+    let i: u64 = 0
+    while i < seq.nodes.len() && (flags & FLAG_T) == 0 {
+        if seq.nodes[i] is .Branch { arms } && i + 1 == seq.nodes.len() {
+            e.out.push("(?:")
+            for n in 0..arms.len() {
+                if n > 0 { e.out.push("|") }
+                e.shortened(arms[n], flags)?
+            }
+            e.out.push(")")
+            return
+        }
+        let .Repeat { greed, min, max, body } = seq.nodes[i] else { break }
+        if greed == .Possessive || !is_single(body) || min > MAX_COUNT || (max > MAX_COUNT && max != UNBOUNDED) { break }
+        i += 1
+        if min > 0 {
+            e.repeat(greed, min, min, body, flags)?
+            break
+        }
+    }
+    while i < seq.nodes.len() {
+        e.node(seq.nodes[i], flags)?
+        i += 1
+    }
+}
+
+/// Whether `body` is one character of some kind.
+priv fn is_single(body: Seq) -> bool {
+    body.nodes.len() == 1
+        && (body.nodes[0] is .Lit { .. } || body.nodes[0] is .In { .. } || body.nodes[0] is .Any
+            || body.nodes[0] is .NotLit { .. })
+}
+
 /// Writes a whole tree.
-priv fn emit(mut e: Emitter, tree: Seq, flags: u32) fails { Refused } {
+priv fn emit(mut e: Emitter, tree: Seq, flags: u32, only_test: bool) fails { Refused } {
     if tree.lo > 0 { push_first(mut e, tree, flags, flags) }
-    e.sequence(tree, flags)?
+    if only_test { e.shortened(tree, flags)? } else { e.sequence(tree, flags)? }
     for gid in 0..e.used.len() {
         if e.used[gid] && e.unsure[gid] {
             e.refuse("a reference to a group inside a possessive repeat, or a repeat of something that can be empty, is not supported")

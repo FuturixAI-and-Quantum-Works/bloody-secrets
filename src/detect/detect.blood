@@ -181,7 +181,7 @@ priv fn keyword_exclude(entry: detect_secrets.model.Entry) -> Option<detect_secr
     match value {
         .Text { value } => {
             if value.len() == 0 { return .None }
-            let compiled = detect_secrets.pyre.Regex.compile(value, true) catch {
+            let compiled = detect_secrets.pyre.Regex.compile_test(value, true) catch {
                 detect_secrets.pyre.Refused { why, ours } => {
                     if ours { fail Error { message: "can't run keyword_exclude: $why\n" } }
                     fail Error { message: "re.error: $why\n" }
