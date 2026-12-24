@@ -662,7 +662,9 @@ class Worker:
             return {'hung': True}
         out, err = done.stdout.decode('utf-8', 'replace'), done.stderr.decode('utf-8', 'replace')
         if done.returncode in (1, 3):
-            return {'crash': err.split(': ', 1)[1].split(':')[0], 'text': err}
+            # Files that ended early come first.
+            last = err[err.rfind('\ncrash: ') + 1:]
+            return {'crash': last.split(': ', 1)[1].split(':')[0], 'text': err}
         if done.returncode == 70:
             return {'refused': err}
         if done.returncode:
