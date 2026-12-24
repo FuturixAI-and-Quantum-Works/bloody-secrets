@@ -21,6 +21,7 @@ from detect_secrets.core.scan import scan_diff
 from detect_secrets.core.scan import scan_file
 from detect_secrets.core.scan import scan_for_allowlisted_secrets_in_file
 from detect_secrets.core.scan import scan_line
+from detect_secrets.plugins.base import BasePlugin
 from detect_secrets.settings import get_settings
 from detect_secrets.settings import transient_settings
 
@@ -57,6 +58,16 @@ def exclude(pattern: str) -> None:
     get_settings().filters['detect_secrets.filters.regex.should_exclude_secret'] = {'pattern': [pattern]}
 
 
+class Raises(BasePlugin):
+    secret_type = 'Raises'
+
+    def __init__(self, error) -> None:
+        self.error = error
+
+    def analyze_string(self, string):
+        raise self.error
+
+
 CHANGES = {
     'nothing': lambda: None,
     'clear plugins': lambda: get_plugins.cache_clear(),
@@ -78,6 +89,11 @@ CHANGES = {
     'exclude': lambda: exclude('abc'),
     'disable filter': lambda: get_settings().disable_filters('detect_secrets.filters.heuristic.is_sequential_string'),
     'no filters': lambda: get_filters().clear(),
+    # `scan_file` takes one of these for an error of the file.
+    'OSError': lambda: get_plugins().append(Raises(OSError('mine'))),
+    'ValueError': lambda: get_plugins().insert(0, Raises(ValueError('mine'))),
+    'throw OSError': lambda secrets: secrets.throw(FileNotFoundError('mine')),
+    'throw ValueError': lambda secrets: secrets.throw(ValueError('mine')),
 }
 
 
@@ -160,7 +176,7 @@ def scan_all() -> None:
                     secrets = start()
                     while True:
                         for change in changes.pop(len(found), ()):
-                            CHANGES[change]()
+                            CHANGES[change](*[secrets] * change.startswith('throw'))
                         secret = next(secrets)
                         found.append(f'{secret.type} {secret.line_number} {secret.secret_value}')
                 except StopIteration:
