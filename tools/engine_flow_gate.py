@@ -40,8 +40,9 @@ def build_with_fakes() -> Path:
     for name in ('engine_probe.blood', 'version.blood'):
         shutil.copy(ROOT / 'src' / name, top / 'src')
     shutil.copy(ROOT / 'tools/engine_fakes/fakes.blood', top / 'src')
+    target = ['--target', os.environ['DS_TARGET']] if os.environ.get('DS_TARGET') else []
     subprocess.run(
-        [str(BLOOD), 'build', 'detect_secrets.engine_probe.main', '-o', str(top / 'probe')],
+        [str(BLOOD), 'build', *target, 'detect_secrets.engine_probe.main', '-o', str(top / 'probe')],
         cwd=top, env={'BLOOD_CC': 'clang-19', **os.environ}, check=True, stdout=subprocess.DEVNULL,
     )
     return top / 'probe'

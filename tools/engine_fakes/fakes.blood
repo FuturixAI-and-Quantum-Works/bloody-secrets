@@ -185,7 +185,8 @@ pub fn is_allowlisted(filename: str, line: [u8], previous_line: [u8], mut work: 
 namespace detect_secrets.transform.ini
 
 /// Accepts text with `INI` in it, or with `HEAD` once a header is added. `NONE` makes no lines.
-pub fn transform(text: str, add_header: bool, mut out: detect_secrets.model.Lines) -> bool {
+pub fn transform(bytes: [u8], add_header: bool, mut out: detect_secrets.model.Lines) -> bool {
+    let text = std.text.from_utf8_lossy(bytes)
     if !text.contains("INI") && !(add_header && text.contains("HEAD")) { return false }
     detect_secrets.transform.yaml.wrap(text, if add_header { "eager" } else { "ini" }, mut out)
     true
@@ -209,7 +210,8 @@ pub enum Outcome {
 }
 
 /// `RAISE`, `ENDLESS` and `CANNOT` fail; `LONE` turns into a lone surrogate.
-pub fn parse_file(text: str, mut out: detect_secrets.model.Lines) -> Outcome {
+pub fn parse_file(bytes: [u8], mut out: detect_secrets.model.Lines) -> Outcome {
+    let text = std.text.from_utf8_lossy(bytes)
     if text.contains("RAISE") { return .Crash }
     if text.contains("ENDLESS") { return .Endless }
     if text.contains("CANNOT") { return .Unsupported }
