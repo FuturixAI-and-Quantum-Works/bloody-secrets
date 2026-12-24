@@ -286,8 +286,10 @@ Known differences:
 - If a file raises an error in one of upstream's processes, `scan_files` keeps the secrets of the files that were
   done by then. Which those are is chance, also with the original. When a file name, upstream's reader of YAML, a
   pattern or an option of a plugin raises it, that is known beforehand, and the processes run only upstream's code,
-  after as much has been loaded as with the original, so that the odds are the same. When custom code raises it, more
-  files are usually done, as each takes less time.
+  after as much has been loaded as with the original. The odds are then close, but not the same: a process sees
+  fewer lines of the next file before it is stopped, as it starts on that file about 0.2 ms later, and our pool, which
+  avoids the hang below, stops it up to 0.1 ms sooner. Only custom code that notes its calls can tell. When custom
+  code raises it, more files are usually done, as each takes less time.
 - After such an error, the original sometimes never returns: Python's `Pool` kills a process that holds a lock. The
   package stops its processes in another order, so it always returns, with one of the original's results.
 - A mock that is active when upstream would load its transformers doesn't affect them.
