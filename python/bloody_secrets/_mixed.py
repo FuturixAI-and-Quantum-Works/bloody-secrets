@@ -151,15 +151,21 @@ def scan_lines(lines: list, filename: str, scanner):
     hits = {}
     for index, plugin in json.loads(found):
         hits.setdefault(index, set()).add(plugin)
-    if not hits:
+    # Until the line filter has read its settings, each line goes to it as with upstream.
+    pattern = 'detect_secrets.filters.regex.should_exclude_line'
+    options = _scan.module('settings').get_settings().filters.get(pattern)
+    cold = _scan.is_cold(((pattern, options),), 'line')
+    if not hits and not cold:
         return
     live, rest = _live.Live(), _live.rest_of(filename, lines)
-    for index in sorted(hits):
+    for index in range(len(lines)) if cold else sorted(hits):
+        if index not in hits and not (cold and _scan.is_cold(((pattern, options),), 'line')):
+            continue
         line_number, line = rest.lines[index]
         context = rest.context(line_number)
         if scan._is_filtered_out(required_filter_parameters=['line'], filename=filename, line=line, context=context):
             continue
-        for position in sorted(hits[index]):
+        for position in sorted(hits.get(index, ())):
             plugin = live.plugins[position]
             # Upstream's code, which looks at the filters again for each secret.
             for secret in scan._scan_line(

@@ -251,7 +251,10 @@ The wheel holds upstream's own Python files. Only `detect_secrets/__init__.py` h
 the same answer, upstream's function runs unchanged.
 
 - **What counts as the same** is what a program can see: results and their order, exceptions, log messages, and the
-  settings afterwards. `tools/api_gate.py` compares random programs.
+  settings afterwards. `tools/api_gate.py` compares random programs. With `--settings`, they mostly change settings,
+  plugins, filters and caches, also while they read the results of a scan.
+- **Settings are read again for each call,** and compared with what the library was last given. They are compared again
+  after each secret that a scan hands out, which takes 3 us.
 - **Upstream's 1,039 tests** give the original's results on the installed wheel: 1,033 pass, and 6 fail as upstream
   expects. But every test mocks the log, so of 128 scan calls none uses the library. That run only tests the
   fallback. `tools/api_suite.py` therefore runs them again without this mock, with the same results. That is the run
@@ -269,11 +272,9 @@ the same answer, upstream's function runs unchanged.
 
 Known differences:
 
-- Upstream loads filters, and the patterns of `--exclude-*`, the first time it needs them. The library can't always
-  tell if a scan got that far. Programs notice only if they change `get_settings().filters` by hand without clearing
-  the caches: a filter then uses its older or newer settings, or `Invalid filter` is logged once more or less.
-- Settings that change while a generator of `scan_file` is half read apply to the next call, not to the rest of the
-  file.
+- A function of `detect_secrets` that is replaced while a generator of `scan_file` is half read counts from the next
+  call on. Settings, plugins, filters and caches that change by then count at once: upstream's code does the rest of
+  the file. If the file has changed or gone by then, too, that raises an error, as its other lines are unknown.
 - A mock that is active when upstream would load its transformers doesn't affect them.
 - `scan_files` scans in threads, not processes, so code that counts processes sees none.
 

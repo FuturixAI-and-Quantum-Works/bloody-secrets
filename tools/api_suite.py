@@ -73,7 +73,7 @@ def main() -> int:
     parser.add_argument('--python', required=True)
     parser.add_argument('options', nargs='*', help='for pytest')
     args = parser.parse_args()
-    return 0 if all([run(args.python, own_log, args.options) for own_log in (True, False)]) else 1
+    return 0 if all([run(os.path.abspath(args.python), own_log, args.options) for own_log in (True, False)]) else 1
 
 
 if __name__ == '__main__':

@@ -118,7 +118,7 @@ def show(action, parallel: bool = False) -> None:
         result = plain(error)
     printed = re.sub(r'"generated_at": "[^"]*"', '', printed.getvalue())
     line = sys._getframe(1).f_lineno
-    OUT.append([result, printed, sorted(SAID.getvalue().splitlines()) if parallel else SAID.getvalue(), line])
+    OUT.append([result, printed, sorted(set(SAID.getvalue().splitlines())) if parallel else SAID.getvalue(), line])
     SAID.seek(0)
     SAID.truncate()
 

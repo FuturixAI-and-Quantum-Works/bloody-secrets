@@ -598,7 +598,13 @@ def replace_scan(scan) -> None:
             if INVALID_FILE in settings.filters or not is_loaded(settings):
                 settings.disable_filters(INVALID_FILE)
                 scan.get_filters.cache_clear()
-            entries = read_plugins(scan.get_plugins())
+            try:
+                plugins = scan.get_plugins()
+            except Exception:
+                # As above.
+                scan.get_filters.cache_clear()
+                raise
+            entries = read_plugins(plugins)
             filters = read_filters([p if p in FILTERS else None for p in settings.filters])
             scanner = plan(entries, filters)
             if scanner is None:
@@ -643,6 +649,9 @@ def replace_scan(scan) -> None:
             try:
                 # The caller may have changed the settings since the last file.
                 check()
+                if not scan.get_plugins.cache_info().currsize:
+                    # Upstream loads them only for a line that no filter drops.
+                    raise Unsure('settings')
                 scanner = diff_scanner()
             except Unsure as error:
                 if not counted:
