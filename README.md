@@ -1,15 +1,64 @@
 # detect-secrets in Blood
 
-A rewrite of [Yelp/detect-secrets](https://github.com/Yelp/detect-secrets) 1.5.0 in
-[Blood](https://github.com/anomalyco/blood). The goal is the same output, much faster.
+A native rewrite of [Yelp/detect-secrets](https://github.com/Yelp/detect-secrets) 1.5.0, written in
+[Blood](https://github.com/anomalyco/blood). It takes the same command lines, reads and writes the same
+baselines, and gives the same output, up to 2,200 times faster.
 
-**Status: the command line is complete.** `scan`, `audit` and the hook work, with live verification and with
-custom Python plugins and filters. Most of what the port can't do ends with exit status 70 and a message, and a
-few rare differences are silent. Both are listed under [known gaps](docs/PARITY.md#known-gaps). `import detect_secrets` from Python isn't
-possible yet.
+> [!WARNING]
+> Without `-n` (`--no-verify`), the program sends the secrets it finds to the services they belong to, such as
+> AWS, Slack or Stripe, to check whether they still work. The original does the same.
 
-Custom plugins and filters need Python 3.8 or newer, and verification needs `curl`. Nothing else has to be
-installed, apart from `git` for listing files.
+## Install
+
+For Linux on x86-64, on a processor with AVX2 (most since 2013):
+
+```sh
+curl -fsSLO https://github.com/FuturixAI-and-Quantum-Works/detect-secrets-blood/releases/latest/download/detect-secrets-x86_64-linux.tar.gz
+tar xzf detect-secrets-x86_64-linux.tar.gz
+sudo install detect-secrets-x86_64-linux/detect-secrets detect-secrets-x86_64-linux/detect-secrets-hook /usr/local/bin/
+```
+
+- **Systems older than Ubuntu 22.04 or Debian 12, and Alpine:** take `detect-secrets-x86_64-linux-static.tar.gz`. It
+  runs anywhere, but takes several times as long on large repositories.
+- **`gibberish` and `word_list`:** the `detect-secrets-extras-...` archives behave like the original with both
+  extras installed. As there, that changes the results of ordinary scans too.
+
+The scanner needs `git` to be installed. Custom plugins and filters need Python 3.8 or newer, and verification
+needs `curl`.
+
+## Use
+
+```sh
+detect-secrets scan -n > .secrets.baseline     # record what is there now
+detect-secrets audit .secrets.baseline         # say which of it is real
+detect-secrets-hook -n --baseline .secrets.baseline $(git diff --staged --name-only)
+```
+
+With [pre-commit](https://pre-commit.com), once the hook is installed:
+
+```yaml
+repos:
+  - repo: local
+    hooks:
+      - id: detect-secrets
+        name: Detect secrets
+        entry: detect-secrets-hook
+        args: [-n, --baseline, .secrets.baseline]
+        language: system
+```
+
+The [original's documentation](https://github.com/Yelp/detect-secrets#readme) covers everything else on the
+command line.
+
+## Same as the original?
+
+Every change is compared with the original: its output, exit status, baselines, logs and requests, on fixed cases
+and on hundreds of thousands of random ones. The command line is complete, but a few things differ:
+
+- Most of what the port can't do ends with exit status 70 and a message. A few rare differences are silent. Both
+  are listed under [known gaps](docs/PARITY.md#known-gaps).
+- `import detect_secrets` from Python isn't possible yet.
+- Only Linux is tested.
 
 ## Speed
 
@@ -26,23 +75,19 @@ On an idle machine with 8 cores and 16 threads, without verification:
 
 [How this was measured](docs/PLAN.md#performance)
 
-## Get started
+## Develop
 
-You need Blood 0.0.19, `clang-19`, `lld-19`, `hyperfine` and Python 3.12. Then:
+You need Ubuntu 24.04 with its Python 3.12, Blood 0.0.19, `clang-19`, `lld-19` and `hyperfine`. Then:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=clang-19
-tools/setup.sh          # Python references and the Django corpus
+tools/setup.sh          # the original at the pinned commit, and Django to scan
 blood check && blood test
-tools/parity.py         # what matches the reference so far
+tools/parity.py         # compare with the original
 ```
 
-## Verification sends secrets out
-
-Without `-n` (`--no-verify`), the program sends the secrets it finds to the services they belong to, such as
-AWS, Slack or Stripe, to check whether they still work. The original does the same. This needs `curl`.
-
-## Commands
+[AGENTS.md](AGENTS.md) has the rules for changes. To release, set `version` in `package.blood` and push the tag
+`v` plus that version.
 
 | Command | Use |
 |---|---|
@@ -56,8 +101,12 @@ AWS, Slack or Stripe, to check whether they still work. The original does the sa
 | `tools/fuzz.py --minutes 10 --seed 7` | Compare random runs of both programs and shrink what differs |
 | `tools/fuzz.py --upstream` | Compare runs made of the inputs of upstream's tests |
 | `tools/bench.py` | Time both programs |
+| `tools/release.sh` | Build, compare and pack a release |
 
 - [docs/PLAN.md](docs/PLAN.md): performance, module map and order of work
 - [docs/PARITY.md](docs/PARITY.md): what "the same" means, and the traps found so far
 
-Licensed under Apache 2.0, like the original.
+## Licence
+
+Apache 2.0, like the original. See also the [third-party notices](THIRD-PARTY-NOTICES.md). This project is not
+affiliated with Yelp.

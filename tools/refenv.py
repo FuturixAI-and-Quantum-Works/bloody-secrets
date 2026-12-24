@@ -51,8 +51,10 @@ def build(entry: str, name: str) -> Path:
     out = BUILD / name
     out.parent.mkdir(parents=True, exist_ok=True)
     env = {'BLOOD_CC': 'clang-19', **os.environ}
+    # `tools/release.sh` sets it, so that every gate can test what a release holds.
+    target = ['--target', env['DS_TARGET']] if env.get('DS_TARGET') else []
     subprocess.run(
-        [str(BLOOD), 'build', entry, '-o', str(out)],
+        [str(BLOOD), 'build', entry, '-o', str(out), *target],
         cwd=ROOT, env=env, check=True, stdout=subprocess.DEVNULL,
     )
     return out
