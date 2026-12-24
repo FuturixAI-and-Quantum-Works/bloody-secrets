@@ -102,6 +102,8 @@ class Session:
     def __init__(self, library, config: bytes) -> None:
         self.library = library
         self.handle = 0
+        # After a trap, or anything else that must not happen, the handle is of no more use.
+        self.failed = False
         self.handle = library.bloody_open(config, len(config))
         if not self.handle:
             self.check_trap()
@@ -126,9 +128,10 @@ class Session:
             buffer = ctypes.create_string_buffer(size)
             if self.library.bloody_rest(self.handle, buffer, size) == size:
                 return ctypes.string_at(buffer, size)
-        self.check_trap()
         if size == -2:
             raise Refused("not sure")
+        self.failed = True
+        self.check_trap()
         raise NativeError(f'the native library of bloody-secrets gave no answer ({size})')
 
 
@@ -151,10 +154,10 @@ class Scanner:
         """:raises: Refused"""
         session = self.take()
         try:
-            answer = session.ask(function, *arguments)
-        except Refused:
+            return session.ask(function, *arguments)
+        finally:
+            self.give_back(session)
+
+    def give_back(self, session: Session) -> None:
+        if not session.failed:
             self.free.append(session)
-            raise
-        # After any other exception the session is not used again.
-        self.free.append(session)
-        return answer

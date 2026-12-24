@@ -164,6 +164,22 @@ def check_trap() -> None:
                 message = str(error)
             else:
                 raise AssertionError('no exception')
+        # The library remembers that. It must not turn a refusal into an error.
+        broken, fine = (_native.Session(_native.load(), scanner.config) for _ in range(2))
+        try:
+            broken.ask(broken.library.bloody_files, ctypes.c_char_p(None), 5, 0)
+        except _native.NativeError:
+            assert broken.failed and broken.library.blood_last_trap_code()
+        refused = b"password = '\xff'"
+        for ask in (
+            lambda: fine.ask(fine.library.bloody_line, refused, len(refused)),
+            lambda: _native.Session(_native.load(), b'{}'),
+        ):
+            try:
+                ask()
+            except _native.Refused:
+                pass
+            assert not fine.failed
         assert len(list(scan_line(LINES[1]))) == 1
     print('trap:', message)
 

@@ -132,7 +132,7 @@ def scan_file(filename: str, entries: tuple, functions: list, paths: list, allow
         return
     finally:
         if session:
-            scanner.free.append(session)
+            scanner.give_back(session)
 
 
 def scan_lines(lines: list, filename: str, scanner):

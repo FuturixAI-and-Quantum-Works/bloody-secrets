@@ -271,6 +271,9 @@ the same answer, upstream's function runs unchanged.
   Python does the scan.
 - **A trap** in the library raises `bloody_secrets.NativeError`. It doesn't end the program or return a wrong result.
 - **Threads with less than 512 KB of stack** scan in Python.
+- **Modules that load in another way** make Python do the scan: through a finder that a program put in front, through
+  Python's own finder after `sys.path_importer_cache.clear()`, or by hand through `sys.modules`. Nobody knows if those
+  are as upstream wrote them. `tools/api_loading.py` tries each way at five moments, with seven kinds of scans.
 
 Known differences:
 
@@ -289,6 +292,9 @@ Known differences:
   package stops its processes in another order, so it always returns, with one of the original's results.
 - A mock that is active when upstream would load its transformers doesn't affect them.
 - `scan_files` scans in threads, not processes, so code that counts processes sees none.
+- In a daemonic process, such as a worker of `multiprocessing.Pool`, the original's `scan_files` raises an
+  `AssertionError` for several files, as such a process may not start others. The package scans them.
+- `inspect.getsourcefile` and `inspect.getsource` of the replaced functions give the package's file and code.
 
 ## Known gaps
 
