@@ -27,7 +27,6 @@ from refenv import BUILD
 from refenv import build
 from refenv import CACHE
 from refenv import check_reference
-from refenv import MAC
 from refenv import REF
 
 import requests
@@ -466,22 +465,54 @@ def check_kinds(folder, lines):
 
 
 def check_log(largest):
-    """The port has glibc's `log`. That of a Mac may give the next number, but not where a power of two is the
-    share of a character: only from those comes an entropy of exactly 3.0 or 4.5, the default limits."""
-    got = map(int, probe('log', largest).split())
-    near = 0
-    wrong = math.log(2) != 0.6931471805599453  # `LN2` in the port.
+    out = []
     for n in range(1, largest + 1):
+        total = 0
         for k in range(1, n + 1):
-            off = abs(next(got) - struct.unpack('<Q', struct.pack('<d', math.log(k / n)))[0])
-            exact = math.frexp(k / n)[0] == 0.5
-            if MAC and off == 1 and not exact:
-                near += 1
-            else:
-                wrong += off != 0
-    ok = not wrong and next(got, None) is None
-    note = f', {near} of {largest * (largest + 1) // 2} off by the last bit' if MAC else ''
-    print(f'{"ok  " if ok else "FAIL"} log(k / n) bit for bit for every n up to {largest}, {wrong} wrong{note}')
+            total = (total * 31 + struct.unpack('<Q', struct.pack('<d', math.log(k / n)))[0]) & (2**64 - 1)
+        out.append(total)
+    ok = list(map(int, probe('log', largest).split())) == out
+    ok &= math.log(2) == 0.6931471805599453  # `LN2` in the port.
+    print(f'{"ok  " if ok else "FAIL"} log(k / n) bit for bit for every n up to {largest}, and log(2)')
+    return ok
+
+
+# Limits for base64 and hex, each with how often the characters of a string occur whose entropy is exactly that.
+EXACT = (
+    (4.5, [18, 12] + [3] * 16 + [2] * 3 + [1] * 12, 3.0, [9, 3, 3] + [1] * 9),
+    (4.5, [12, 9, 9, 8] + [3] * 16 + [1] * 10, 3.0, [27, 9, 9] + [3] * 9),
+    (4.0, [18, 18, 9, 8, 8, 6, 2, 2, 2] + [1] * 23, 3.0, [32, 27, 4, 4, 4] + [3] * 5 + [2] * 4 + [1] * 2),
+    (3.5, [9, 9, 6, 3, 3] + [2] * 9, 3.5, [27] + [8] * 5 + [4] * 3 + [3] * 5 + [1] * 2),
+    (4.25, [12, 12, 12, 9, 9] + [3] * 8 + [1] * 18, 3.25, [18] + [3] * 4 + [2] * 9),
+    (5.0, [9] + [3] * 26 + [1] * 9, 2.5, [12, 9, 9, 8, 8, 1, 1]),
+)
+
+
+def check_exact(pool, folder, rng, count):
+    """Strings whose true entropy is the limit. Rounding decides on which side they fall, and the last bit of a
+    single logarithm can change that, so only the same `log` and the same order of adding get them all right."""
+    ok = True
+    for b64, b64_counts, hexadecimal, hex_counts in EXACT:
+        lines, above, exact = [], [], []
+        for name, limit, counts, alphabet in (
+            ('Base64HighEntropyString', b64, b64_counts, ALNUM + '+/\\-_='),
+            ('HexHighEntropyString', hexadecimal, hex_counts, '0123456789abcdefABCDEF'),
+        ):
+            plugin = next(p for p in plugins((b64, hexadecimal, '')) if type(p).__name__ == name)
+            made = []
+            while len(made) < count:
+                chars = rng.sample(alphabet, len(counts))
+                text = [c for c, n in zip(chars, counts) for _ in range(n)]
+                rng.shuffle(text)
+                if not all(c.isdigit() for c in chars):  # Numbers have their own formula.
+                    made.append(''.join(text))
+            scores = [plugin.calculate_shannon_entropy(text) for text in made]
+            if max(abs(score - limit) for score in scores) > 1e-12:
+                sys.exit(f'{counts} do not have an entropy of {limit}')
+            above.append(sum(score > limit for score in scores))
+            lines += [f'key = "{text}"' for text in made]
+        title = f'entropy of exactly {b64} and {hexadecimal}, {above[0]} and {above[1]} of {count} rounded above'
+        ok &= check_lines(pool, folder, title, lines, (b64, hexadecimal, ''))
     return ok
 
 
@@ -581,6 +612,7 @@ def main() -> int:
         ok &= check_refusals(folder)
         ok &= check_depth(folder)
         ok &= check_log(300 if args.quick else 2000)
+        ok &= check_exact(pool, folder, random.Random(args.seed), 300 if args.quick else 3000)
         ok &= check_describe(rng, folder, 2000 if args.quick else 20000)
         corpus = file_lines(REF)
         payloads = list(dict.fromkeys(test_payloads() + EDGE_LINES))
