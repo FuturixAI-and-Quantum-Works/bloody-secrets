@@ -137,9 +137,10 @@ tools/parity.py         # compare with the original
 | `.venv-plain/bin/python tools/verify_gate.py --programs` | Compare verification, against a fake server and with no other network |
 | `tools/fuzz.py --minutes 10 --seed 7` | Compare random runs of both programs and shrink what differs |
 | `tools/fuzz.py --upstream` | Compare runs made of the inputs of upstream's tests |
+| `tools/no_c_gate.py` | Check that nothing we ship is written in C |
 | `tools/bench.py` | Time both programs |
 | `tools/wheel.py` | Build the Python package for this machine |
-| `tools/api_suite.py --python PYTHON` | Run upstream's own tests against the installed wheel |
+| `tools/api_suite.py --python PYTHON` | Run upstream's own tests against the installed wheel, as they are and without their log mock |
 | `.venv-extras/bin/python tools/api_gate.py --ours PYTHON` | Compare random Python programs |
 | `PYTHON tools/api_host.py` | Check memory, `fork`, threads and traps |
 | `tools/bench.py --api PYTHON` | Time `import detect_secrets` |

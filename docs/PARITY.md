@@ -251,14 +251,19 @@ The wheel holds upstream's own Python files. Only `detect_secrets/__init__.py` h
 the same answer, upstream's function runs unchanged.
 
 - **What counts as the same** is what a program can see: results and their order, exceptions, log messages, and the
-  settings afterwards. `tools/api_gate.py` compares random programs, and `tools/api_suite.py` runs upstream's tests.
+  settings afterwards. `tools/api_gate.py` compares random programs.
+- **Upstream's 1,039 tests** give the original's results on the installed wheel: 1,033 pass, and 6 fail as upstream
+  expects. But every test mocks the log, so of 128 scan calls none uses the library. That run only tests the
+  fallback. `tools/api_suite.py` therefore runs them again without this mock, with the same results. That is the run
+  that tests the library: it does 75 calls alone and 26 together with Python, and 27 stay with Python.
 - **Results depend on the Python version, and the package follows the one it runs in,** as the original does.
   `argparse` texts of `detect_secrets.main` come from that Python. The installed commands are native and print what
   3.12.3 prints.
 - **Unicode:** characters on which Python 3.8 to 3.15 disagree go to Python, and so does all text outside ASCII on a
   Python with a newer Unicode.
 - **Gibberish scores** need Python 3.12's `sum`, so that filter runs in Python on older versions.
-- **PyYAML** other than 6.0, or a `SafeLoader` that a program changed, means that Python does the scan.
+- **PyYAML** 6.0 and every 6.0.x use the library. With any other version, or a `SafeLoader` that a program changed,
+  Python does the scan.
 - **A trap** in the library raises `bloody_secrets.NativeError`. It doesn't end the program or return a wrong result.
 - **Threads with less than 512 KB of stack** scan in Python.
 

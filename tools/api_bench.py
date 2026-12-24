@@ -91,6 +91,7 @@ def main() -> None:
                 'many': lambda: best(lambda: list(scan_file('many.py'))),
                 'custom': lambda: best(lambda: facts(scan_file(f'{django}/django/db/models/query.py'))),
                 'django': lambda: once(lambda: collect(names)),
+                'django2': lambda: best(lambda: collect(names)),
                 'django1': lambda: once(lambda: collect(names, 1)),
             }[scenario]()
     if scenario == 'many':

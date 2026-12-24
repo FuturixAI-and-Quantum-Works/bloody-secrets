@@ -64,6 +64,7 @@ API = {
     'same, custom plugin': ('custom', 3, 3),
     'scan_file, 5,000 secrets': ('many', 3, 3),
     'scan_files, django': ('django', 3, 10),
+    'same, later calls': ('django2', 1, 10),
     'same, one worker': ('django1', 1, 5),
 }
 

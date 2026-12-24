@@ -1,7 +1,7 @@
 # bloody-secrets
 
 [Yelp's detect-secrets](https://github.com/Yelp/detect-secrets) 1.5.0 with a native scanner. It has the same
-modules, functions, commands and results, and scans large repositories hundreds of times faster.
+modules, functions, commands and results, and takes far less time on large files and repositories.
 
 ```sh
 pip uninstall detect-secrets
@@ -21,8 +21,7 @@ print(secrets.json())
 The import name is still `detect_secrets`, and the commands are still `detect-secrets` and `detect-secrets-hook`.
 The extras `bloody-secrets[gibberish]` and `bloody-secrets[word_list]` work as they do in the original.
 
-> [!WARNING]
-> As in the original, the commands send the secrets they find to the services they belong to, such as AWS or Slack,
+> **Warning:** As in the original, the commands send the secrets they find to the services they belong to, such as AWS or Slack,
 > to check whether they still work. Pass `-n` to prevent that. In Python, `default_settings()` doesn't do it, but
 > settings with the filter `is_ignored_due_to_verification_policies` do, and most baselines have it.
 
@@ -40,7 +39,7 @@ gives the same answer, and the original's code otherwise. `bloody_secrets.status
 - **All native:** scans with the original's own plugins and filters.
 - **Partly native:** scans of files with custom plugins or filters, with verification, and of diffs.
 - **The original's speed:** when something in `detect_secrets` is replaced, as mocks do, when its log shows `INFO`
-  messages, when file names aren't text, and with a PyYAML older than 6.0. The `gibberish` extra needs Python 3.12 or
+  messages, when file names aren't text, and with a PyYAML other than 6.0.x. The `gibberish` extra needs Python 3.12 or
   newer to be fast.
 
 Set `BLOODY_SECRETS_PYTHON=1` to always use the original's code in Python.
