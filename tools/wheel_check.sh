@@ -25,6 +25,7 @@ step "$venv/bin/python" tools/wheel_try.py
 step tools/api_suite.py --python "$venv/bin/python" --original "$theirs"
 step "$venv/bin/python" tools/api_host.py --calls 50000
 step $theirs tools/api_changes.py --ours "$venv/bin/python"
+step $theirs tools/api_loading.py --ours "$venv/bin/python" --some 700
 # It keeps the programs from the network.
 if python3 tools/verify_jail.py --test; then
     jobs=$(getconf _NPROCESSORS_ONLN)

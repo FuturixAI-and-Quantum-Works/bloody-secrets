@@ -3,10 +3,24 @@
 [Yelp's detect-secrets](https://github.com/Yelp/detect-secrets) 1.5.0 with a native scanner. It has the same
 modules, functions, commands and results, and takes far less time on large files and repositories.
 
+It isn't on PyPI yet. Install the wheel for your system from the [release](https://github.com/FuturixAI-and-Quantum-Works/bloody-secrets/releases):
+
 ```sh
-pip uninstall detect-secrets
-pip install bloody-secrets
+version=0.3.0 system=manylinux_2_17_x86_64.manylinux2014_x86_64
+pip uninstall detect-secrets           # both use the same folder, so never install both
+pip install "https://github.com/FuturixAI-and-Quantum-Works/bloody-secrets/releases/download/v$version/bloody_secrets-$version-py3-none-$system.whl"
 ```
+
+| System | End of the wheel's name |
+|---|---|
+| Linux on x86-64 | `manylinux_2_17_x86_64.manylinux2014_x86_64.whl` |
+| Linux on 64-bit ARM | `manylinux_2_17_aarch64.manylinux2014_aarch64.whl` |
+| Alpine on x86-64 | `musllinux_1_2_x86_64.whl` |
+| Alpine on 64-bit ARM | `musllinux_1_2_aarch64.whl` |
+| Macs with Apple silicon | `macosx_11_0_arm64.whl` |
+
+To check a download, compare it with `SHA256SUMS` from the same release. You can also
+[build the wheel yourself](https://github.com/FuturixAI-and-Quantum-Works/bloody-secrets#python-package).
 
 ```python
 from detect_secrets import SecretsCollection

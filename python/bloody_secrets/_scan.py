@@ -24,7 +24,10 @@ from contextlib import contextmanager
 from contextlib import nullcontext
 from functools import wraps
 from importlib import import_module
+from importlib.util import find_spec
 
+from ._hook import LATE
+from ._hook import load_late
 from ._hook import WATCH
 
 COUNTS = {'native': 0, 'mixed': 0, 'python': 0}
@@ -89,6 +92,10 @@ def give_up(why: str) -> None:
     REASONS[why] += 1
 
 
+def is_loading_replaced() -> bool:
+    return (re.compile, os.stat, os.path.join, os.path.splitext) != WATCH.loading
+
+
 def catch_up() -> None:
     """Loads what upstream's scans would have loaded by now, before processes start that run upstream's code.
 
@@ -98,7 +105,7 @@ def catch_up() -> None:
     if not OWED or multiprocessing.get_start_method() != 'fork':
         return
     # Whatever is replaced right now must not end up in what stays.
-    if (re.compile, os.stat, os.path.join, os.path.splitext) != WATCH.loading:
+    if is_loading_replaced():
         return
     if not WATCH.is_clean_in(r'detect_secrets\.(transformers|types|util|filters)\b'):
         for name in ('yaml', 'configparser') if 'files' in OWED else ():
@@ -233,8 +240,9 @@ def module(name: str):
         return WATCH.modules[name]
     except KeyError:
         # Upstream loads many of its modules only when it needs them.
-        import_module(name)
-        return WATCH.modules[name]
+        found = import_module(name)
+        # It may have come in a way that wasn't noticed. `check` and `plan` then leave the scan to upstream's code.
+        return WATCH.modules.get(name, found)
 
 
 def is_usual_yaml() -> bool:
@@ -244,9 +252,12 @@ def is_usual_yaml() -> bool:
     if yaml is None:
         # Upstream's code would load it now, which takes longer than all the rest.
         if NATIVE.yaml_version is None:
-            from importlib.util import find_spec
-            with open(find_spec('yaml').origin, encoding='utf-8') as f:
-                found = re.search(r"^__version__ = '(.+)'$", f.read(), re.M)
+            try:
+                with open(find_spec('yaml').origin, encoding='utf-8') as f:
+                    found = re.search(r"^__version__ = '(.+)'$", f.read(), re.M)
+            except Exception:
+                # It isn't there, or not a file. Upstream's code will load it or fail.
+                return False
             NATIVE.yaml_version = found[1] if found else ''
         return NATIVE.yaml_version.startswith('6.0')
     try:
@@ -260,11 +271,28 @@ def is_usual_yaml() -> bool:
         return False
 
 
+def check_modules() -> None:
+    """:raises: Unsure"""
+    if WATCH.knows_all():
+        return
+    if 'files' in OWED and not WATCH.modules.keys() >= set(LATE) and not is_loading_replaced():
+        # Upstream would have loaded them for an earlier scan, before the program changed how modules are loaded.
+        try:
+            load_late()
+        except Exception:
+            # Upstream's code will load them.
+            pass
+        if WATCH.knows_all():
+            return
+    raise Unsure('a module was loaded in another way')
+
+
 def check() -> None:
     """Whether the library may be asked at all.
 
     :raises: Unsure
     """
+    check_modules()
     if not WATCH.is_clean():
         raise Unsure(WATCH.spoiled or 'something was replaced')
     if module('core.scan').log.isEnabledFor(logging.INFO):
@@ -541,6 +569,8 @@ def plan(plugins: tuple, filters: tuple):
 
     :raises: Unsure
     """
+    # Plugins and filters have been loaded since `check`.
+    check_modules()
     # Answers only name the type of a plugin, so there must be one of each.
     if None in plugins or None in filters or len({name for name, _ in plugins}) < len(plugins):
         return None
@@ -781,6 +811,7 @@ def replace_scan(scan) -> None:
         if None in entries or None in paths:
             raise Unsure('custom code in scan_diff')
         read_filters(paths)
+        check_modules()
         return NATIVE.scanner(entries, ())
 
     for function in (scan_file, scan_line, scan_diff, scan_for_allowlisted_secrets_in_file):
@@ -1016,7 +1047,7 @@ def scan_all(scanner, names: list, most: int) -> list:
                     break
                 text = '\0'.join([*names[start:start + BATCH], '']).encode()
                 answers[start] = session.ask(session.library.bloody_files, text, len(text), 0)
-            scanner.free.append(session)
+            scanner.give_back(session)
         except BaseException as error:
             errors.append(error)
 

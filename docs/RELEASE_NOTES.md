@@ -13,6 +13,7 @@ New in this version:
 | `bloody-secrets-x86_64-linux-static.tar.gz` | Alpine and older systems, on x86-64 |
 | `bloody-secrets-aarch64-linux-static.tar.gz` | The same on 64-bit ARM |
 | `bloody-secrets-aarch64-macos.tar.gz` | Apple silicon with macOS 15 or newer. Not notarised: after a download with a browser, run `xattr -d com.apple.quarantine` on both programs |
+| `bloody_secrets-...whl` | Python 3.8 or newer: `import detect_secrets` and the commands, for `pip install`. [Which one](https://github.com/FuturixAI-and-Quantum-Works/bloody-secrets#python-package) |
 | `bloody-secrets-extras-...` | The same, behaving like `pip install detect-secrets[gibberish,word_list]` |
 
 **Alpine, or a Linux older than Ubuntu 22.04 or Debian 12, needs `-static`.** The plain programs fail there, with
