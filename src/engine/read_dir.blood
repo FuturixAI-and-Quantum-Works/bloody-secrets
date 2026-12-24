@@ -1,0 +1,68 @@
+/// Lists a directory into memory that its caller keeps.
+///
+/// `std.sys.Fs.list_lossless` takes new memory for every directory and every name, clears 32 KiB for each
+/// call, and with musl makes a second system call to open the directory. A big tree has thousands of
+/// directories, listed by all workers at once. So this asks `std.os` instead, which needs the C library.
+/// It works the same on every system the port runs on.
+namespace detect_secrets.engine
+
+/// Bytes of entries to ask for at once.
+priv const CHUNK: u64 = 32768
+
+@derive(Copy)
+priv struct EntryAt {
+    lo: u64,
+    hi: u64,
+    kind: std.sys.FileKind,
+}
+
+/// The entries of one directory, and the memory to read the next one.
+priv struct Entries {
+    raw: std.bytes.Bytes,
+    /// Every name, back to back.
+    names: std.bytes.Bytes,
+    at: Vec<EntryAt> = [],
+}
+
+fn Entries.new() -> Entries { Entries { raw: std.bytes.Bytes.new(), names: std.bytes.Bytes.new() } }
+
+/// Replaces `all` with the entries of `dir`, sorted by name, without `.` and `..`. False if `dir` can't be
+/// opened or read to its end.
+priv fn read_dir(dir: str, mut all: Entries) -> bool needs { std.os.Libc } {
+    all.names.clear()
+    all.at.clear()
+    let fd = try { std.os.DirFd.open_dir(dir)? } catch { std.os.Errno { .. } => return false }
+    defer std.os.DirFd.close_quiet(move fd)
+    let cursor = std.os.DirCursor.new()
+    try {
+        while cursor.next(fd, mut all.raw, CHUNK)? is .Some(e) {
+            let name = all.raw.view_range(e.name_off, e.name_off + e.name_len)
+            let lo = all.names.len()
+            all.names.push_bytes(name)
+            all.at.push(EntryAt { lo, hi: all.names.len(), kind: kind_of_entry(dir, name, e.dtype) })
+        }
+    } catch { std.os.Errno { .. } => return false }
+    let names = all.names.view_of()
+    all.at.sort_by { (a: EntryAt, b: EntryAt) -> Ordering => std.bytes.cmp(names[a.lo..a.hi], names[b.lo..b.hi]) }
+    true
+}
+
+/// `dtype` is `d_type` from `readdir`. Some file systems leave it at 0, and then the file is asked.
+priv fn kind_of_entry(dir: str, name: [u8], dtype: u8) -> std.sys.FileKind needs { std.os.Libc } {
+    match dtype {
+        4 => .Dir,
+        8 => .File,
+        10 => .Symlink,
+        0 => {
+            let name = try { std.bytes.to_str(name)? } catch { std.Malformed { .. } => return .Other }
+            let st = try { std.os.lstat(detect_secrets.pypath.join(dir, name))? } catch { std.os.Errno { .. } => return .Other }
+            match std.sys.stat_mode(st) & 0o170000 {
+                0o040000 => .Dir,
+                0o100000 => .File,
+                0o120000 => .Symlink,
+                _ => .Other,
+            }
+        }
+        _ => .Other,
+    }
+}
