@@ -3,10 +3,24 @@
 [Yelp's detect-secrets](https://github.com/Yelp/detect-secrets) 1.5.0 with a native scanner. It has the same
 modules, functions, commands and results, and takes far less time on large files and repositories.
 
+<!-- BEGIN: not on PyPI yet
+This file is also the package's page on PyPI. In the release commit for the first upload there, replace everything from
+BEGIN to END with the two commands `pip uninstall detect-secrets` and `pip install bloody-secrets`, and remove the line
+about PyPI from the main README. Not earlier: only the first upload reserves the name. -->
+**This package isn't on PyPI yet, and anything there with the name `bloody-secrets` isn't ours.** Install the wheel from
+the [release on GitHub](https://github.com/FuturixAI-and-Quantum-Works/bloody-secrets/releases):
+
 ```sh
+version=0.3.0 system=manylinux_2_17_x86_64.manylinux2014_x86_64
+wheel=https://github.com/FuturixAI-and-Quantum-Works/bloody-secrets/releases/download/v$version/bloody_secrets-$version-py3-none-$system.whl
 pip uninstall detect-secrets
-pip install bloody-secrets
+pip install "$wheel"
+pip install "bloody-secrets[gibberish,word_list] @ $wheel"     # instead, with the extras
 ```
+
+The wheels start with v0.3.0. [The table](https://github.com/FuturixAI-and-Quantum-Works/bloody-secrets#python-package) says what to
+put for `system` on ARM, Alpine and Macs, and how to build a wheel yourself.
+<!-- END: not on PyPI yet -->
 
 ```python
 from detect_secrets import SecretsCollection
@@ -19,7 +33,7 @@ print(secrets.json())
 ```
 
 The import name is still `detect_secrets`, and the commands are still `detect-secrets` and `detect-secrets-hook`.
-The extras `bloody-secrets[gibberish]` and `bloody-secrets[word_list]` work as they do in the original.
+The extras `gibberish` and `word_list` work as they do in the original.
 
 > **Warning:** As in the original, the commands send the secrets they find to the services they belong to, such as AWS or Slack,
 > to check whether they still work. Pass `-n` to prevent that. In Python, `default_settings()` doesn't do it, but
