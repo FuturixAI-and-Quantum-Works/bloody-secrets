@@ -35,6 +35,18 @@ test "groups and conditions" {
     assert r.matches("a", mut scratch)?
 }
 
+test "a test finds what a search finds, in one pass over a long line" {
+    let scratch = Scratch.new()
+    let long = "x".repeat(200000)
+    for pattern in [".*foo.*", ".*\\.md$", "\\w+foo", "a|.*?foo|[^a]*b", "(?s).*foo"] {
+        assert !Regex.compile_test(pattern, false)?.matches(long, mut scratch)?
+        assert Regex.compile_test(pattern, false)?.matches("${long}foo", mut scratch)? == Regex.compile(pattern, false)?.matches("xfoo", mut scratch)?
+    }
+    assert !Regex.compile_test("x{3,}y", false)?.matches("xxy", mut scratch)?
+    assert Regex.compile_test("x{3,}y", false)?.matches("xxxxy", mut scratch)?
+    assert !Regex.compile_test("x*+x", false)?.matches("xx", mut scratch)?
+}
+
 test "a hopeless pattern runs out of steps instead of answering no" {
     let r = Regex.compile("(a|aa)+$", false)?
     let scratch = Scratch.new()

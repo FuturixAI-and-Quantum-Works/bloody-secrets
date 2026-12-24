@@ -40,7 +40,16 @@ pub fn Scratch.new() -> Scratch {
 
 /// Compiles Python `re` syntax. `ignore_case` is `re.IGNORECASE`.
 pub fn Regex.compile(pattern: str, ignore_case: bool) -> Regex fails { Refused } {
-    let e = translate(pattern, ignore_case)?
+    build(translate(pattern, ignore_case, false)?)?
+}
+
+/// Like `compile`, for a pattern that only `matches` runs. `.*foo` then takes one pass over a long line, not
+/// one for each place in it.
+pub fn Regex.compile_test(pattern: str, ignore_case: bool) -> Regex fails { Refused } {
+    build(translate(pattern, ignore_case, true)?)?
+}
+
+priv fn build(e: Emitter) -> Regex fails { Refused } {
     if e.problem is .Some(why) { fail Refused { why: why.clone(), ours: true } }
     if e.lowers && e.exact {
         fail Refused {
@@ -56,10 +65,10 @@ pub fn Regex.compile(pattern: str, ignore_case: bool) -> Regex fails { Refused }
 
 /// The PCRE pattern `Regex.compile` runs, for the comparison tool.
 pub fn to_pcre(pattern: str, ignore_case: bool) -> str fails { Refused } {
-    resolve(translate(pattern, ignore_case)?)
+    resolve(translate(pattern, ignore_case, false)?)
 }
 
-priv fn translate(pattern: str, ignore_case: bool) -> Emitter fails { Refused } {
+priv fn translate(pattern: str, ignore_case: bool, only_test: bool) -> Emitter fails { Refused } {
     let text: Vec<u32> = []
     let at: u64 = 0
     while at < pattern.len() {
@@ -79,7 +88,7 @@ priv fn translate(pattern: str, ignore_case: bool) -> Emitter fails { Refused } 
         has_ref: p.has_ref, loose: false, unsure: Vec.filled(n, false), used: Vec.filled(n, false), problem: .None,
     }
     for gid in p.conditions { e.marks[gid] = 1 }
-    emit(mut e, tree, p.flags)?
+    emit(mut e, tree, p.flags, only_test)?
     e
 }
 
