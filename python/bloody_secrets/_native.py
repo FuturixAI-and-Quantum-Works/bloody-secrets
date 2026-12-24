@@ -20,6 +20,8 @@ CPU_NEEDS = {'avx2', 'bmi1', 'bmi2', 'f16c', 'fma', 'abm', 'movbe'}
 
 # Nested YAML makes the library use up to 192 KB, and running out of stack would end the whole program.
 STACK = 512 << 10
+# From <elf.h>.
+AT_RANDOM = 25
 THREAD = threading.local()
 
 
@@ -72,10 +74,6 @@ def has_stack() -> bool:
 
 
 def stack_size() -> int:
-    if threading.get_ident() == threading.main_thread().ident:
-        import resource
-        limit, _ = resource.getrlimit(resource.RLIMIT_STACK)
-        return STACK if limit == resource.RLIM_INFINITY else limit
     libc = ctypes.CDLL(None)
     libc.pthread_self.restype = ctypes.c_void_p
     this = ctypes.c_void_p(libc.pthread_self())
@@ -84,11 +82,21 @@ def stack_size() -> int:
         return libc.pthread_get_stacksize_np(this)
     # Larger than `pthread_attr_t` anywhere.
     attributes, start, size = ctypes.create_string_buffer(256), ctypes.c_void_p(), ctypes.c_size_t()
-    if libc.pthread_getattr_np(this, attributes):
-        return 0
-    libc.pthread_attr_getstack(attributes, ctypes.byref(start), ctypes.byref(size))
-    libc.pthread_attr_destroy(attributes)
-    return size.value
+    # Python can't tell whether this is the thread that the process started with, which has the stack that the kernel
+    # made. After a fork, it calls the only thread the main one, but that has the stack of the thread that forked.
+    if not libc.pthread_getattr_np(this, attributes):
+        libc.pthread_attr_getstack(attributes, ctypes.byref(start), ctypes.byref(size))
+        libc.pthread_attr_destroy(attributes)
+        if size.value >= STACK:
+            return size.value
+        libc.getauxval.argtypes, libc.getauxval.restype = [ctypes.c_ulong], ctypes.c_ulong
+        # The kernel puts these bytes right where its stack begins, and nothing else within 128 MB of them.
+        if abs(libc.getauxval(AT_RANDOM) - (start.value or 0) - size.value) >= 64 << 20:
+            return size.value
+    # It is that thread. glibc needs /proc to tell its size, and musl tells how much of it has been used so far.
+    import resource
+    limit, _ = resource.getrlimit(resource.RLIMIT_STACK)
+    return STACK if limit == resource.RLIM_INFINITY else limit
 
 
 class Refused(Unsure):
