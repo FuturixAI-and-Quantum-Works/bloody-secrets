@@ -43,7 +43,10 @@ needs `curl`.
 ### Python package
 
 The wheel has the commands and `import detect_secrets`, with the same modules, functions and results as the original.
-It isn't on PyPI yet. From version 0.3.0 on, install it from the [release](https://github.com/FuturixAI-and-Quantum-Works/bloody-secrets/releases):
+It isn't on PyPI yet, so install the wheel from the [release](https://github.com/FuturixAI-and-Quantum-Works/bloody-secrets/releases).
+
+- **The wheels come with v0.3.0.** Until then, build one as described below.
+
 
 ```sh
 version=0.3.0 system=manylinux_2_17_x86_64.manylinux2014_x86_64

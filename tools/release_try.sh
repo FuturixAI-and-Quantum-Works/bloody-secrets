@@ -52,8 +52,8 @@ done
 try_wheel() {
     for image in "${@:2}"; do
         echo "$1 on $image"
-        docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/tools/wheel_try.py:/try.py:ro" "$image" sh -c \
-            "pip install -q --disable-pip-version-check --root-user-action=ignore /dist/$1 && python /try.py"
+        docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/tools:/tools:ro" "$image" sh -c \
+            "pip install -q --disable-pip-version-check --root-user-action=ignore /dist/$1 && python /tools/wheel_try.py && python /tools/api_host.py --calls 5000"
     done
 }
 
