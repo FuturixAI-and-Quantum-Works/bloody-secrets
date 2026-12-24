@@ -527,8 +527,10 @@ def fixed(profile: str) -> list:
             known = ('-n', '--baseline', 'b.json', '--gibberish-limit', limit)
             # A baseline adds a merge, and so does a scan of several files.
             for label, first, given, merges in (('new', None, options, 1), ('update', made, known, 2)):
+                # On a Mac, workers start afresh, so they merge it once.
+                in_workers = 1 if MAC else merges + 1
                 name = f'gibberish/{needed}-merges/{label}'
-                few, many = {'first': first, 'hippo': merges >= needed}, {'first': first, 'hippo': merges + 1 >= needed}
+                few, many = {'first': first, 'hippo': merges >= needed}, {'first': first, 'hippo': in_workers >= needed}
                 add(f'{name}/one-file', 'scan', *given, one, **few)
                 add(f'{name}/two-files', 'scan', *given, one, two, ordered=False, **many)
                 add(f'{name}/one-core', *ONE, 'scan', *given, one, two, **many)

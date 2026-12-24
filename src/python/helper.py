@@ -21,6 +21,8 @@ import sys
 import types
 
 ROOT = '<detect-secrets>/detect_secrets'
+# How `multiprocessing` starts processes by default: afresh, or as copies of the main process.
+AFRESH = sys.platform == 'darwin'
 
 
 class NotPorted(BaseException):
@@ -192,6 +194,9 @@ class Bridge:
         self.reached = False
         self.logs = False
         self.children = []
+        # The way to `nurse`, and its process.
+        self.starter = None
+        self.nurse_process = 0
 
     def load(self) -> None:
         import detect_secrets.filters.common
@@ -545,8 +550,19 @@ class Bridge:
         """`multiprocessing.Pool` with a program thread at the other end of each worker's pipes."""
         self.apply(message['settings'])
         config = self.settings.get_settings().json()
+        if self.starter:
+            import pickle
+            # As `multiprocessing` hands it over: it need not be JSON.
+            config = pickle.dumps(config).hex()
+            self.starter.ask(op='pool', workers=message['workers'], root=message['root'], config=config,
+                             folder=os.getcwd(), path=sys.path, environment=dict(os.environ))
+            return {}
         flush()
-        for index in range(message['workers']):
+        self.start_workers(message['workers'], config, message['root'], channels)
+        return {}
+
+    def start_workers(self, count: int, config, root: str, channels) -> None:
+        for index in range(count):
             child = os.fork()
             if child:
                 self.children.append(child)
@@ -560,17 +576,56 @@ class Bridge:
                 self.channel = Channel(*channels[index])
                 try:
                     close_stdin()
-                    self.work(config, message['root'])
+                    self.work(config, root)
                 finally:
                     os._exit(0)
         for reading, writing in channels:
             os.close(reading)
             os.close(writing)
         channels.clear()
-        return {}
+
+    def hire_nurse(self, channels) -> None:
+        """Keeps a process that never runs custom code, to start workers that share nothing with this one."""
+        down, up = os.pipe(), os.pipe()
+        self.nurse_process = os.fork()
+        if self.nurse_process:
+            os.close(down[0])
+            os.close(up[1])
+            for pair in channels:
+                for descriptor in pair:
+                    os.close(descriptor)
+            channels.clear()
+            self.starter = Channel(up[0], down[1])
+            return
+        try:
+            for descriptor in (down[1], up[0], self.channel.reading, self.channel.writing):
+                os.close(descriptor)
+            self.channel = Channel(down[0], up[1])
+            while True:
+                message, _ = self.channel.receive()
+                if message['op'] == 'pool':
+                    os.chdir(message['folder'])
+                    sys.path[:] = message['path']
+                    os.environ.clear()
+                    os.environ.update(message['environment'])
+                    self.start_workers(message['workers'], message['config'], message['root'], channels)
+                else:
+                    self.join(message)
+                self.channel.send({})
+        except (Gone, OSError, KeyboardInterrupt):
+            pass
+        finally:
+            os._exit(0)
+
+    def dismiss_nurse(self) -> None:
+        if self.starter:
+            os.close(self.starter.writing)
+            os.waitpid(self.nurse_process, 0)
 
     def join(self, message):
         """Waits for the workers, so that what they print comes before what is printed next."""
+        if self.starter:
+            self.starter.ask(op='join')
         while self.children:
             try:
                 os.waitpid(self.children.pop(), 0)
@@ -579,6 +634,9 @@ class Bridge:
         return {}
 
     def work(self, config, root: str) -> None:
+        if isinstance(config, str):
+            import pickle
+            config = pickle.loads(bytes.fromhex(config))
         self.settings.configure_settings_from_baseline(config)
 
         def scan(message):
@@ -731,6 +789,8 @@ def serve(reading: int, writing: int) -> None:
 
     bridge = Bridge(channel)
     bridge.load()
+    if AFRESH and channels:
+        bridge.hire_nurse(channels)
     if start['listed']:
         # `--disable-plugin` lists the plugins before a baseline is read, and the list is kept.
         from detect_secrets.core.plugins.util import get_mapping_from_secret_type_to_class
@@ -745,7 +805,7 @@ def serve(reading: int, writing: int) -> None:
         try:
             message, _ = channel.receive()
         except (Gone, KeyboardInterrupt):
-            return
+            return bridge.dismiss_nurse()
         reply = guarded(operations[message['op']], message)
         # The program prints next.
         flush()
@@ -753,4 +813,4 @@ def serve(reading: int, writing: int) -> None:
             channel.send(reply)
         except (OSError, KeyboardInterrupt):
             # The program is gone, for example after Ctrl-C.
-            return
+            return bridge.dismiss_nurse()
