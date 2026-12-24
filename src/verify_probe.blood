@@ -129,7 +129,7 @@ fn scan_file(
     }
     if made && lines.len() > 0 { lines.rstrip() } else {
         lines.clear()
-        lines.adopt(text.clone())
+        lines.adopt(text)
     }
     scan_lines(v, s, name, lines, mut work, mut out)?
     if out.len() > 0 || s.allowlisted || !(kind is .Other) { return }
