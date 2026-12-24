@@ -1,11 +1,11 @@
 namespace detect_secrets.api
 
-priv const PYTHON_3_12: Careful = Careful { rare: false, unknown: false, digits: false }
+priv const PYTHON_3_12: Careful = Careful { rare: false, unknown: false, merges: false, digits: false }
 
 test "Python 3.12 has the port's own tables" { assert !needs_python(PYTHON_3_12, "é \u{19b} \u{323af}") }
 
 test "characters that changed are left to an older or newer Python" {
-    let c = Careful { rare: true, unknown: false, digits: false }
+    let c = Careful { rare: true, unknown: false, merges: false, digits: false }
     assert needs_python(c, "a\u{19b}")
     assert needs_python(c, "é日本語 \u{30000}")
     assert !needs_python(c, "é日本語 😀 plain")
@@ -13,7 +13,7 @@ test "characters that changed are left to an older or newer Python" {
 }
 
 test "an unknown Python gets everything but ASCII" {
-    let c = Careful { rare: false, unknown: true, digits: false }
+    let c = Careful { rare: false, unknown: true, merges: false, digits: false }
     assert needs_python(c, "é")
     assert !needs_python(c, "plain")
 }
@@ -21,7 +21,7 @@ test "an unknown Python gets everything but ASCII" {
 test "long numbers matter only if Python doesn't refuse them as usual" {
     let digits: Vec<u8> = []
     for _ in 0..639 { digits.push('1') }
-    let c = Careful { rare: false, unknown: false, digits: true }
+    let c = Careful { rare: false, unknown: false, merges: false, digits: true }
     assert !needs_python(c, digits)
     digits.push('1')
     assert needs_python(c, digits)
@@ -31,4 +31,19 @@ test "long numbers matter only if Python doesn't refuse them as usual" {
     for d in digits { inside.push(d) }
     inside.push('x')
     assert needs_python(c, inside)
+}
+
+test "newer versions of PyYAML treat merge keys in their own way" {
+    let c = Careful { rare: false, unknown: false, merges: true, digits: false }
+    assert file_needs_python(c, "a.yaml", "a: 1\n<<: *b\n")
+    assert !file_needs_python(c, "a.yaml", "a: 1\nb: 1:30\n")
+    assert !file_needs_python(c, "a.c", "x << 1;\n")
+    assert !file_needs_python(PYTHON_3_12, "a.yaml", "<<: *b\n")
+}
+
+test "YAML can hide a character that changed" {
+    let c = Careful { rare: true, unknown: false, merges: false, digits: false }
+    assert file_needs_python(c, "a.yml", "a: \"\\u019b\"\n")
+    assert !file_needs_python(c, "a.js", "a = \"\\u019b\"\n")
+    assert !file_needs_python(c, "a.yml", "a: b\\\n")
 }

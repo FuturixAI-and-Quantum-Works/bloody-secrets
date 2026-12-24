@@ -34,7 +34,7 @@ pub struct Session {
 pub fn version() -> u32 { VERSION }
 
 /// Makes a scanner. `config` is JSON: `plugins` and `filters` as lists of names and options, the text of the
-/// word list in `words`, the model of the gibberish filter in `model`, and `Careful` as `rare`, `unknown` and `digits`.
+/// word list in `words`, the model of the gibberish filter in `model`, and `Careful` as `rare`, `unknown`, `merges` and `digits`.
 /// 0 if upstream's code has to deal with these settings.
 @export("bloody_open")
 pub fn open(config: [u8]) -> u64 {
@@ -59,7 +59,10 @@ pub fn open(config: [u8]) -> u64 {
     let regular_only = detect_secrets.state.find_entry(settings.filters, invalid_file).is_some()
     let scanner = detect_secrets.engine.Scanner { settings, detectors, filters }
     let work = detect_secrets.engine.Work.new(scanner)
-    let careful = Careful { rare: is_true(m, "rare"), unknown: is_true(m, "unknown"), digits: is_true(m, "digits") }
+    let careful = Careful {
+        rare: is_true(m, "rare"), unknown: is_true(m, "unknown"), merges: is_true(m, "merges"),
+        digits: is_true(m, "digits"),
+    }
     let session = Session {
         scanner, inputs, work, regular_only, careful, desk: .None, rest: std.bytes.Bytes.new(),
     }
@@ -192,7 +195,7 @@ priv fn Session.scan_file(
         if s.regular_only && !(detect_secrets.pypath.kind_of(name) is .Some(.File)) { return .Clean }
         return .NoFile
     }
-    if needs_python(s.careful, data) { return .Python }
+    if file_needs_python(s.careful, name, data) { return .Python }
     if allowlisted {
         let reached = try { s.scanner.scan_allowlisted_bytes(name, move data, mut s.work, mut found)? } catch {
             detect_secrets.engine.ScanError.Crash { .. } => return .Python,
@@ -259,13 +262,17 @@ priv fn Session.look(mut s: Session, raw: [u8]) -> bool needs { detect_secrets.m
     }
     let head = std.bytes.Bytes.new()
     let block: detect_secrets.python.Block = .Nothing
+    let fine = true
     if raw.is_empty() { block = d.look_again(mut head) } else {
         let text = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => return false }
         let m = try { detect_secrets.pyjson.parse(text)? } catch { detect_secrets.pyjson.Bad { .. } => return false }
-        block = d.look(detect_secrets.python.Ask.parse(m), mut head)
+        let question = detect_secrets.python.Ask.parse(m)
+        let name = question.file.clone()
+        block = d.look(move question, mut head)
+        fine = !file_needs_python(s.careful, name, d.block(.Raw))
     }
     let lines = d.block(block)
-    let fine = !needs_python(s.careful, lines)
+    fine = fine && !needs_python(s.careful, lines)
     if fine {
         s.rest.push_u32_le(head.len().to_u32())
         s.rest.push_bytes(head.view_of())

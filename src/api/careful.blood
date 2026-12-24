@@ -8,6 +8,8 @@ pub struct Careful {
     rare: bool,
     /// They are from a version that `RARE` doesn't know.
     unknown: bool,
+    /// PyYAML is newer than 6.0.3, and uses only the last `<<` of a mapping.
+    merges: bool,
     /// `int` doesn't refuse to read more than 4,300 digits.
     digits: bool,
 }
@@ -18,6 +20,32 @@ priv const MANY_DIGITS: u64 = 640
 /// Whether only Python can tell what upstream makes of `text`.
 fn needs_python(c: Careful, text: [u8]) -> bool {
     (c.rare && has_rare(text)) || (c.unknown && !std.bytes.is_ascii(text)) || (c.digits && has_many_digits(text))
+}
+
+/// The same for the content of the file `name`.
+fn file_needs_python(c: Careful, name: str, data: [u8]) -> bool {
+    if needs_python(c, data) { return true }
+    if !(detect_secrets.detect.file_type(name) is .Yaml) { return false }
+    // In YAML, any character can also be written as `\u019b`.
+    (c.merges && has_odd_yaml(data)) || ((c.rare || c.unknown) && has_escape(data))
+}
+
+priv fn has_escape(data: [u8]) -> bool {
+    for i in 1..data.len() {
+        if data[i - 1] == '\\' && (data[i] == 'u' || data[i] == 'U') { return true }
+    }
+    false
+}
+
+/// Whether a YAML file has a merge key, or a number like `1:30:00` with so many parts that PyYAML now refuses it.
+priv fn has_odd_yaml(data: [u8]) -> bool {
+    let colons: u64 = 0
+    for i in 0..data.len() {
+        if data[i] == '<' && i + 1 < data.len() && data[i + 1] == '<' { return true }
+        if data[i] == ':' { colons += 1 } else if data[i] == '\n' { colons = 0 }
+        if colons >= 1000 { return true }
+    }
+    false
 }
 
 priv fn has_many_digits(text: [u8]) -> bool {

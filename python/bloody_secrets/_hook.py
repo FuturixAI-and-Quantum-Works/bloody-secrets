@@ -3,9 +3,12 @@
 `detect_secrets/__init__.py` calls `install` before it imports anything else. From then on, every module of the
 package is noted down right after it has run, before any other code can get at it.
 """
+import base64
 import builtins
 import hashlib
 import io
+import json
+import math
 import os
 import re
 import sys
@@ -46,7 +49,7 @@ def outside() -> tuple:
     path = os.path
     return (
         builtins.open, io.open, os.stat, os.getcwd, path.isfile, path.join, path.splitext, path.basename, path.relpath,
-        hashlib.sha1, re.compile,
+        hashlib.sha1, re.compile, math.log, json.loads, base64.urlsafe_b64decode,
     )
 
 
