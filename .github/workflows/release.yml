@@ -40,8 +40,8 @@ jobs:
             done
           }
           for extras in '' -extras; do
-            try "detect-secrets$extras-x86_64-linux" ubuntu:22.04 debian:12 fedora:41
-            try "detect-secrets$extras-x86_64-linux-static" ubuntu:20.04 debian:11 alpine:3.20
+            try "bloody-secrets$extras-x86_64-linux" ubuntu:22.04 debian:12 fedora:41
+            try "bloody-secrets$extras-x86_64-linux-static" ubuntu:20.04 debian:11 alpine:3.20
           done
       - name: Publish
         env:

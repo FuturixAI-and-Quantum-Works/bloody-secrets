@@ -13,7 +13,7 @@ pack() { # pack NAME: compares and packs what the environment asks for.
         .venv-extras/bin/python tools/flow_gate.py --profile "$profile" | tail -1
         .venv-extras/bin/python tools/python_gate.py --quick --jobs 4 --profile "$profile" --programs build | tail -1
         suffix=$([ "$profile" = extras ] && echo -extras || true)
-        folder="detect-secrets$suffix-$1"
+        folder="bloody-secrets$suffix-$1"
         mkdir -p "dist/$folder/licenses/blood"
         cp "build/$profile/detect-secrets" "build/$profile/detect-secrets-hook" LICENSE THIRD-PARTY-NOTICES.md "dist/$folder/"
         cp licenses/*.txt "dist/$folder/licenses/"

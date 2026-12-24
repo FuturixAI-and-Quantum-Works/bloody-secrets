@@ -1,8 +1,9 @@
-# detect-secrets in Blood
+# bloody-secrets
 
 A native rewrite of [Yelp/detect-secrets](https://github.com/Yelp/detect-secrets) 1.5.0, written in
 [Blood](https://github.com/anomalyco/blood). It takes the same command lines, reads and writes the same
-baselines, and gives the same output, up to 2,200 times faster.
+baselines, and gives the same output, up to 2,200 times faster. The commands keep their names, `detect-secrets`
+and `detect-secrets-hook`, so it can take the original's place.
 
 > [!WARNING]
 > Without `-n` (`--no-verify`), the program sends the secrets it finds to the services they belong to, such as
@@ -13,14 +14,14 @@ baselines, and gives the same output, up to 2,200 times faster.
 For Linux on x86-64, on a processor with AVX2 (most since 2013):
 
 ```sh
-curl -fsSLO https://github.com/FuturixAI-and-Quantum-Works/detect-secrets-blood/releases/latest/download/detect-secrets-x86_64-linux.tar.gz
-tar xzf detect-secrets-x86_64-linux.tar.gz
-sudo install detect-secrets-x86_64-linux/detect-secrets detect-secrets-x86_64-linux/detect-secrets-hook /usr/local/bin/
+curl -fsSLO https://github.com/FuturixAI-and-Quantum-Works/bloody-secrets/releases/latest/download/bloody-secrets-x86_64-linux.tar.gz
+tar xzf bloody-secrets-x86_64-linux.tar.gz
+sudo install bloody-secrets-x86_64-linux/detect-secrets bloody-secrets-x86_64-linux/detect-secrets-hook /usr/local/bin/
 ```
 
-- **Systems older than Ubuntu 22.04 or Debian 12, and Alpine:** take `detect-secrets-x86_64-linux-static.tar.gz`. It
+- **Systems older than Ubuntu 22.04 or Debian 12, and Alpine:** take `bloody-secrets-x86_64-linux-static.tar.gz`. It
   runs anywhere, but takes several times as long on large repositories.
-- **`gibberish` and `word_list`:** the `detect-secrets-extras-...` archives behave like the original with both
+- **`gibberish` and `word_list`:** the `bloody-secrets-extras-...` archives behave like the original with both
   extras installed. As there, that changes the results of ordinary scans too.
 
 The scanner needs `git` to be installed. Custom plugins and filters need Python 3.8 or newer, and verification
