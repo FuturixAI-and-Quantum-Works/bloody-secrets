@@ -41,11 +41,12 @@ needs { Checking, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError
     let single = names.len() == 1
     // Several files are scanned by child processes, which always check this, even with `-C`.
     let regular_only = !single || s.has_filter("detect_secrets.filters.common.is_invalid_file")
-    let out: Vec<Finding> = []
     let unused = std.sync.Atomic.new<bool>(false)
     let last = names.len()
     let file = ""
-    for found in move s.each_file(root, names, regular_only, false, unused, cores)? {
+    let all = s.each_file(root, names, regular_only, false, unused, cores)?
+    let out: Vec<Finding> = Vec.with_capacity(all.len())
+    for found in move all {
         if found.file != last {
             last = found.file
             file = if single { names[last].clone() } else {
@@ -178,7 +179,9 @@ priv fn Scanner.scan_part(
         s.worker(root, files, to, next, failed, regular_only, allowlisted, reached)
     }
     let files_done: Vec<FileResult> = []
-    let found: Vec<Located> = []
+    let count: u64 = 0
+    for part in parts { count += part.secrets.len() }
+    let found: Vec<Located> = Vec.with_capacity(count)
     for part in move parts {
         let i: u64 = 0
         for secret in move part.secrets {
@@ -189,6 +192,7 @@ priv fn Scanner.scan_part(
     }
     // One worker takes each file, and sorting keeps equal items in order.
     found.sort_by { (a: Located, b: Located) -> Ordering => a.file.cmp(b.file) }
+    all.reserve(count)
     for f in move found { all.push(f) }
     files_done.sort_by { (a: FileResult, b: FileResult) -> Ordering => a.file.cmp(b.file) }
     files_done
