@@ -12,6 +12,7 @@ import ctypes
 import gc
 import multiprocessing
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -25,16 +26,14 @@ from detect_secrets.core.scan import scan_line
 from detect_secrets.settings import default_settings
 from detect_secrets.settings import transient_settings
 
+ROUNDS = 6
 LINES = ['nothing to see here', "password = 'hunter2xQz9'", 'é = "' + 'x' * 300 + '"', 'key: AKIA' + 'A1B2' * 4]
 
 
 def resident() -> int:
-    """The memory of this process, in KB."""
-    gc.collect()
+    """In KB, right now. The most it ever had would hide a small leak behind an earlier peak."""
     if sys.platform == 'darwin':
-        import resource
-        # The most it ever had, which grows just the same.
-        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+        return int(subprocess.run(['ps', '-o', 'rss=', '-p', str(os.getpid())], stdout=subprocess.PIPE, check=True).stdout)
     with open('/proc/self/status') as f:
         return next(int(line.split()[1]) for line in f if line.startswith('VmRSS'))
 
@@ -45,8 +44,29 @@ def results(folder: str) -> list:
     return sorted((s.filename, s.type, s.secret_hash, s.line_number) for _, s in secrets)
 
 
+def grows(work, count: int) -> bool:
+    """Whether memory grows by half a KB or more for each call, steadily. A single round can do so by chance."""
+    work(count // 2)
+    quiet, name = 0, work.__name__.replace('_', ' ')
+    for _ in range(ROUNDS):
+        before = resident()
+        start = time.perf_counter()
+        work(count)
+        took = time.perf_counter() - start
+        grown = resident() - before
+        print(f'{name}: {count} calls, {took / count * 1e6:.0f} us each, memory {before} KB {grown:+} KB', flush=True)
+        quiet += grown < count / 2
+        if quiet == 2:
+            return False
+    return True
+
+
 def check_memory(calls: int, folder: str) -> None:
+    """Every kind of work that could leave something behind, at least 3,000 times in each round."""
     name = os.path.join(folder, '1.py')
+    # Enough for `scan_files` to start two threads.
+    few = [os.path.join(folder, f'{i}.py') for i in range(64)]
+    kept = []
 
     def lines(count: int) -> None:
         for i in range(count):
@@ -61,25 +81,31 @@ def check_memory(calls: int, folder: str) -> None:
             with transient_settings({'plugins_used': [{'name': 'Base64HighEntropyString', 'limit': i % 700 / 100}]}):
                 list(scan_line(LINES[i % len(LINES)]))
 
-    def folders(count: int) -> None:
+    def scan_files_with_our_threads(count: int) -> None:
         for _ in range(count):
-            results(folder)
+            SecretsCollection().scan_files(*few)
 
-    for work, count in (lines, calls), (files, calls // 10), (settings, calls // 100), (folders, calls // 1000):
-        with default_settings():
-            work(count // 5)
-            # Memory that isn't given back grows each time. A new high alone can be chance.
-            for _ in range(5):
-                before = resident()
-                start = time.perf_counter()
-                work(count)
-                took = time.perf_counter() - start
-                grown = resident() - before
-                print(f'{work.__name__}: {count} calls, {took / count * 1e6:.0f} us each, memory {before} KB {grown:+} KB')
-                if grown < 1500:
-                    break
-            else:
-                raise AssertionError('memory grows')
+    def scan_file_in_short_lived_threads(count: int) -> None:
+        """As a web server does, eight at a time."""
+        for _ in range(count // 8):
+            threads = [threading.Thread(target=files, args=(1,)) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+    def leak(count: int) -> None:
+        for _ in range(count):
+            kept.append(bytearray(os.urandom(1024)))
+
+    with default_settings():
+        growing = [work.__name__ for work, count in (
+            (lines, calls), (files, calls // 10), (settings, calls // 100),
+            (scan_files_with_our_threads, calls // 100), (scan_file_in_short_lived_threads, calls // 10),
+        ) if grows(work, max(count, 3000))]
+    if growing:
+        raise AssertionError(f'memory grows: {growing}')
+    assert grows(leak, 3000), 'this check misses a leak of 1 KB for each call'
 
 
 def in_child(folder: str, queue) -> None:
@@ -192,10 +218,11 @@ def main() -> None:
         for i in range(400):
             with open(os.path.join(folder, f'{i}.py'), 'w') as f:
                 f.write(f"x = 1\npassword = 'hunter{i}xQz'\n" * (i % 5 + 1))
+        # First, as memory that other work has given back could take up what a leak needs.
+        check_memory(args.calls, folder)
         check_trap()
         check_threads(folder)
         check_fork(folder)
-        check_memory(args.calls, folder)
     status = bloody_secrets.status()
     assert not status['python'], status
     print(status)
