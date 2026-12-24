@@ -59,7 +59,8 @@ that into runs of both programs: 941 of the 1,039 tests. The other 98 can't be a
 ## Platforms
 
 Everything is compared with the original on the same machine: Linux on x86-64 and arm64, and macOS 15 on arm64,
-always with Python 3.12.3. Linux arm64 has no differences of its own. On macOS:
+always with Python 3.12.3. That of the Mac gets the security fixes that Ubuntu adds to `http` and `urllib`, as the
+port follows them. Linux arm64 has no differences of its own. On macOS:
 
 - **Python starts worker processes afresh**, where Linux copies the main process. So with several files, `-v` says
   nothing about them, the gibberish model is merged only once, with other scores than on Linux, and files with
