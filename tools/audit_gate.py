@@ -356,6 +356,10 @@ class Case:
 
 # Running
 
+# A terminal drops what doesn't fit in its queue: 4,096 characters on Linux, 1,024 on macOS.
+TYPE_AHEAD = 900 if MAC else 3000
+
+
 def run(command: list, case: Case, cwd: Path) -> dict:
     ways = case.way
     texts = {'out': b'', 'err': b''}
@@ -369,9 +373,11 @@ def run(command: list, case: Case, cwd: Path) -> dict:
     paced = ways == 'ctrl-c'
     if ways != 'pty-out' and not paced:
         # Typed ahead, so that the echo always comes first. The last ones end the input.
-        typed = keys[:3000] + b'\n'
+        typed = keys[:TYPE_AHEAD] + b'\n'
         os.write(master, typed + b'\x04' * 4)
         while texts['out'].count(b'\n') < typed.count(b'\n') + typed.count(b'\r'):
+            if not select.select([master], [], [], 20)[0]:
+                raise TimeoutError(f'the terminal lost some of {len(typed)} characters typed ahead')
             texts['out'] += os.read(master, 65536)
     error = slave if ways in ('pty-merged', 'ctrl-c') else subprocess.PIPE
     process = subprocess.Popen(
