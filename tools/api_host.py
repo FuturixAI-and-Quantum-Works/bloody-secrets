@@ -285,6 +285,31 @@ for _ in range(300):
     run(work)
 work()
 """,
+    'fork in a thread with a small stack': """
+nested = name + '.yaml'
+with open(nested, 'w') as file:
+    file.write(''.join(' ' * i + 'k:\\n' for i in range(60)) + ' ' * 60 + 'password: hunter2xQz9\\n')
+expected = len(list(scan_file(nested)))
+def fork(enough):
+    child = os.fork()
+    if not child:
+        # Python calls this thread the main one now.
+        ok = False
+        try:
+            before = bloody_secrets.status()['native']
+            ok = _native.has_stack() == enough and len(list(scan_file(nested))) == expected
+            ok = ok and bloody_secrets.status()['native'] - before == enough
+        finally:
+            os._exit(not ok)
+    assert os.waitpid(child, 0)[1] == 0, enough
+fork(True)
+# Once in a thread that knows its stack already, and once in one that doesn't.
+for first in (lambda: None), _native.has_stack:
+    for size in 128 << 10, 256 << 10, 4 << 20:
+        threading.stack_size(size)
+        run(lambda: (first(), fork(size > 1 << 20)))
+threading.stack_size(0)
+""",
     'settings that push others out': """
 def work(i):
     with threading.Lock():
