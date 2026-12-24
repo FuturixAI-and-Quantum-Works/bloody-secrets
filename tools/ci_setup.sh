@@ -28,6 +28,8 @@ if [ "$(uname)" = Darwin ]; then
 else
     sudo apt-get update -qq
     sudo apt-get install -y -qq clang-19 lld-19 hyperfine musl-dev python3.12 python3-venv
+    # Runs the programs as if on an older processor.
+    if [ "$(uname -m)" = aarch64 ]; then sudo apt-get install -y -qq qemu-user-static; fi
 fi
 
 curl -fsSL --proto '=https' -o "$downloads/install.sh" \
