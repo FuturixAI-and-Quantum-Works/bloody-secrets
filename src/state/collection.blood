@@ -60,7 +60,7 @@ pub fn Collection.add_as(mut c: Collection, name: str, move secret: detect_secre
 
 /// Positions of a file's secrets by line, hash and type.
 fn secret_order(secrets: Vec<detect_secrets.model.Secret>) -> Vec<u64> {
-    let order: Vec<u64> = []
+    let order: Vec<u64> = Vec.with_capacity(secrets.len())
     for i in 0..secrets.len() { order.push(i) }
     order.sort_by { a, b =>
         let x = secrets[a]
@@ -220,7 +220,7 @@ pub fn Collection.json(c: Collection) -> detect_secrets.pyjson.Value { results_j
 fn results_json(c: Collection, slim: bool) -> detect_secrets.pyjson.Value {
     let files: Vec<detect_secrets.pyjson.Pair> = []
     for i in file_order(c) {
-        let items: Vec<detect_secrets.pyjson.Value> = []
+        let items: Vec<detect_secrets.pyjson.Value> = Vec.with_capacity(c.files[i].secrets.len())
         for j in secret_order(c.files[i].secrets) { items.push(secret_json(c.files[i].secrets[j], slim)) }
         files.push(detect_secrets.pyjson.Pair { key: c.files[i].name.clone(), value: .List(items) })
     }
