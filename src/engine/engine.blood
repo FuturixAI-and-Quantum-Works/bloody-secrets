@@ -446,6 +446,7 @@ pub fn Scanner.scan_line(s: Scanner, line: str, mut work: Work) -> Answered need
         if !loaded {
             if s.log is .Some(l) { work.log.push(l.warnings) }
             loaded = true
+            all.reached = true
         }
         let class_name = s.settings.plugins[plugin].name
         s.filter_all(ADHOC_NAME, bytes, bytes[0..0], 0, plugin, work.hits, mut filters, mut found, mut candidates)?

@@ -30,6 +30,11 @@ LOG_CALLERS = {
 }
 LOG_CALL = r'if std\.os\.macos\(\) \{ (?:return )?detect_secrets\.maclog\.MathSys\.log\(x\) \}'
 LOG_ROOTS = r'src/(main|extras|pre_commit_hook|extras_hook|\w+_probe)\.blood|src/.*_tests\.blood'
+# The one file whose exports the Python package calls. Like a program, it says which `log` scanning gets.
+LOG_EXPORTS = 'src/api/api.blood'
+# What the Python package calls. It may export functions under this prefix, and still call none of C's.
+EXPORTS = 'src/api/'
+PREFIX = 'bloody_'
 # Python code in text constants, which a search for calls would misread.
 TEXTS = 'src/python/sources.blood'
 SERVICE = r'\b(Libc|ProcSys)\b'
@@ -71,7 +76,7 @@ def problems(name: str, text: str, banned: set):
     body = re.sub(r'\bneeds\s*\{[^}]*\}', '', code)
     if name.endswith('_tests.blood'):
         body = re.sub(r'\bprovide\s*\{[^}]*\}', '', body)
-    log = re.sub(r'\bprovide\s*\{[^}]*\}', '', body) if re.fullmatch(LOG_ROOTS, name) else body
+    log = re.sub(r'\bprovide\s*\{[^}]*\}', '', body) if name == LOG_EXPORTS or re.fullmatch(LOG_ROOTS, name) else body
     if name in LOG_CALLERS:
         log, calls = re.subn(LOG_CALL, '', log)
         if calls != 1:
@@ -80,6 +85,8 @@ def problems(name: str, text: str, banned: set):
         yield 'uses `log` of the system outside `needs`'
     if re.search(SERVICE, body):
         yield 'uses Libc or ProcSys outside `needs`'
+    if name.startswith(EXPORTS):
+        body = re.sub(rf'@export\("{PREFIX}\w+"\)', '', body)
     if re.search(r'\bextern\s+service\b|@export|@c_fn', body):
         yield 'declares C functions'
     for word in sorted(set(re.findall(r'\bstd\.[\w.#]+', body)) & banned):
@@ -93,9 +100,9 @@ def problems(name: str, text: str, banned: set):
 
 def main() -> int:
     if re.findall(r'\bffi:.*|\bsymbols\b', re.sub(r'//.*', '', (ROOT / 'package.blood').read_text())) != [
-        'ffi: Ffi { symbols: ["log"] }',
+        f'ffi: Ffi {{ symbols: ["log", "{PREFIX}*"] }}',
     ]:
-        print('package.blood: lists C symbols other than `log`')
+        print(f'package.blood: lists C symbols other than `log` and {PREFIX}*')
         return 1
     banned, bad, files = needing_libc(), 0, sorted((ROOT / 'src').rglob('*.blood'))
     for path in files:

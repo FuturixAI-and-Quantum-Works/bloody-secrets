@@ -1,0 +1,82 @@
+/// Text that Python versions disagree about.
+namespace detect_secrets.api
+
+/// What this Python does differently from the 3.12 that the port follows.
+@derive(Copy)
+pub struct Careful {
+    /// Its Unicode tables are from another version.
+    rare: bool,
+    /// `int` doesn't refuse to read more than 4,300 digits.
+    digits: bool,
+}
+
+/// The fewest digits that Python can be told to refuse.
+priv const MANY_DIGITS: u64 = 640
+
+/// Whether only Python can tell what upstream makes of `text`.
+fn needs_python(c: Careful, text: [u8]) -> bool {
+    (c.rare && has_rare(text)) || (c.digits && has_many_digits(text))
+}
+
+priv fn has_many_digits(text: [u8]) -> bool {
+    let at = MANY_DIGITS
+    // Any long run of digits has one at a multiple of its shortest length.
+    while at <= text.len() {
+        let i = at - 1
+        if std.text.is_ascii_digit(text[i]) {
+            let lo = i
+            while lo > 0 && std.text.is_ascii_digit(text[lo - 1]) { lo -= 1 }
+            let hi = i + 1
+            while hi < text.len() && std.text.is_ascii_digit(text[hi]) { hi += 1 }
+            if hi - lo >= MANY_DIGITS { return true }
+        }
+        at += MANY_DIGITS
+    }
+    false
+}
+
+/// Whether `text` has a character of `RARE`. Text that isn't UTF-8 is never scanned, so it doesn't matter.
+priv fn has_rare(text: [u8]) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text[at]
+        // All of them start with one of these.
+        if c < 0xc6 {
+            at += 1
+            continue
+        }
+        let size: u64 = if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+        if at + size > text.len() { return false }
+        let u = detect_secrets.pystr.decode(text, at)
+        if is_rare(u.c) { return true }
+        at += u.len
+    }
+    false
+}
+
+priv fn is_rare(c: u32) -> bool {
+    for r in RARE { if c <= r.1 { return c >= r.0 } }
+    false
+}
+
+/// Where Python 3.8 to 3.14 disagree with 3.12 about a character's class or case. Written by
+/// tools/gen_rare.py; do not edit.
+priv const RARE: [(u32, u32); 66] = [
+    (0x19b, 0x19b), (0x264, 0x264), (0x870, 0x88e), (0x8b5, 0x8c9),
+    (0xc5d, 0xc5d), (0xcdd, 0xcdd), (0xd04, 0xd04), (0x170d, 0x170d),
+    (0x171f, 0x171f), (0x1b4c, 0x1b4c), (0x1c89, 0x1c8a), (0x2c2f, 0x2c2f),
+    (0x2c5f, 0x2c5f), (0x31bb, 0x31bf), (0x4db6, 0x4dbf), (0x9ff0, 0x9fff),
+    (0xa7c0, 0xa7dc), (0xa7f2, 0xa7f6), (0xab68, 0xab69), (0x10570, 0x105f3),
+    (0x10780, 0x107ba), (0x10d40, 0x10d85), (0x10e80, 0x10eb1), (0x10ec2, 0x10ec4),
+    (0x10f70, 0x10f81), (0x10fb0, 0x10fcb), (0x11071, 0x11075), (0x11147, 0x11147),
+    (0x1123f, 0x11240), (0x11380, 0x113b7), (0x113d1, 0x113d3), (0x11460, 0x11461),
+    (0x116d0, 0x116e3), (0x11740, 0x11746), (0x11900, 0x11959), (0x11ab0, 0x11abf),
+    (0x11bc0, 0x11bf9), (0x11f02, 0x11f33), (0x11f50, 0x11f59), (0x11fb0, 0x11fb0),
+    (0x12f90, 0x12ff0), (0x1342f, 0x1342f), (0x13441, 0x13446), (0x13460, 0x143fa),
+    (0x16100, 0x1611d), (0x16130, 0x16139), (0x16a70, 0x16ac9), (0x16d40, 0x16d79),
+    (0x18af3, 0x18cd5), (0x18cff, 0x18d08), (0x1aff0, 0x1affe), (0x1b11f, 0x1b132),
+    (0x1b155, 0x1b155), (0x1ccf0, 0x1ccf9), (0x1d2c0, 0x1d2d3), (0x1df00, 0x1df2a),
+    (0x1e030, 0x1e06d), (0x1e290, 0x1e2ad), (0x1e4d0, 0x1e4f9), (0x1e5d0, 0x1e5fa),
+    (0x1e7e0, 0x1e7fe), (0x1fbf0, 0x1fbf9), (0x2a6d7, 0x2a6df), (0x2b735, 0x2b739),
+    (0x2ebf0, 0x2ee5d), (0x30000, 0x323af),
+]

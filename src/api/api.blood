@@ -1,0 +1,298 @@
+/// The C interface that the Python package `bloody_secrets` loads with `ctypes`.
+///
+/// Python decides what to ask: only questions whose answer can't differ from upstream's. Whatever this
+/// library is not sure of, it hands back, and upstream's own code does it.
+///
+/// An answer is written to `out`, and its length is returned. If it is longer than `out`, nothing is
+/// written, and `bloody_rest` gives it once. A negative length means there is no answer. After a trap,
+/// every function returns 0 and `blood_last_trap_code()` is not; the handle is then of no more use.
+namespace detect_secrets.api
+
+/// Goes up when Python and the library must change together.
+priv const VERSION: u32 = 1
+
+/// Another caller has the handle, or it is closed.
+priv const NO_HANDLE: i64 = -1
+/// Upstream's code has to do it.
+priv const NOT_HERE: i64 = -2
+
+/// A scanner with the memory of one worker. One caller at a time.
+pub struct Session {
+    scanner: detect_secrets.engine.Scanner,
+    inputs: detect_secrets.filters.Inputs,
+    work: detect_secrets.engine.Work,
+    /// Whether `is_invalid_file` is on.
+    regular_only: bool,
+    careful: Careful,
+    /// For scans with custom code, made when first needed.
+    desk: Option<detect_secrets.python.Desk>,
+    /// An answer that did not fit.
+    rest: std.bytes.Bytes,
+}
+
+@export("bloody_version")
+pub fn version() -> u32 { VERSION }
+
+/// Makes a scanner. `config` is JSON: `plugins` and `filters` as lists of names and options, the text of the
+/// word list in `words`, the model of the gibberish filter in `model`, and `Careful` as `rare` and `digits`.
+/// 0 if upstream's code has to deal with these settings.
+@export("bloody_open")
+pub fn open(config: [u8]) -> u64 {
+    let text = try { std.text.from_utf8_slice(config)? } catch { std.Malformed { .. } => return 0 }
+    let m = try { detect_secrets.pyjson.parse(text)? } catch { detect_secrets.pyjson.Bad { .. } => return 0 }
+    let inputs = detect_secrets.filters.Inputs {}
+    // Without the extras, both filters refuse to work.
+    let settings = detect_secrets.model.Settings { profile: .Extras }
+    if !read_entries(m, "plugins", mut settings.plugins) { return 0 }
+    if !read_entries(m, "filters", mut settings.filters) { return 0 }
+    if m.get("words") is .Some(.Text { value }) { inputs.word_list = .Some(owned(value)) }
+    if m.get("model") is .Some(.Text { value }) { inputs.gibberish_models = [.Some(owned(value))] }
+    let detectors = try { detect_secrets.detect.Detectors.new(settings)? } catch {
+        detect_secrets.detect.Error { .. } => return 0
+    }
+    let filters = provide { detect_secrets.maclog.MathSys } { try { detect_secrets.filters.Filters.new(settings, inputs)? } catch {
+        detect_secrets.filters.Error { .. } => return 0
+    } }
+    // Broken patterns and unknown filters are for upstream to complain about.
+    if filters.needs_every_line() || filters.invalid().len() > 0 { return 0 }
+    let invalid_file = detect_secrets.state.FILTER_INVALID_FILE
+    let regular_only = detect_secrets.state.find_entry(settings.filters, invalid_file).is_some()
+    let scanner = detect_secrets.engine.Scanner { settings, detectors, filters }
+    let work = detect_secrets.engine.Work.new(scanner)
+    let careful = Careful { rare: is_true(m, "rare"), digits: is_true(m, "digits") }
+    let session = Session {
+        scanner, inputs, work, regular_only, careful, desk: .None, rest: std.bytes.Bytes.new(),
+    }
+    match std.hot.try_box_new_shared(move session) { .Ok(handle) => handle, .Err(_) => 0 }
+}
+
+@export("bloody_close")
+pub fn close(handle: u64) { let _ = std.hot.try_box_drop<Session>(handle) }
+
+priv fn owned(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    for b in text { out.push(b) }
+    out
+}
+
+/// `[["Name", {"option": 1}], ...]`
+priv fn read_entries(m: detect_secrets.pyjson.Value, key: str, mut out: Vec<detect_secrets.model.Entry>) -> bool {
+    let .Some(.List { items }) = m.get(key) else { return false }
+    for item in items {
+        let .List { items: pair } = item else { return false }
+        if pair.len() != 2 { return false }
+        let .Text { value: name } = pair[0] else { return false }
+        let .Dict { pairs } = pair[1] else { return false }
+        out.push(detect_secrets.model.Entry { name: name.clone(), options: pairs.clone() })
+    }
+    true
+}
+
+priv fn is_true(m: detect_secrets.pyjson.Value, key: str) -> bool { m.get(key) is .Some(.Bool { value: true }) }
+
+/// `scan_line`: `[reached, [["Secret Type", "value"], ...]]`. `reached` says if any plugin found anything,
+/// also if the filters then ignored it.
+@export("bloody_line")
+pub fn line(handle: u64, text: [u8], mut out: [u8]) -> i64 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return NO_HANDLE }
+    let done = provide { detect_secrets.maclog.MathSys } { s.scan_line(text) }
+    finish(handle, move s, done, mut out)
+}
+
+priv fn Session.scan_line(mut s: Session, text: [u8]) -> bool needs { detect_secrets.maclog.MathSys } {
+    if needs_python(s.careful, text) || detect_secrets.pystr.has_mark(text) { return false }
+    let line = try { std.text.from_utf8_slice(text)? } catch { std.Malformed { .. } => return false }
+    let found = provide { detect_secrets.engine.Offline } {
+        try { s.scanner.scan_line(line, mut s.work)? } catch {
+            detect_secrets.engine.ScanError.Crash { .. } | detect_secrets.engine.ScanError.Unsupported { .. } => return false
+        }
+    }
+    s.rest.push_str(if found.reached { "[true,[" } else { "[false,[" })
+    for i in 0..found.secrets.len() {
+        s.rest.push_str(if i == 0 { "[" } else { ",[" })
+        detect_secrets.pyjson.dump_text(found.secrets[i].kind, mut s.rest)
+        s.rest.push_str(",")
+        s.push_value(found.secrets[i])
+        s.rest.push_str("]")
+    }
+    s.rest.push_str("]]")
+    true
+}
+
+/// Scan for allowlisted secrets. The settings must then lack `is_line_allowlisted`.
+priv const ALLOWLISTED: u32 = 1
+
+/// `scan_file` on several files, whose names end with a NUL. The answer lists those with something to say:
+/// `[index, [[line, "Secret Type", "value"], ...]]` for secrets, `[index, 1]` for a file that can't be
+/// opened, and `[index, 2]` for one that upstream has to scan. With `ALLOWLISTED`, a file in which upstream
+/// gets to the lines is listed even if it has no secrets.
+@export("bloody_files")
+pub fn files(handle: u64, names: [u8], flags: u32, mut out: [u8]) -> i64 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return NO_HANDLE }
+    provide { detect_secrets.maclog.MathSys, std.sys.SystemFs, detect_secrets.engine.Offline } {
+        s.scan_files(names, flags & ALLOWLISTED != 0)
+    }
+    finish(handle, move s, true, mut out)
+}
+
+/// What scanning a file came to.
+@derive(Copy)
+priv enum Outcome { Clean, Reached, NoFile, Python }
+
+priv fn Session.scan_files(mut s: Session, names: [u8], allowlisted: bool)
+needs { detect_secrets.maclog.MathSys, detect_secrets.engine.Checking, std.sys.Fs } {
+    let found: Vec<detect_secrets.model.Secret> = []
+    let at: u64 = 0
+    let index: u64 = 0
+    s.rest.push_str("[")
+    while at < names.len() {
+        let end = std.bytes.find_byte(names, at, names.len(), 0)
+        found.clear()
+        let outcome = s.scan_file(names[at..end], allowlisted, mut found)
+        if !(outcome is .Clean) {
+            if s.rest.len() > 1 { s.rest.push_str(",") }
+            s.rest.push_str("[")
+            s.rest.push_u64(index)
+            match outcome {
+                .NoFile => s.rest.push_str(",1]"),
+                .Python => s.rest.push_str(",2]"),
+                _ => {
+                    s.rest.push_str(",[")
+                    for i in 0..found.len() {
+                        s.rest.push_str(if i == 0 { "[" } else { ",[" })
+                        s.rest.push_u64(found[i].line_number)
+                        s.rest.push_str(",")
+                        detect_secrets.pyjson.dump_text(found[i].kind, mut s.rest)
+                        s.rest.push_str(",")
+                        s.push_value(found[i])
+                        s.rest.push_str("]")
+                    }
+                    s.rest.push_str("]]")
+                },
+            }
+        }
+        at = end + 1
+        index += 1
+    }
+    s.rest.push_str("]")
+}
+
+priv fn Session.scan_file(
+    mut s: Session, raw: [u8], allowlisted: bool, mut found: Vec<detect_secrets.model.Secret>,
+) -> Outcome needs { detect_secrets.maclog.MathSys, detect_secrets.engine.Checking, std.sys.Fs } {
+    if needs_python(s.careful, raw) { return .Python }
+    let name = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => return .Python }
+    let skip = try { s.scanner.skips_file(name, s.regular_only, mut s.work)? } catch {
+        detect_secrets.engine.ScanError.Crash { .. } | detect_secrets.engine.ScanError.Unsupported { .. } => return .Python
+    }
+    if skip { return .Clean }
+    let .Some(data) = detect_secrets.engine.read_file(name, s.regular_only) else {
+        if s.regular_only && !(detect_secrets.pypath.kind_of(name) is .Some(.File)) { return .Clean }
+        return .NoFile
+    }
+    if needs_python(s.careful, data) { return .Python }
+    if allowlisted {
+        let reached = try { s.scanner.scan_allowlisted_bytes(name, move data, mut s.work, mut found)? } catch {
+            detect_secrets.engine.ScanError.Crash { .. } | detect_secrets.engine.ScanError.Unsupported { .. } => return .Python
+        }
+        return if reached { .Reached } else { .Clean }
+    }
+    try { s.scanner.scan_owned(name, move data, mut s.work, mut found)? } catch {
+        detect_secrets.engine.ScanError.Crash { .. } | detect_secrets.engine.ScanError.Unsupported { .. } => return .Python
+    }
+    if found.is_empty() { .Clean } else { .Reached }
+}
+
+/// What the plugins find in lines, before any filter: `[[index, "Secret Type"], ...]`, where `index` counts
+/// from 0. `lines` are separated by a newline and stripped at the end, and `name` tells the file type.
+@export("bloody_hits")
+pub fn hits(handle: u64, name: [u8], lines: [u8], mut out: [u8]) -> i64 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return NO_HANDLE }
+    let done = provide { detect_secrets.maclog.MathSys } { s.find_hits(name, lines) }
+    finish(handle, move s, done, mut out)
+}
+
+priv fn Session.find_hits(mut s: Session, raw: [u8], text: [u8]) -> bool needs { detect_secrets.maclog.MathSys } {
+    if needs_python(s.careful, raw) || needs_python(s.careful, text) { return false }
+    if detect_secrets.pystr.has_mark(text) { return false }
+    let name = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => return false }
+    let lines = detect_secrets.model.Lines.new()
+    let at: u64 = 0
+    while at <= text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        lines.push(text[at..end])
+        at = end + 1
+    }
+    let found: Vec<detect_secrets.model.Hit> = []
+    let work = detect_secrets.detect.Work.new(s.scanner.detectors)
+    s.scanner.detectors.scan(lines, detect_secrets.detect.file_type(name), mut work, mut found)
+    if work.trouble().is_some() { return false }
+    s.rest.push_str("[")
+    for i in 0..found.len() {
+        s.rest.push_str(if i == 0 { "[" } else { ",[" })
+        s.rest.push_u64(found[i].line.to_u64())
+        s.rest.push_str(",")
+        s.rest.push_u64(found[i].plugin.to_u64())
+        s.rest.push_str("]")
+    }
+    s.rest.push_str("]")
+    true
+}
+
+/// `Desk.look` for the question `ask`, or `Desk.look_again` if that is empty: the length of the JSON that
+/// `lines_of` in helper.py gets, as a little-endian `u32`, then the JSON, then the block of lines.
+@export("bloody_look")
+pub fn look(handle: u64, ask: [u8], mut out: [u8]) -> i64 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return NO_HANDLE }
+    let done = provide { detect_secrets.maclog.MathSys, std.sys.SystemFs } { s.look(ask) }
+    finish(handle, move s, done, mut out)
+}
+
+priv fn Session.look(mut s: Session, raw: [u8]) -> bool needs { detect_secrets.maclog.MathSys, std.sys.Fs } {
+    let d = match move std.mem.take(mut s.desk) {
+        .Some(desk) => move desk,
+        .None => detect_secrets.python.Desk.new(s.scanner, s.inputs),
+    }
+    let head = std.bytes.Bytes.new()
+    let block: detect_secrets.python.Block = .Nothing
+    if raw.is_empty() { block = d.look_again(mut head) } else {
+        let text = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => return false }
+        let m = try { detect_secrets.pyjson.parse(text)? } catch { detect_secrets.pyjson.Bad { .. } => return false }
+        block = d.look(detect_secrets.python.Ask.parse(m), mut head)
+    }
+    let lines = d.block(block)
+    let fine = !needs_python(s.careful, lines)
+    if fine {
+        s.rest.push_u32_le(head.len().to_u32())
+        s.rest.push_bytes(head.view_of())
+        s.rest.push_bytes(lines)
+    }
+    s.desk = .Some(move d)
+    fine
+}
+
+/// The answer that did not fit.
+@export("bloody_rest")
+pub fn rest(handle: u64, mut out: [u8]) -> i64 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return NO_HANDLE }
+    finish(handle, move s, true, mut out)
+}
+
+priv fn Session.push_value(mut s: Session, secret: detect_secrets.model.Secret) {
+    if secret.value is .Some(value) { detect_secrets.pyjson.dump_text(value, mut s.rest) }
+}
+
+/// Hands out `s.rest` and gives the handle back.
+priv fn finish(handle: u64, move s: Session, done: bool, mut out: [u8]) -> i64 {
+    let size = if done { s.rest.len().to_i64() } else { NOT_HERE }
+    let fits = s.rest.len() <= out.len()
+    if done && fits { let _ = std.slice.copy_bytes(mut out, s.rest) }
+    if !done || fits {
+        // Don't sit on the memory of one huge answer.
+        if s.rest.len() > KEPT { s.rest = std.bytes.Bytes.new() } else { s.rest.clear() }
+    }
+    if std.hot.try_box_put(handle, move s).is_some() { return NO_HANDLE }
+    size
+}
+
+priv const KEPT: u64 = 1 << 20
