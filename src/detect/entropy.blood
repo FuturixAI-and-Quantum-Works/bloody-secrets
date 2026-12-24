@@ -15,7 +15,8 @@ priv struct Entropy {
 }
 
 priv fn new_entropy(hex: bool, limit: f64) -> Entropy {
-    // The margin covers rounding in the sum. A limit that isn't a number is never exceeded.
+    // The margin covers rounding in the sum and logarithms that differ in their last bit. A limit that isn't
+    // a number is never exceeded.
     let least: u64 = 1
     let most: u64 = if hex { HEX_ORDER.len() } else { B64_ORDER.len() }
     while least <= most && !(log(least.to_f64()) / LN2 > limit - 0.000001) { least += 1 }
@@ -30,7 +31,7 @@ priv fn can_match(e: Entropy) -> bool {
 priv const LN2: f64 = 0.6931471805599453
 
 /// Appends the quoted strings of the charset. `limited` keeps only those above the limit.
-priv fn quoted(t: [u8], e: Entropy, limited: bool, mut out: Vec<At>) {
+priv fn quoted(t: [u8], e: Entropy, limited: bool, mut out: Vec<At>) needs { detect_secrets.maclog.MathSys } {
     let class = if e.hex { HEX } else { B64 }
     let i: u64 = 0
     while i < t.len() {
@@ -58,7 +59,7 @@ priv fn unquoted(t: [u8], e: Entropy, mut out: Vec<At>) {
 }
 
 @inline
-priv fn passes(e: Entropy, s: [u8]) -> bool { distinct(s) >= e.least && entropy(e, s) > e.limit }
+priv fn passes(e: Entropy, s: [u8]) -> bool needs { detect_secrets.maclog.MathSys } { distinct(s) >= e.least && entropy(e, s) > e.limit }
 
 /// How many different bytes ASCII text `s` has.
 priv fn distinct(s: [u8]) -> u64 {
@@ -72,7 +73,7 @@ priv fn distinct(s: [u8]) -> u64 {
 }
 
 /// `calculate_shannon_entropy`. The terms are added in the charset's order, as floats need.
-priv fn entropy(e: Entropy, s: [u8]) -> f64 {
+priv fn entropy(e: Entropy, s: [u8]) -> f64 needs { detect_secrets.maclog.MathSys } {
     let counts: [u64; 256] = [0; 256]
     let chars: u64 = 0
     for c in s {
@@ -94,11 +95,11 @@ priv fn entropy(e: Entropy, s: [u8]) -> f64 {
         }
     }
     if !e.hex || chars == 1 || !is_int(s) { return sum }
-    sum - 1.2 / (log(n) / LN2)
+    sum - 1.2 / (python_log(n) / LN2)
 }
 
 @inline
-priv fn term(p: f64) -> f64 { (0.0 - p) * (log(p) / LN2) }
+priv fn term(p: f64) -> f64 needs { detect_secrets.maclog.MathSys } { (0.0 - p) * (python_log(p) / LN2) }
 
 /// Whether `int(s)` works. Python refuses more than 4,300 digits.
 priv fn is_int(s: [u8]) -> bool {
@@ -143,7 +144,13 @@ priv fn rounded(x: f64, limit: f64) -> (str, bool) {
 }
 
 /// `math.log(x)` for positive `x`, exposed for `tools/detect_gate.py`.
-pub fn c_log(x: f64) -> f64 { log(x) }
+pub fn c_log(x: f64) -> f64 needs { detect_secrets.maclog.MathSys } { python_log(x) }
+
+/// The `log` that Python calls on this system.
+@inline
+priv fn python_log(x: f64) -> f64 needs { detect_secrets.maclog.MathSys } {
+    if std.os.macos() { detect_secrets.maclog.MathSys.log(x) } else { log(x) }
+}
 
 /// C's `log` as glibc computes it with FMA, bit for bit, for positive normal `x`. The method and
 /// constants are those of Arm's optimized-routines.

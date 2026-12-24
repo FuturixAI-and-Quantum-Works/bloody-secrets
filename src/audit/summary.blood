@@ -93,7 +93,7 @@ struct Sighting {
 /// `json.dumps(generate_report(..), indent=4, sort_keys=True)`.
 fn report(
     secrets: detect_secrets.state.Collection, settings: detect_secrets.model.Settings, flags: Flags,
-) -> str needs { std.sys.Fs } fails { Stop } {
+) -> str needs { detect_secrets.maclog.MathSys, std.sys.Fs } fails { Stop } {
     let all: Vec<Sighting> = []
     let plugins = new_plugins(settings)
     let open = new_open_file()

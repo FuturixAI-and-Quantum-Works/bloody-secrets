@@ -19,35 +19,37 @@ pub layer At(seconds: i64): std.sys.Clock {
 ///
 /// `VERIFY_PROFILE` is `extras` for the defaults of that installation.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let args = std.os.args()
-    let extras = (std.sys.Env.var("VERIFY_PROFILE") ?? "") == "extras"
-    let settings = detect_secrets.state.default_settings(if extras { .Extras } else { .Plain })
-    if extras { detect_secrets.state.set_gibberish(mut settings, .Float(3.7), .None) }
-    let _ = detect_secrets.state.remove_entry(mut settings.filters, detect_secrets.state.FILTER_VERIFICATION)
-    if args[0] != "off" {
-        let options: Vec<detect_secrets.pyjson.Pair> = []
-        if args[0] != "missing" {
-            let level = try { detect_secrets.pyjson.parse(args[0])? } catch { detect_secrets.pyjson.Bad { .. } => return 2 }
-            options.push(detect_secrets.pyjson.Pair { key: "min_level", value: level })
-        }
-        detect_secrets.state.set_entry(mut settings.filters, detect_secrets.state.FILTER_VERIFICATION, options)
-    }
-    let seconds = std.sys.Env.var("VERIFY_NOW") ?? "0"
-    provide { At(std.num.parse_i64(seconds) ?? 0) } {
-        try {
-            let v = detect_secrets.verify.Verifier.new(settings)
-            match args[1] {
-                "line" => line(v, args)?,
-                "string" => string(v, settings, args[2])?,
-                _ => scan(v, settings, args)?,
+    provide { detect_secrets.maclog.MathSys } {
+        let args = std.os.args()
+        let extras = (std.sys.Env.var("VERIFY_PROFILE") ?? "") == "extras"
+        let settings = detect_secrets.state.default_settings(if extras { .Extras } else { .Plain })
+        if extras { detect_secrets.state.set_gibberish(mut settings, .Float(3.7), .None) }
+        let _ = detect_secrets.state.remove_entry(mut settings.filters, detect_secrets.state.FILTER_VERIFICATION)
+        if args[0] != "off" {
+            let options: Vec<detect_secrets.pyjson.Pair> = []
+            if args[0] != "missing" {
+                let level = try { detect_secrets.pyjson.parse(args[0])? } catch { detect_secrets.pyjson.Bad { .. } => return 2 }
+                options.push(detect_secrets.pyjson.Pair { key: "min_level", value: level })
             }
-            0
-        } catch {
-            detect_secrets.verify.Stop.EndFile { message } => { std.sys.Stdio.eprintln("end of file: $message"); 3 }
-            detect_secrets.verify.Stop.Crash { message } => { std.sys.Stdio.eprintln("crash: $message"); 1 }
-            detect_secrets.verify.Stop.NotPorted { message } => { std.sys.Stdio.eprintln("not ported: $message"); 70 }
-            detect_secrets.detect.Error { message } | detect_secrets.filters.Error { message } => { std.sys.Stdio.eprintln(message); 2 }
-            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot use $path"); 2 }
+            detect_secrets.state.set_entry(mut settings.filters, detect_secrets.state.FILTER_VERIFICATION, options)
+        }
+        let seconds = std.sys.Env.var("VERIFY_NOW") ?? "0"
+        provide { At(std.num.parse_i64(seconds) ?? 0) } {
+            try {
+                let v = detect_secrets.verify.Verifier.new(settings)
+                match args[1] {
+                    "line" => line(v, args)?,
+                    "string" => string(v, settings, args[2])?,
+                    _ => scan(v, settings, args)?,
+                }
+                0
+            } catch {
+                detect_secrets.verify.Stop.EndFile { message } => { std.sys.Stdio.eprintln("end of file: $message"); 3 }
+                detect_secrets.verify.Stop.Crash { message } => { std.sys.Stdio.eprintln("crash: $message"); 1 }
+                detect_secrets.verify.Stop.NotPorted { message } => { std.sys.Stdio.eprintln("not ported: $message"); 70 }
+                detect_secrets.detect.Error { message } | detect_secrets.filters.Error { message } => { std.sys.Stdio.eprintln(message); 2 }
+                std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot use $path"); 2 }
+            }
         }
     }
 }
@@ -59,7 +61,7 @@ fn lines_of(path: str) -> Option<str> needs { std.sys.Fs } {
 fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
 
 fn line(v: detect_secrets.verify.Verifier, args: Vec<str>)
-needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { detect_secrets.verify.Stop, std.sys.IoError } {
+needs { detect_secrets.maclog.MathSys, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { detect_secrets.verify.Stop, std.sys.IoError } {
     let lines = detect_secrets.model.Lines.new()
     lines.adopt(lines_of(args[4]) ?? "")
     let work = detect_secrets.verify.Work.new()
@@ -89,7 +91,7 @@ struct Scan {
 
 /// Prints the results as `scan` does, or its table for `--string`.
 fn scan(v: detect_secrets.verify.Verifier, settings: detect_secrets.model.Settings, args: Vec<str>)
-needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+needs { detect_secrets.maclog.MathSys, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 fails { detect_secrets.verify.Stop, detect_secrets.detect.Error, detect_secrets.filters.Error, std.sys.IoError } {
     let allowlisted = args[1] == "allowed"
     let inputs = detect_secrets.filters.Inputs {}
@@ -118,7 +120,7 @@ fails { detect_secrets.verify.Stop, detect_secrets.detect.Error, detect_secrets.
 fn scan_file(
     v: detect_secrets.verify.Verifier, s: Scan, name: str, mut work: detect_secrets.verify.Work,
     mut out: Vec<detect_secrets.model.Secret>,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { detect_secrets.verify.Stop } {
+) needs { detect_secrets.maclog.MathSys, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { detect_secrets.verify.Stop } {
     let .Some(text) = lines_of(name) else { return }
     let kind = detect_secrets.detect.file_type(name)
     let lines = detect_secrets.model.Lines.new()
@@ -143,7 +145,7 @@ fn scan_file(
 fn scan_lines(
     v: detect_secrets.verify.Verifier, s: Scan, name: str, lines: detect_secrets.model.Lines,
     mut work: detect_secrets.verify.Work, mut out: Vec<detect_secrets.model.Secret>,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { detect_secrets.verify.Stop } {
+) needs { detect_secrets.maclog.MathSys, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { detect_secrets.verify.Stop } {
     let hits: Vec<detect_secrets.model.Hit> = []
     let scratch = detect_secrets.detect.Work.new(s.detectors)
     let filtering = detect_secrets.filters.Work.new(s.filters)
@@ -178,7 +180,7 @@ fn scan_lines(
 
 /// `scan --string`.
 fn string(v: detect_secrets.verify.Verifier, settings: detect_secrets.model.Settings, text: str)
-needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+needs { detect_secrets.maclog.MathSys, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 fails { detect_secrets.verify.Stop, detect_secrets.detect.Error, detect_secrets.filters.Error, std.sys.IoError } {
     let detectors = detect_secrets.detect.Detectors.new(settings)?
     let filters = detect_secrets.filters.Filters.new(settings, detect_secrets.filters.Inputs {})?

@@ -6,12 +6,12 @@ pub fn main() -> u8
 needs {
     std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Tty,
 } fails { std.sys.IoError } {
-    provide { std.tasks.PoolTasks } { start(.Main, .Plain)? }
+    provide { std.tasks.PoolTasks, detect_secrets.maclog.MathSys } { start(.Main, .Plain)? }
 }
 
 /// Runs `program` with this process's arguments.
 pub fn start(program: detect_secrets.cli.Parser, profile: detect_secrets.model.Profile) -> u8
-needs {
+needs { detect_secrets.maclog.MathSys,
     std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Tty,
     std.tasks.Tasks,
 } fails { std.sys.IoError } {

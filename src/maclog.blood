@@ -1,0 +1,9 @@
+/// The logarithm of the original on macOS: Python calls the system's, whose last bit isn't always glibc's.
+///
+/// `log` is the only C function that scanning may call. It turns a number into a number and reaches nothing
+/// else. `tools/libc_gate.py` checks that this file declares no other, and who may call it.
+namespace detect_secrets.maclog
+
+pub shareable extern service MathSys {
+    fn log(x: f64) -> f64 = "log";
+}

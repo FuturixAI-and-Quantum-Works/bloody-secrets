@@ -2,7 +2,7 @@
 namespace detect_secrets.cli
 
 priv fn scan_command(p: Prepared) -> u8
-needs {
+needs { detect_secrets.maclog.MathSys,
     std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio,
     std.tasks.Tasks,
 } fails { Stop, std.sys.IoError } {
@@ -107,7 +107,7 @@ priv fn line_from_stdin() -> str needs { std.sys.Stdio } fails { Stop, std.sys.I
 
 /// `scan_adhoc_string`, with the newline `print` adds.
 priv fn scan_string(p: Prepared, line: str) -> str
-needs {
+needs { detect_secrets.maclog.MathSys,
     std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio,
 } fails { Stop } {
     if p.python is .Some(python) { return string_custom(python, p, line)? }

@@ -4,7 +4,7 @@ namespace detect_secrets.cli
 /// Runs the audit command. `options.paths` holds one baseline, or two with `--diff`; none has been
 /// read. `argv` is the whole command line. Returns the exit status.
 pub fn audit(options: Options, profile: detect_secrets.model.Profile, argv: Vec<str>) -> u8
-needs {
+needs { detect_secrets.maclog.MathSys,
     std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.tasks.Tasks,
 } fails { Stop, std.sys.IoError } {
     let flags = detect_secrets.audit.Flags {

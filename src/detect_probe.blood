@@ -11,20 +11,22 @@ namespace detect_secrets.detect_probe
 /// - `regex`: PATTERNS and LINES, as in `scan` but with regexes only. PATTERNS has one
 ///   `PLUGIN<TAB>search|findall<TAB>GROUPS<TAB>i|-<TAB>pattern-as-hex` per line.
 /// - `types`: LINES holds file names. Prints each one's type.
-/// - `log`: LARGEST. Prints the bits of `log(k / n)` for every k up to n, for every n up to LARGEST.
+/// - `log`: LARGEST. Prints a checksum of `log(k / n)` for each n up to LARGEST.
 /// - `new`: LINES holds `NAME<TAB>OPTION<TAB>TYPE<TAB>VALUE`. Prints why the plugin is refused.
 /// - `time`: the same options, KIND, REPEATS and a text file. Prints the speed of `scan`.
 ///
 /// LINES is a file of records: a 4-byte little-endian length, then that many bytes.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    try { run()? } catch {
-        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("detect-probe: cannot read or write $path"); 1 }
-        std.Malformed { .. } => { std.sys.Stdio.eprintln("detect-probe: bad input"); 1 }
-        detect_secrets.detect.Error { message } => { std.sys.Stdio.eprintln(message); 1 }
+    provide { detect_secrets.maclog.MathSys } {
+        try { run()? } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("detect-probe: cannot read or write $path"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("detect-probe: bad input"); 1 }
+            detect_secrets.detect.Error { message } => { std.sys.Stdio.eprintln(message); 1 }
+        }
     }
 }
 
-fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, detect_secrets.detect.Error } {
+fn run() -> u8 needs { detect_secrets.maclog.MathSys, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, detect_secrets.detect.Error } {
     let args = std.os.args()
     let out = std.bytes.Bytes.new()
     let mode: view str = args[0]
@@ -185,16 +187,17 @@ fn regexes(specs: str, lines: detect_secrets.model.Lines, mut out: std.bytes.Byt
     }
 }
 
-fn logs(largest: u64, mut out: std.bytes.Bytes) {
+@overflow(wrap)
+fn logs(largest: u64, mut out: std.bytes.Bytes) needs { detect_secrets.maclog.MathSys } {
     for n in 1..=largest {
-        for k in 1..=n {
-            out.push_u64(detect_secrets.detect.c_log(k.to_f64() / n.to_f64()).to_bits())
-            out.push_byte('\n')
-        }
+        let sum: u64 = 0
+        for k in 1..=n { sum = sum * 31 + detect_secrets.detect.c_log(k.to_f64() / n.to_f64()).to_bits() }
+        out.push_u64(sum)
+        out.push_byte('\n')
     }
 }
 
-fn refusals(cases: detect_secrets.model.Lines, mut out: std.bytes.Bytes) fails { std.Malformed } {
+fn refusals(cases: detect_secrets.model.Lines, mut out: std.bytes.Bytes) needs { detect_secrets.maclog.MathSys } fails { std.Malformed } {
     for i in 0..cases.len() {
         let part = std.text.from_utf8_slice(cases.line(i))?.split("\t")
         let options: Vec<detect_secrets.pyjson.Pair> = []
@@ -228,7 +231,7 @@ fn refusals(cases: detect_secrets.model.Lines, mut out: std.bytes.Bytes) fails {
 fn time(
     d: detect_secrets.detect.Detectors, args: Vec<str>, mut work: detect_secrets.detect.Work,
     mut hits: Vec<detect_secrets.model.Hit>, mut out: std.bytes.Bytes,
-) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+) needs { detect_secrets.maclog.MathSys, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let kind = detect_secrets.detect.file_type(args[4])
     let repeats = (std.num.parse_u64(args[5]) ?? 0)
     let lines = read_file(args[6])?

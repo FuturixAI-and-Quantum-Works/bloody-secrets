@@ -240,7 +240,7 @@ pub struct Found {
 pub fn Session.scan(
     s: Session, settings: detect_secrets.model.Settings, scanner: detect_secrets.engine.Scanner,
     inputs: detect_secrets.filters.Inputs, job: Job,
-) -> Found needs { detect_secrets.engine.Checking, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.tasks.Tasks } fails { Error } {
+) -> Found needs { detect_secrets.maclog.MathSys, detect_secrets.engine.Checking, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.tasks.Tasks } fails { Error } {
     if job.how == .Together && job.files.len() != 1 { return s.scan_in_workers(settings, scanner, inputs, job)? }
     let m = operation("scan", settings)
     m.push_str(", \"how\": \"${if job.how == .Allowlisted { "allowlisted" } else { "each" }}\", \"root\": ")
@@ -261,7 +261,7 @@ pub fn Session.scan(
 pub fn Session.scan_string(
     s: Session, settings: detect_secrets.model.Settings, scanner: detect_secrets.engine.Scanner,
     inputs: detect_secrets.filters.Inputs, line: str,
-) -> str needs { detect_secrets.engine.Checking, std.os.Libc, std.sys.Fs, std.sys.ProcSys } fails { Error } {
+) -> str needs { detect_secrets.maclog.MathSys, detect_secrets.engine.Checking, std.os.Libc, std.sys.Fs, std.sys.ProcSys } fails { Error } {
     let m = operation("string", settings)
     m.push_str(", \"line\": ")
     push_text(mut m, line)
@@ -292,7 +292,7 @@ priv const BATCH: u64 = 4
 priv fn Session.scan_in_workers(
     s: Session, settings: detect_secrets.model.Settings, scanner: detect_secrets.engine.Scanner,
     inputs: detect_secrets.filters.Inputs, job: Job,
-) -> Found needs { detect_secrets.engine.Checking, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.tasks.Tasks } fails { Error } {
+) -> Found needs { detect_secrets.maclog.MathSys, detect_secrets.engine.Checking, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.tasks.Tasks } fails { Error } {
     let wanted = (job.files.len() + BATCH - 1) / BATCH
     let count = std.num.min(s.workers.len(), wanted)
     let m = operation("pool", settings)
@@ -333,7 +333,7 @@ priv fn Session.scan_in_workers(
 priv fn work(
     link: Link, scanner: detect_secrets.engine.Scanner, inputs: detect_secrets.filters.Inputs, paths: Vec<str>,
     next: std.sync.Atomic<u64>, failed: std.sync.Atomic<bool>,
-) -> Vec<Part> needs { detect_secrets.engine.Checking, std.os.Libc, std.sys.Fs } {
+) -> Vec<Part> needs { detect_secrets.maclog.MathSys, detect_secrets.engine.Checking, std.os.Libc, std.sys.Fs } {
     let out: Vec<Part> = []
     let desk = Desk.new(scanner, inputs)
     // Batches are handed out in order and always finished, so the first failure is always the same.

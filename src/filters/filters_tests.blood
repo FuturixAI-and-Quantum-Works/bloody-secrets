@@ -8,7 +8,7 @@ fn with_pattern(name: str, pattern: str) -> detect_secrets.model.Entry {
     e
 }
 
-fn only(move e: detect_secrets.model.Entry) -> Filters fails { Error } {
+fn only(move e: detect_secrets.model.Entry) -> Filters needs { detect_secrets.maclog.MathSys } fails { Error } {
     let settings = detect_secrets.model.Settings { profile: .Extras }
     settings.filters.push(move e)
     Filters.new(settings, Inputs {})?
@@ -26,62 +26,76 @@ fn skips(f: Filters, line: str, secret: str, mut work: Work) -> bool {
 }
 
 test "allowlist comments cover their own line or the next one" {
-    let f = only(entry("allowlist.is_line_allowlisted"))?
-    let work = Work.new(f)
-    assert f.skips_line("a.py", "x = 1  # pragma: allowlist secret", "", mut work)
-    assert f.skips_line("a.c", "x /* pragma: whitelist secret */", "", mut work)
-    assert !f.skips_line("a.yaml", "x // pragma: allowlist secret", "", mut work)
-    assert f.skips_line("a.py", "x = 1", "# pragma: allowlist nextline secret\n", mut work)
-    assert !f.skips_line("a.py", "x = 1", "y # pragma: allowlist nextline secret\n", mut work)
+    provide { detect_secrets.maclog.MathSys } {
+        let f = only(entry("allowlist.is_line_allowlisted"))?
+        let work = Work.new(f)
+        assert f.skips_line("a.py", "x = 1  # pragma: allowlist secret", "", mut work)
+        assert f.skips_line("a.c", "x /* pragma: whitelist secret */", "", mut work)
+        assert !f.skips_line("a.yaml", "x // pragma: allowlist secret", "", mut work)
+        assert f.skips_line("a.py", "x = 1", "# pragma: allowlist nextline secret\n", mut work)
+        assert !f.skips_line("a.py", "x = 1", "y # pragma: allowlist nextline secret\n", mut work)
+    }
 }
 
 test "heuristics" {
-    let likely = only(entry("heuristic.is_likely_id_string"))?
-    let work = Work.new(likely)
-    assert skips(likely, "test_id: RANDOM_STRING", "RANDOM_STRING", mut work)
-    assert !skips(likely, "hidden_secret: RANDOM_STRING", "RANDOM_STRING", mut work)
-    let sequential = only(entry("heuristic.is_sequential_string"))?
-    assert skips(sequential, "abcdefghijklmnopqrstuvwxyz0123456789", "abcdefghijklmnopqrstuvwxyz0123456789", mut work)
-    assert !skips(sequential, "BEEF1234", "BEEF1234", mut work)
-    let indirect = only(entry("heuristic.is_indirect_reference"))?
-    assert indirect.skips_line("a.py", "secret = request.headers[\"apikey\"]", "", mut work)
-    assert !indirect.skips_line("a.py", "secret = hunter2", "", mut work)
+    provide { detect_secrets.maclog.MathSys } {
+        let likely = only(entry("heuristic.is_likely_id_string"))?
+        let work = Work.new(likely)
+        assert skips(likely, "test_id: RANDOM_STRING", "RANDOM_STRING", mut work)
+        assert !skips(likely, "hidden_secret: RANDOM_STRING", "RANDOM_STRING", mut work)
+        let sequential = only(entry("heuristic.is_sequential_string"))?
+        assert skips(sequential, "abcdefghijklmnopqrstuvwxyz0123456789", "abcdefghijklmnopqrstuvwxyz0123456789", mut work)
+        assert !skips(sequential, "BEEF1234", "BEEF1234", mut work)
+        let indirect = only(entry("heuristic.is_indirect_reference"))?
+        assert indirect.skips_line("a.py", "secret = request.headers[\"apikey\"]", "", mut work)
+        assert !indirect.skips_line("a.py", "secret = hunter2", "", mut work)
+    }
 }
 
 test "files" {
-    let f = only(entry("heuristic.is_lock_file"))?
-    let work = Work.new(f)
-    assert f.skips_file("path/yarn.lock", mut work)
-    assert !f.skips_file("Gemfilealock", mut work)
+    provide { detect_secrets.maclog.MathSys } {
+        let f = only(entry("heuristic.is_lock_file"))?
+        let work = Work.new(f)
+        assert f.skips_file("path/yarn.lock", mut work)
+        assert !f.skips_file("Gemfilealock", mut work)
+    }
 }
 
 test "a pattern Python refuses stops the scan when it is first needed" {
-    let f = only(with_pattern("regex.should_exclude_line", "(a"))?
-    assert f.needs_every_line()
-    let work = Work.new(f)
-    assert work.stopped().is_none()
-    assert !f.skips_line("a.py", "a", "", mut work)
-    assert (work.stopped() ?? "") == "re.error: missing ), unterminated subpattern at position 0"
+    provide { detect_secrets.maclog.MathSys } {
+        let f = only(with_pattern("regex.should_exclude_line", "(a"))?
+        assert f.needs_every_line()
+        let work = Work.new(f)
+        assert work.stopped().is_none()
+        assert !f.skips_line("a.py", "a", "", mut work)
+        assert (work.stopped() ?? "") == "re.error: missing ), unterminated subpattern at position 0"
+    }
 }
 
 test "a pattern only this port refuses is an error at once" {
-    let refused = try only(with_pattern("regex.should_exclude_line", "a{70000}"))
-    assert refused is .Err(_)
+    provide { detect_secrets.maclog.MathSys } {
+        let refused = try only(with_pattern("regex.should_exclude_line", "a{70000}"))
+        assert refused is .Err(_)
+    }
 }
 
 test "unknown filters are reported and skipped" {
-    let f = only(entry("heuristic.nope"))?
-    assert f.invalid().len() == 1
+    provide { detect_secrets.maclog.MathSys } {
+        let f = only(entry("heuristic.nope"))?
+        assert f.invalid().len() == 1
+    }
 }
 
 test "gibberish score of the built-in model depends on how often it was merged" {
-    let settings = detect_secrets.model.Settings { profile: .Extras }
-    let e = entry("gibberish.should_exclude_secret")
-    e.options.push(detect_secrets.pyjson.Pair { key: "limit", value: .Float(3.7) })
-    settings.filters.push(move e)
-    let once = Filters.new(settings, Inputs {})?
-    let twice = Filters.new(settings, Inputs { gibberish_models: [.None, .None] })?
-    let work = Work.new(once)
-    assert skips(once, "clearly-not-a-secret", "clearly-not-a-secret", mut work)
-    assert gibberish_score(once, "zq") != gibberish_score(twice, "zq")
+    provide { detect_secrets.maclog.MathSys } {
+        let settings = detect_secrets.model.Settings { profile: .Extras }
+        let e = entry("gibberish.should_exclude_secret")
+        e.options.push(detect_secrets.pyjson.Pair { key: "limit", value: .Float(3.7) })
+        settings.filters.push(move e)
+        let once = Filters.new(settings, Inputs {})?
+        let twice = Filters.new(settings, Inputs { gibberish_models: [.None, .None] })?
+        let work = Work.new(once)
+        assert skips(once, "clearly-not-a-secret", "clearly-not-a-secret", mut work)
+        assert gibberish_score(once, "zq") != gibberish_score(twice, "zq")
+    }
 }

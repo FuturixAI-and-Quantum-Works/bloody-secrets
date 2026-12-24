@@ -7,7 +7,7 @@ priv const REFUSED: u8 = 1
 priv const UPDATED: u8 = 3
 
 priv fn hook_command(p: Prepared) -> u8
-needs {
+needs { detect_secrets.maclog.MathSys,
     std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio,
     std.tasks.Tasks,
 } fails { Stop, std.sys.IoError } {

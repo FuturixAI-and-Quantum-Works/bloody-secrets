@@ -24,7 +24,7 @@ priv struct Gate {
 /// `settings` and `inputs` are those of the scanner.
 pub fn Log.new(
     settings: detect_secrets.model.Settings, inputs: detect_secrets.filters.Inputs, debug: bool,
-) -> Log fails { detect_secrets.filters.Error } {
+) -> Log needs { detect_secrets.maclog.MathSys } fails { detect_secrets.filters.Error } {
     let log = Log { debug, gates: [], warnings: "" }
     for entry in settings.filters {
         // These only look at secrets, and can be slow to load.

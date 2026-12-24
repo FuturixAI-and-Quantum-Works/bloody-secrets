@@ -217,13 +217,13 @@ pub fn Work.trouble(work: Work) -> Option<str> { work.trouble.clone() }
 pub fn Detectors.scan(
     d: Detectors, lines: detect_secrets.model.Lines, kind: detect_secrets.model.FileType,
     mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
-) { sweep(d, lines, kind, mut work, mut hits) }
+) needs { detect_secrets.maclog.MathSys } { sweep(d, lines, kind, mut work, mut hits) }
 
 /// `scan` without the first pass, to check that pass against.
 pub fn Detectors.scan_every_line(
     d: Detectors, lines: detect_secrets.model.Lines, kind: detect_secrets.model.FileType,
     mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
-) {
+) needs { detect_secrets.maclog.MathSys } {
     for i in 0..lines.len() { exact(d, lines.line(i), i, kind, d.on, mut work, mut hits) }
 }
 
@@ -231,7 +231,7 @@ pub fn Detectors.scan_every_line(
 pub fn Detectors.scan_eager(
     d: Detectors, plugin: u32, line: [u8], kind: detect_secrets.model.FileType,
     mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
-) {
+) needs { detect_secrets.maclog.MathSys } {
     let rule = d.rules[plugin.to_u64()]
     if rule == CUSTOM { return }
     work.found.clear()
@@ -255,7 +255,7 @@ pub fn Detectors.scan_eager(
 priv fn exact(
     d: Detectors, t: [u8], line: u64, kind: detect_secrets.model.FileType, rules: u32,
     mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
-) {
+) needs { detect_secrets.maclog.MathSys } {
     for plugin in 0..d.rules.len() {
         let rule = d.rules[plugin]
         if rule == CUSTOM || rules & (1 << rule) == 0 { continue }
@@ -266,7 +266,7 @@ priv fn exact(
 }
 
 /// Fills `work.found` with what the rule's `analyze_line` finds, duplicates included.
-priv fn find_rule(d: Detectors, t: [u8], kind: detect_secrets.model.FileType, rule: u32, mut work: Work) {
+priv fn find_rule(d: Detectors, t: [u8], kind: detect_secrets.model.FileType, rule: u32, mut work: Work) needs { detect_secrets.maclog.MathSys } {
     match rule {
         R_ARTIFACTORY => artifactory(t, mut work.found),
         R_AWS => aws(t, mut work.found),
@@ -358,7 +358,7 @@ priv fn report(t: [u8], line: u64, plugin: u32, mut work: Work, mut hits: Vec<de
 }
 
 /// `format_scan_result` when verification is off, such as `True  (4.5)`.
-pub fn Detectors.describe(d: Detectors, plugin: u32, secret: str) -> str {
+pub fn Detectors.describe(d: Detectors, plugin: u32, secret: str) -> str needs { detect_secrets.maclog.MathSys } {
     let rule = d.rules[plugin.to_u64()]
     if rule != R_BASE64 && rule != R_HEX || secret.len() == 0 { return "True" }
     let e = if rule == R_HEX { d.hex } else { d.b64 }

@@ -21,7 +21,7 @@ fn new_plugins(settings: detect_secrets.model.Settings) -> Plugins {
 
 /// `plugins.initialize.from_secret_type(kind)`: works for built-in plugins the baseline doesn't
 /// list, with their default options.
-fn Plugins.get(mut p: Plugins, kind: str) -> u64 fails { Stop } {
+fn Plugins.get(mut p: Plugins, kind: str) -> u64 needs { detect_secrets.maclog.MathSys } fails { Stop } {
     if p.ready.find_index({ r => r.kind == kind }) is .Some(i) { return i }
     let .Some(name) = detect_secrets.detect.class_name(kind) else {
         fail crash("TypeError: no plugin finds secrets of type '$kind'")
@@ -39,7 +39,7 @@ fn Plugins.get(mut p: Plugins, kind: str) -> u64 fails { Stop } {
 }
 
 /// `get_plugins()`, which fails if any plugin can't be set up.
-fn Plugins.check_all(p: Plugins) fails { Stop } {
+fn Plugins.check_all(p: Plugins) needs { detect_secrets.maclog.MathSys } fails { Stop } {
     let all = p.settings.clone()
     for i in 0..all.plugins.len() { all.plugins[i] = without_path(p.settings.plugins[i]) }
     let _ = detectors_for(all)?
@@ -53,7 +53,7 @@ fn without_path(entry: detect_secrets.model.Entry) -> detect_secrets.model.Entry
     out
 }
 
-fn detectors_for(settings: detect_secrets.model.Settings) -> detect_secrets.detect.Detectors fails { Stop } {
+fn detectors_for(settings: detect_secrets.model.Settings) -> detect_secrets.detect.Detectors needs { detect_secrets.maclog.MathSys } fails { Stop } {
     try { detect_secrets.detect.Detectors.new(settings)? } catch {
         detect_secrets.detect.Error { message } => fail .Crash(message)
     }
@@ -153,7 +153,7 @@ fn transform(name: str, text: str, eager: bool, mut made: detect_secrets.model.L
 /// `get_raw_secrets_from_file`: where `secret` is now. Looks at its line only, or at the whole file if
 /// the line number is 0. Empty if it isn't there, or if the file is shorter than that.
 fn find_raw(mut file: OpenFile, mut plugins: Plugins, secret: detect_secrets.model.Secret) -> Vec<Found>
-needs { std.sys.Fs } fails { Stop } {
+needs { detect_secrets.maclog.MathSys, std.sys.Fs } fails { Stop } {
     let plugin = plugins.get(secret.kind)?
     file.select(secret.filename)
     // Only the first secret of a file may switch to the eager transformer. Later ones have to be
@@ -187,7 +187,7 @@ needs { std.sys.Fs } fails { Stop } {
 
 fn Plugin.scan_line(
     mut p: Plugin, line: [u8], kind: detect_secrets.model.FileType, mut hits: Vec<detect_secrets.model.Hit>,
-) {
+) needs { detect_secrets.maclog.MathSys } {
     p.detectors.scan_eager(0, line, kind, mut p.work, mut hits)
 }
 
@@ -199,7 +199,7 @@ fn check_trouble(work: detect_secrets.detect.Work) fails { Stop } {
 }
 
 /// Searches every line once per plugin, however many secrets ask. Returns an index into `scans`.
-fn OpenFile.scan_all(mut f: OpenFile, index: u64, mut plugin: Plugin) -> u64 fails { Stop } {
+fn OpenFile.scan_all(mut f: OpenFile, index: u64, mut plugin: Plugin) -> u64 needs { detect_secrets.maclog.MathSys } fails { Stop } {
     if f.scans.find_index({ s => s.plugin == index }) is .Some(i) { return i }
     let hits: Vec<detect_secrets.model.Hit> = []
     plugin.detectors.scan(f.lines(), detect_secrets.detect.file_type(f.name), mut plugin.work, mut hits)

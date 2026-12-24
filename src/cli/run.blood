@@ -7,7 +7,7 @@ pub const NOT_PORTED: u8 = 70
 
 /// Runs `program` (`.Main` or `.Hook`) with `args`, which exclude the program's own name.
 pub fn run(program: Parser, profile: detect_secrets.model.Profile, args: Vec<str>) -> u8
-needs {
+needs { detect_secrets.maclog.MathSys,
     std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Tty,
     std.tasks.Tasks,
 } fails { std.sys.IoError } {

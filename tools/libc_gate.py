@@ -3,6 +3,9 @@
 
 Elsewhere `std.os.Libc` and `std.sys.ProcSys` may only be handed on in `needs`, or provided by a test. The code that scans may
 not even do that, so it has no way to reach them.
+
+One C function is an exception: `log`, in a service of its own, declared in `src/maclog.blood`. Only the two files in
+`LOG_CALLERS` call it, and only on macOS.
 """
 import re
 import sys
@@ -17,6 +20,16 @@ CALLERS = {
     # The Python that runs custom plugins and filters, and the pipes to it.
     'src/python/process.blood',
 }
+LOG_FILE = 'src/maclog.blood'
+LOG_DECLARED = 'pub shareable extern service MathSys { fn log(x: f64) -> f64 = "log"; }'
+LOG_CALLERS = {
+    # The entropy of a string.
+    'src/detect/entropy.blood',
+    # The gibberish model.
+    'src/filters/gibberish.blood',
+}
+LOG_CALL = r'if std\.os\.macos\(\) \{ (?:return )?detect_secrets\.maclog\.MathSys\.log\(x\) \}'
+LOG_ROOTS = r'src/(main|extras|pre_commit_hook|extras_hook|\w+_probe)\.blood|src/.*_tests\.blood'
 # Python code in text constants, which a search for calls would misread.
 TEXTS = 'src/python/sources.blood'
 SERVICE = r'\b(Libc|ProcSys)\b'
@@ -49,11 +62,22 @@ def problems(name: str, text: str, banned: set):
             yield 'holds more than text constants'
         return
     code = re.sub(r'//.*', '', text)
+    if name == LOG_FILE:
+        if ' '.join(code.split()) != f'namespace detect_secrets.maclog {LOG_DECLARED}':
+            yield 'declares something other than `log`'
+        return
     if name.startswith(WITHOUT) and re.search(SERVICE, code):
         yield 'mentions Libc or ProcSys, but scanning must not need them'
     body = re.sub(r'\bneeds\s*\{[^}]*\}', '', code)
     if name.endswith('_tests.blood'):
         body = re.sub(r'\bprovide\s*\{[^}]*\}', '', body)
+    log = re.sub(r'\bprovide\s*\{[^}]*\}', '', body) if re.fullmatch(LOG_ROOTS, name) else body
+    if name in LOG_CALLERS:
+        log, calls = re.subn(LOG_CALL, '', log)
+        if calls != 1:
+            yield f'calls `log` of the system in {calls} places, not one'
+    if re.search(r'\b(MathSys|maclog)\b', log):
+        yield 'uses `log` of the system outside `needs`'
     if re.search(SERVICE, body):
         yield 'uses Libc or ProcSys outside `needs`'
     if re.search(r'\bextern\s+service\b|@export|@c_fn', body):
@@ -68,8 +92,10 @@ def problems(name: str, text: str, banned: set):
 
 
 def main() -> int:
-    if 'symbols' in re.sub(r'//.*', '', (ROOT / 'package.blood').read_text()):
-        print('package.blood: lists C symbols')
+    if re.findall(r'\bffi:.*|\bsymbols\b', re.sub(r'//.*', '', (ROOT / 'package.blood').read_text())) != [
+        'ffi: Ffi { symbols: ["log"] }',
+    ]:
+        print('package.blood: lists C symbols other than `log`')
         return 1
     banned, bad, files = needing_libc(), 0, sorted((ROOT / 'src').rglob('*.blood'))
     for path in files:

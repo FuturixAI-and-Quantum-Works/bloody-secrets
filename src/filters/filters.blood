@@ -117,7 +117,7 @@ priv const PREFIX: str = "detect_secrets.filters."
 ///
 /// Fails when the original stops before it reads any file, and for settings this port can't
 /// follow. What the original only trips over later is reported by `Work.stopped` at that point.
-pub fn Filters.new(settings: detect_secrets.model.Settings, inputs: Inputs) -> Filters fails { Error } {
+pub fn Filters.new(settings: detect_secrets.model.Settings, inputs: Inputs) -> Filters needs { detect_secrets.maclog.MathSys } fails { Error } {
     let f = Filters { kinds: [], invalid: [] }
     for entry in settings.filters { add_filter(mut f, entry, settings.profile, inputs)? }
     let careful = false
@@ -335,7 +335,7 @@ priv fn option_of(entry: detect_secrets.model.Entry, key: str) -> Option<view de
 
 priv fn add_filter(
     mut f: Filters, entry: detect_secrets.model.Entry, profile: detect_secrets.model.Profile, inputs: Inputs,
-) fails { Error } {
+) needs { detect_secrets.maclog.MathSys } fails { Error } {
     let path: view str = entry.name
     let scheme = scheme_of(path)
     if scheme.len() > 0 {
@@ -527,7 +527,7 @@ priv fn add_words(text: [u8], shortest: f64, mut words: Words, mut seen: Set<str
 /// `gibberish.initialize`.
 priv fn read_model(
     entry: detect_secrets.model.Entry, profile: detect_secrets.model.Profile, inputs: Inputs,
-) -> Model fails { Error } {
+) -> Model needs { detect_secrets.maclog.MathSys } fails { Error } {
     if profile == .Plain {
         let why = "ModuleNotFoundError: No module named 'gibberish_detector'"
         if option_of(entry, "limit").is_some() { fail Error { message: move why } }

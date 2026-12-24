@@ -220,7 +220,7 @@ priv struct Place {
 priv fn sweep(
     d: Detectors, lines: detect_secrets.model.Lines, kind: detect_secrets.model.FileType,
     mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
-) {
+) needs { detect_secrets.maclog.MathSys } {
     let text = lines.bytes()
     if d.on == 0 || (if lines.is_split() { lines.len() == 0 } else { text.is_empty() }) { return }
     let place = Place { line: 0, counted: 0, lo: 0, hi: 0, rules: 0, word_end: NONE }
@@ -256,7 +256,7 @@ priv fn sweep(
 priv fn follow(
     d: Detectors, lines: detect_secrets.model.Lines, kind: detect_secrets.model.FileType,
     base: u64, found: Leads, mut place: Place, mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
-) {
+) needs { detect_secrets.maclog.MathSys } {
     let text = lines.bytes()
     let split = lines.is_split()
     let rest = found.trigrams | found.closing | found.discord | found.telegram | found.address | found.folds
@@ -466,7 +466,7 @@ priv fn discord_dot(t: [u8], i: u64) -> bool {
 priv fn run_rules(
     d: Detectors, text: [u8], split: bool, kind: detect_secrets.model.FileType,
     mut place: Place, mut work: Work, mut hits: Vec<detect_secrets.model.Hit>,
-) {
+) needs { detect_secrets.maclog.MathSys } {
     if place.rules == 0 { return }
     let first = hits.len()
     exact(d, text[place.lo..place.hi], place.line, kind, place.rules, mut work, mut hits)

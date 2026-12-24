@@ -3,15 +3,16 @@
 /// There is no `entry` on purpose. With one, only that `main` may use the file system and stdio;
 /// this package builds several programs, so each `main` must count as a program root.
 ///
-/// `ffi` is only there for `std.os.Libc` and `std.sys.ProcSys`, and those only for two files. Git trusts a
+/// `ffi` is there for `std.os.Libc` and `std.sys.ProcSys`, and those only for two files. Git trusts a
 /// repository by its owner, which `std.sys` doesn't tell: `src/engine/git_stat.blood`. The Python that runs
 /// custom plugins needs a pair of pipes per worker, which `std.sys.Process` can't give it:
-/// `src/python/process.blood`. `tools/libc_gate.py` keeps it that way.
+/// `src/python/process.blood`. The one C function declared here is `log`, for macOS: `src/maclog.blood`.
+/// `tools/libc_gate.py` keeps it that way.
 Package {
     name: "detect_secrets"
     version: "0.1.0"
     toolchain: "0.0.19"
     src: "src"
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["log"] }
     deps: [Dep { name: "regex", source: .Blood }]
 }
