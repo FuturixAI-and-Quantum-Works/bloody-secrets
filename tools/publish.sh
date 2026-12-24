@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 missing=0
-for platform in x86_64-linux x86_64-linux-static aarch64-linux aarch64-linux-static aarch64-macos; do
+for platform in x86_64-linux x86_64-linux-glibc aarch64-linux aarch64-linux-glibc aarch64-macos; do
     for extras in '' -extras; do
         file="bloody-secrets$extras-$platform.tar.gz"
         [ -s "dist/$file" ] || { echo "missing: $file" >&2; missing=1; }
