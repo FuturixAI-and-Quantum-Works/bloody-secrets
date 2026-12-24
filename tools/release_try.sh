@@ -46,3 +46,27 @@ for extras in '' -extras; do
             ;;
     esac
 done
+
+# try_wheel WHEEL IMAGE...: installs the Python package and scans with it. Only this needs the network, for PyYAML and
+# requests.
+try_wheel() {
+    for image in "${@:2}"; do
+        echo "$1 on $image"
+        docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/tools/wheel_try.py:/try.py:ro" "$image" sh -c \
+            "pip install -q --disable-pip-version-check --root-user-action=ignore /dist/$1 && python /try.py"
+    done
+}
+
+cpu="$(uname -m)"
+case "$(uname -s)" in
+    Linux)
+        # The first has glibc 2.28.
+        try_wheel "$(basename dist/*-manylinux*_"$cpu".whl)" python:3.8-slim-buster python:3.14-slim-trixie
+        try_wheel "$(basename dist/*-musllinux*_"$cpu".whl)" python:3.8-alpine python:3.14-alpine
+        ;;
+    Darwin)
+        python3 -m venv "$work/venv"
+        "$work/venv/bin/pip" install -q --disable-pip-version-check dist/*-macosx_*.whl
+        "$work/venv/bin/python" tools/wheel_try.py
+        ;;
+esac

@@ -10,6 +10,10 @@ for platform in x86_64-linux x86_64-linux-static aarch64-linux aarch64-linux-sta
         [ -s "dist/$file" ] || { echo "missing: $file" >&2; missing=1; }
     done
 done
+# These go to PyPI, by a job of its own in the release workflow.
+for platform in manylinux_2_17_x86_64 musllinux_1_2_x86_64 manylinux_2_17_aarch64 musllinux_1_2_aarch64 macosx_11_0_arm64; do
+    ls dist/bloody_secrets-*-"$platform"*.whl > /dev/null || missing=1
+done
 [ "$missing" = 0 ]
 (cd dist && sha256sum -- *.tar.gz > SHA256SUMS && cat SHA256SUMS)
 if [ "${1:-}" = --dry-run ]; then echo "dry run: nothing published"; exit 0; fi
