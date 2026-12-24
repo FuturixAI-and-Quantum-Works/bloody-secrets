@@ -5,11 +5,14 @@ The static build needs `musl-dev`. Times are medians, except that Python scans D
 
 A speedup is printed only for scenarios whose output matches the reference: a fast wrong
 answer is not a result. Reference times are cached in .cache/bench.json; `--fresh` redoes them.
+
+`--api PYTHON` times `import detect_secrets` instead, where PYTHON has our wheel installed. Both packages take turns.
 """
 import argparse
 import json
 import os
 import platform
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -50,6 +53,21 @@ SCENARIOS = {
 }
 
 
+# The name of each in tools/api_bench.py, and how often to run it with the reference and with ours.
+API = {
+    'import': ('import', 10, 10),
+    'first scan_file': ('first', 10, 10),
+    'scan_line, no secret': ('line', 5, 5),
+    'scan_line, one secret': ('secret', 5, 5),
+    'scan_file, 3 lines': ('small', 5, 5),
+    'scan_file, 2,600 lines': ('large', 3, 3),
+    'same, custom plugin': ('custom', 3, 3),
+    'scan_file, 5,000 secrets': ('many', 3, 3),
+    'scan_files, django': ('django', 3, 10),
+    'same, one worker': ('django1', 1, 5),
+}
+
+
 def build_like_release(entry: str, kind: str, name: str) -> Path:
     """The program that users download.
 
@@ -83,14 +101,46 @@ def measure(case: Case, program: Path, runs: int, warmup: int = 3) -> float:
 
 
 def show(seconds: float) -> str:
-    return f'{seconds:.2f} s' if seconds >= 1 else f'{seconds * 1000:.2f} ms'
+    if seconds >= 1:
+        return f'{seconds:.2f} s'
+    return f'{seconds * 1000:.2f} ms' if seconds >= .0005 else f'{seconds * 1e6:.0f} us'
+
+
+def bench_api(python: str, only: str) -> int:
+    print(f"{'scenario':26}{'original':>12}{'ours':>12}{'speedup':>10}")
+    script = Path(__file__).with_name('api_bench.py')
+    programs = str(reference_bin(PROFILE, 'detect-secrets').with_name('python')), python
+    wrong = 0
+    for title, (scenario, *runs) in API.items():
+        if only not in title:
+            continue
+        times, found = ([], []), (set(), set())
+        for turn in range(max(runs)):
+            for side, program in enumerate(programs):
+                if turn < runs[side]:
+                    with tempfile.TemporaryDirectory() as folder:
+                        command = [program, '-W', 'ignore', str(script), scenario, str(CACHE / 'corpus/django'), folder]
+                        output = subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout
+                    seconds, *facts = json.loads(output)
+                    times[side].append(seconds)
+                    # Only the folder differs from run to run, and no scenario reports it.
+                    found[side].add(tuple(facts))
+        original, ours = (statistics.median(t) for t in times)
+        same = found[0] == found[1] and len(found[0]) == 1
+        wrong += not same
+        print(f'{title:26}{show(original):>12}{show(ours):>12}' + (f'{original / ours:>9.1f}x' if same else '  different'))
+    return bool(wrong)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('-k', metavar='TEXT', default='')
     parser.add_argument('--fresh', action='store_true', help='time the reference again')
+    parser.add_argument('--api', metavar='PYTHON', help='a Python with our wheel')
     args = parser.parse_args()
+    if args.api:
+        check_reference()
+        return bench_api(args.api, args.k)
     check_reference()
     (CACHE / 'home').mkdir(parents=True, exist_ok=True)
     programs = {}
