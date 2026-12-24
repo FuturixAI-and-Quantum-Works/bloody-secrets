@@ -3,11 +3,28 @@
 A rewrite of [Yelp/detect-secrets](https://github.com/Yelp/detect-secrets) 1.5.0 in
 [Blood](https://github.com/anomalyco/blood). The goal is the same output, much faster.
 
-**Status: nearly complete.** `scan`, `audit` and the hook work, with live verification and with custom
-Python plugins and filters. What the port can't do yet ends with exit status 70 and a message. See the [known gaps](docs/PARITY.md#known-gaps).
+**Status: the command line is complete.** `scan`, `audit` and the hook work, with live verification and with
+custom Python plugins and filters. Most of what the port can't do ends with exit status 70 and a message, and a
+few rare differences are silent. Both are listed under [known gaps](docs/PARITY.md#known-gaps). `import detect_secrets` from Python isn't
+possible yet.
 
 Custom plugins and filters need Python 3.8 or newer, and verification needs `curl`. Nothing else has to be
 installed, apart from `git` for listing files.
+
+## Speed
+
+On an idle machine with 8 cores and 16 threads, without verification:
+
+| Scenario | Python | Blood | Speedup |
+|---|---|---|---|
+| Django, one worker | 111.6 s | 50 ms | 2,200x |
+| Django, one worker per CPU | 11.8 s | 10.8 ms | 1,090x |
+| Pre-commit hook, one file | 136 ms | 0.59 ms | 230x |
+| One string | 128 ms | 0.58 ms | 220x |
+| `--version` | 116 ms | 0.49 ms | 240x |
+| The detect-secrets repository | 458 ms | 3.3 ms | 140x |
+
+[How this was measured](docs/PLAN.md#performance)
 
 ## Get started
 
@@ -40,7 +57,7 @@ AWS, Slack or Stripe, to check whether they still work. The original does the sa
 | `tools/fuzz.py --upstream` | Compare runs made of the inputs of upstream's tests |
 | `tools/bench.py` | Time both programs |
 
-- [docs/PLAN.md](docs/PLAN.md): order of work, module map and performance target
+- [docs/PLAN.md](docs/PLAN.md): performance, module map and order of work
 - [docs/PARITY.md](docs/PARITY.md): what "the same" means, and the traps found so far
 
 Licensed under Apache 2.0, like the original.

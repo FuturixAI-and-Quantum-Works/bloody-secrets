@@ -1,27 +1,26 @@
 # Plan
 
-## Performance target
+## Performance
 
-Measured on a 16-core Xeon 6975P. `tools/bench.py` prints the current table.
+Measured on 24 December 2026 with `tools/bench.py --fresh`, on an idle Xeon 6975P with 8 cores and 16
+threads. The goal was 1000x. Both programs scan with `-n` and give the same output.
 
-| Scenario | Python | 1000x means | Floor on this machine |
+| Scenario | Python | Blood | Speedup |
 |---|---|---|---|
-| `--version` | 116 ms | 0.12 ms | 0.37 ms to start any process |
-| Django, 16 cores | 13.9 s | 13.9 ms | 10.5 ms to walk and read the files |
-| Django, one core | 113.5 s | 113 ms | 24 ms to walk and read the files |
+| Django, one worker | 111.6 s | 50 ms | 2,200x |
+| Django, one worker per CPU | 11.8 s | 10.8 ms | 1,090x |
+| Pre-commit hook, one file | 136 ms | 0.59 ms | 230x |
+| One string | 128 ms | 0.58 ms | 220x |
+| `--version` | 116 ms | 0.49 ms | 240x |
+| The detect-secrets repository | 458 ms | 3.3 ms | 140x |
 
-Django 5.1 is 6,815 files and 44 MB. The floors are an empty Blood program and `bgrep` searching for
-text that isn't there. `bgrep` with the keyword list, a fair stand-in for a first pass, takes 14.3 ms
-on 16 cores and 63 ms on one.
+Django 5.1 is 6,815 files and 44 MB.
 
-So:
-
-- **1000x is a realistic goal for one core on a large tree**, with about 50 ms for everything beyond
-  the first pass.
-- **With all cores on both sides**, 1000x leaves about 3 ms beyond reading the files. Expect to land
-  below it.
-- **For a small scan or a hook run it is impossible.** Starting a process caps it
-  between 300x and 400x. `--version` is at 302x now.
+- **Small runs can't reach 1000x.** Starting any process takes about 0.34 ms, which caps them between 300x
+  and 400x. The detect-secrets repository is small too: Python needs only 458 ms for it.
+- **One worker per CPU stays the default.** Three quarters of the CPUs looked faster on a busy machine. On an
+  idle one, Django took a median of 10.7 ms with 12, 14 and all 16 threads, over 150 runs each.
+- **Measure on an idle machine.** With two CPUs kept busy, Django took 18.6 ms, not 10.8 ms.
 
 ## Pipeline
 
