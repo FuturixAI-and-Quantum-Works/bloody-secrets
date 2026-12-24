@@ -31,7 +31,8 @@ fn Entries.new() -> Entries { Entries { raw: std.bytes.Bytes.new(), names: std.b
 priv fn read_dir(dir: str, mut all: Entries) -> bool needs { std.os.Libc } {
     all.names.clear()
     all.at.clear()
-    let fd = try { std.os.DirFd.open_dir(dir)? } catch { std.os.Errno { .. } => return false }
+    // This one is `openat`. `open_dir` is `open`, which costs musl the second system call.
+    let fd = try { std.os.DirFd.open_dir_bytes(dir)? } catch { std.os.Errno { .. } => return false }
     defer std.os.DirFd.close_quiet(move fd)
     let cursor = std.os.DirCursor.new()
     try {
