@@ -49,6 +49,12 @@ FILTER_NAMES = (
     'by_file by_line by_line_file by_context by_line_context by_secret by_secret_line by_secret_plugin by_secret_context by_all '
     'with_default with_rest no_arguments unknown_argument returns_text stateful small is_line_allowlisted is_sequential_string'
 ).split()
+# Names that fail in different ways, or load a file that does.
+BROKEN_FILTERS = (
+    'nothing', '', '.', '.x', '..x', 'a..b', 'x.', ' .x', 'é.x', 'os.path.exists', 'http://x.y/z', 'http://[x', 'a:b.c', 'FILE://filter.py::drop',
+    'file://', 'file://x.py', 'file://filter.py', 'file://filter.py::a::b', 'file://sub::x', 'file://words.txt::x', 'file://{samples}/syntax.py::x',
+    'file://{samples}/prints.py::x', 'file://{samples}/noimport.py::x', 'acme_filters', 'acme_filters.nope', 'json.decoder.x.y',
+)
 ODD_FILTERS = ('type_error', 'os_error', 'value_error', 'missing', 'Callable', 'instance', 'constant')
 OWN_PLUGIN = '''import re
 from detect_secrets.plugins.base import RegexBasedDetector
@@ -677,7 +683,7 @@ class Maker:
                 {'name': 'KeywordDetector', 'keyword_exclude': '(?i)token'}, {'name': 'KeywordDetector', 'keyword_exclude': ''}, {'limit': 3}))]),
             (often, lambda: ['add', 'filters_used', rng.choice((
                 {'path': FILTERS + 'heuristic.gone'}, {'path': 'file://filter.py::gone'}, {'path': 'file://filter.py::drop'}, {'path': 'acme_filters.by_secret', 'limit': 3},
-                {'path': 'file://{samples}/acme_filters.py::by_line'}, {'path': 'somewhere.gone'}, {'path': FILTERS + 'regex.should_exclude_line', 'pattern': ['x', 'pass']}, {'path': 'nothing'},
+                {'path': 'file://{samples}/acme_filters.py::by_line'}, {'path': 'somewhere.gone'}, {'path': FILTERS + 'regex.should_exclude_line', 'pattern': ['x', 'pass']}, *({'path': p} for p in BROKEN_FILTERS),
                 {'path': FILTERS + 'regex.should_exclude_secret', 'pattern': 'ab'}, {'path': FILTERS + 'regex.should_exclude_file'},
                 {'path': FILTERS + 'common.is_baseline_file', 'filename': self.paths[0]}, {'path': FILTERS + 'gibberish.should_exclude_secret', 'limit': 3.7}))]),
             (.05, lambda: ['set', 'version', rng.choice(('1.0.3', '1.1.0', '1.4.0', '1.5.1', '2.0.0'))]),
@@ -714,6 +720,8 @@ class Maker:
             if self.maybe(.3):
                 other = 'c.json'
                 runs += [*(self.change() if self.maybe(.5) else []), ['make', other, ['-c', '1', 'scan', '-n', '--all-files', *(w for option in (self.custom_options() if self.custom else []) for w in option)]]]
+                if self.maybe(.4):
+                    runs.append(['edit', other, self.edits()])
             if self.maybe(.5):
                 runs += self.change()
             runs.append(['git', 'add', '-A'])

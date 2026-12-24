@@ -26,6 +26,7 @@ fn read_baseline(path: str) -> detect_secrets.pyjson.Value needs { std.sys.Fs } 
     } catch {
         Stop.Crash { message } => fail .Crash(message)
         Stop.NotPorted { message } => fail .NotPorted(message)
+        Stop.Exit { status } => fail .Exit(status)
         e => fail refusal(e)?
     }
 }
@@ -123,7 +124,7 @@ fn os_path(path: str) -> std.path.OsPath fails { Stop } {
 /// `os.path.exists`.
 fn exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.stat_follow_os(os_path(path)?)?; true } catch {
-        std.sys.IoError { .. } | Stop.Crash { .. } | Stop.NotPorted { .. } => false
+        std.sys.IoError { .. } | Stop.Crash { .. } | Stop.NotPorted { .. } | Stop.Exit { .. } => false
     }
 }
 

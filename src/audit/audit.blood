@@ -19,6 +19,8 @@ pub enum Stop {
     Crash { message: str },
     /// The original handles this and the port doesn't.
     NotPorted { message: str },
+    /// Custom code ended the program with this status.
+    Exit { status: u8 },
 }
 
 fn crash(message: str) -> Stop { .Crash(message.clone()) }
@@ -27,11 +29,16 @@ fn crash(message: str) -> Stop { .Crash(message.clone()) }
 ///
 /// `files` has two baselines with `flags.diff` and one otherwise, which the caller has checked.
 /// Nothing is ever sent over the network. The original may verify a secret while it looks for it, but
-/// never uses the answer.
-pub fn run(files: Vec<str>, flags: Flags, profile: detect_secrets.model.Profile)
-needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+/// never uses the answer. `argv` is what custom filters find in `sys.argv`.
+pub fn run(files: Vec<str>, flags: Flags, profile: detect_secrets.model.Profile, argv: Vec<str>)
+needs {
+    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.tasks.Tasks,
+} fails { Stop, std.sys.IoError } {
     let screen = new_screen()
-    try { choose(files, flags, profile, mut screen)? } catch {
+    let loader = Loader { argv: argv.clone(), python: .None }
+    // Custom code can print once more when Python ends.
+    defer loader.close()
+    try { choose(files, flags, profile, mut loader, mut screen)? } catch {
         // Python writes out what it has buffered however it ends.
         e => {
             screen.flush()?
@@ -42,9 +49,11 @@ needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 }
 
 /// `handle_audit_action`.
-fn choose(files: Vec<str>, flags: Flags, profile: detect_secrets.model.Profile, mut screen: Screen)
-needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
-    if flags.diff && !flags.stats && !flags.report { return compare(files[0], files[1], profile, mut screen)? }
+fn choose(files: Vec<str>, flags: Flags, profile: detect_secrets.model.Profile, mut loader: Loader, mut screen: Screen)
+needs {
+    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.tasks.Tasks,
+} fails { Stop, std.sys.IoError } {
+    if flags.diff && !flags.stats && !flags.report { return compare(files[0], files[1], profile, mut loader, mut screen)? }
     let settings = detect_secrets.state.default_settings(profile)
     let secrets = try { load(files[0], mut settings)? } catch {
         NotABaseline { .. } => {
