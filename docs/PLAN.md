@@ -3,9 +3,9 @@
 ## Performance
 
 Measured on 24 December 2026 with `tools/bench.py --fresh`, on an idle Xeon 6975P with 8 cores and 16
-threads. The goal was 1000x. **These are figures of the glibc build of v0.1.0**, not of the static build, the
-default download from the next release on. [Static linking](#static-linking) has both builds as they are now,
-without Python. Both programs scan with `-n` and give the same output.
+threads. The goal was 1000x. **These are figures of the glibc build of v0.1.0**, the default download.
+[Static linking](#static-linking) has it and the static build as they are now, without Python. Both programs scan
+with `-n` and give the same output.
 
 | Scenario | Python | glibc build of v0.1.0 | Speedup |
 |---|---|---|---|
@@ -89,15 +89,53 @@ Each step ends with its cases passing in `tools/parity.py`.
 
 ## Static linking
 
-**The static build becomes the default download, and the glibc build stays as an option** for very large
-repositories. The static one runs on any Linux and starts twice as fast. The glibc one took 10.0 ms for Django
-instead of 12.2, and leads by more when there are very many findings.
+**The glibc build is the default download on Linux, and the static one is for Alpine and old systems.** The rule:
+the default is the build that is never dramatically slower, on a small or a large machine. A static program starts
+0.1 to 0.3 ms sooner, which doesn't outweigh longer scans.
 
-From the release after v0.1.0, `bloody-secrets[-extras]-x86_64-linux` is static, built against musl with
-`--target x86_64-unknown-linux-musl`, and `...-x86_64-linux-glibc` is the other one. "Before" is `main` before
-the static build was made faster.
+`bloody-secrets[-extras]-{x86_64,aarch64}-linux` is the glibc build, and `...-linux-static` is built against musl with
+`--target <arch>-unknown-linux-musl`. For x86-64, those are the names of v0.1.0.
 
-Medians of alternating runs with the same output, on the idle machine from above:
+### Small machines
+
+How much longer static takes than glibc, on GitHub's runners with 4 CPUs (code of 2521645, 24 December 2026).
+Medians of alternating runs with the same output, each program built with an empty store. In these scans, a second
+copy of the glibc program was within 3% of the first:
+
+| | arm64, three with Neoverse N2 | x86-64, Xeon 6975P | x86-64, EPYC 7763 |
+|---|---|---|---|
+| Django, one worker | 1% | 5% | 4% |
+| Django, one worker per CPU | 4 to 5% | 6% | 7% |
+| The detect-secrets repository | 15 to 16% | 19% | 30% |
+| 81,000 secrets in 3,000 files, one worker | 9 to 10% | 21% | 17% |
+| 81,000 secrets in 3,000 files, one worker per CPU | 17 to 18% | 33% | 30% |
+| Pre-commit hook, one file | 0.2 ms less | 0.2 ms less | 0.25 ms less |
+
+**The cause is that musl's `malloc` keeps returning memory and asking for it again.** For the 81,000 secrets with
+one worker per CPU, on a Neoverse N2, with musl's `malloc` replaced by one that keeps small blocks:
+
+| | Static | Static, one lock | Static, memory per thread | glibc |
+|---|---|---|---|---|
+| Wall time | 157 ms | 129 ms | 123 ms | 134 ms |
+| CPU time | 269 ms | 239 ms | 225 ms | 237 ms |
+| `mmap` and `munmap` calls | 10,902 | 119 | 121 | 76 |
+| `futex` calls | 1,663 | 518 | 25 | 21 |
+| Page faults | 33,294 | 30,210 | 30,100 | 34,297 |
+
+- The replacement also checks less than musl's, so part of its gain may come from that.
+- On the EPYC it closes the gap as well: 264 ms, 202, 197 and 204. On the Xeon about half is left: 180 ms, 160, 158
+  and 136. That is probably musl's `memcpy`, 9 to 10% of the profile there. It wasn't tried on its own.
+- `BLOOD_CPU=generic` plays no part on arm64: without it, static takes as long, within 2%.
+- **One arm64 runner showed several times the time**: 44% more for Django with one worker, 111% with one per CPU, and
+  583% for the 81,000 secrets. This was seen once, and the cause isn't confirmed: the hardware and load weren't
+  recorded. It would fit if each `mmap` or `munmap` took about 0.2 ms there, instead of about 0.002 ms. The same
+  method gave normal results on five other runners.
+
+### Large machines
+
+"Before" is `main` before the static build was made faster.
+
+Medians of alternating runs with the same output, on the idle machine from above, with 16 threads:
 
 | | glibc before | glibc | Static before | Static | Static with C |
 |---|---|---|---|---|---|

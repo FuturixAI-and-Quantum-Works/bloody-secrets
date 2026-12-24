@@ -29,7 +29,7 @@ from refenv import reference_bin
 
 PROFILE = 'plain'
 # The value of `DS_TARGET` for each build, as in `tools/release.sh`.
-TARGETS = {'macos': ''} if MAC else {'static': f'{platform.machine()}-unknown-linux-musl', 'glibc': ''}
+TARGETS = {'macos': ''} if MAC else {'glibc': '', 'static': f'{platform.machine()}-unknown-linux-musl'}
 if platform.machine() == 'aarch64':
     os.environ.setdefault('BLOOD_CPU', 'generic')
 BY_NAME = {case.name: case for case in CASES}

@@ -22,19 +22,19 @@ pack() { # pack NAME: compares and packs what the environment asks for.
     done
 }
 
-# The plain names are static programs. With `-glibc`, `BLOOD_NO_RELR` keeps out what needs glibc 2.36, which
-# Ubuntu 22.04 doesn't have.
+# The plain names are glibc programs. `BLOOD_NO_RELR` keeps out what needs glibc 2.36, which Ubuntu 22.04
+# doesn't have.
 case "$(uname -sm)" in
     'Linux x86_64')
         export BLOOD_CC="${BLOOD_CC:-clang-19}"
-        DS_TARGET=x86_64-unknown-linux-musl pack x86_64-linux
-        BLOOD_NO_RELR=1 pack x86_64-linux-glibc
+        BLOOD_NO_RELR=1 pack x86_64-linux
+        DS_TARGET=x86_64-unknown-linux-musl pack x86_64-linux-static
         ;;
     'Linux aarch64')
         # The default needs Armv8.2, so it stops at once on a Raspberry Pi 4, and is no faster on a new CPU.
         export BLOOD_CC="${BLOOD_CC:-clang-19}" BLOOD_CPU=generic
-        DS_TARGET=aarch64-unknown-linux-musl pack aarch64-linux
-        BLOOD_NO_RELR=1 pack aarch64-linux-glibc
+        BLOOD_NO_RELR=1 pack aarch64-linux
+        DS_TARGET=aarch64-unknown-linux-musl pack aarch64-linux-static
         ;;
     'Darwin arm64')
         export BLOOD_CC="${BLOOD_CC:-clang}"

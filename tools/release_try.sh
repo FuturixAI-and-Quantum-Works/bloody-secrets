@@ -26,17 +26,17 @@ try() { # try ARCHIVE IMAGE...
 for extras in '' -extras; do
     case "$(uname -sm)" in
         'Linux x86_64')
-            try "bloody-secrets$extras-x86_64-linux" ubuntu:20.04 debian:11 alpine:3.20 fedora:41
-            try "bloody-secrets$extras-x86_64-linux-glibc" ubuntu:22.04 debian:12 fedora:41
+            try "bloody-secrets$extras-x86_64-linux-static" ubuntu:20.04 debian:11 alpine:3.20 fedora:41
+            try "bloody-secrets$extras-x86_64-linux" ubuntu:22.04 debian:12 fedora:41
             ;;
         'Linux aarch64')
-            try "bloody-secrets$extras-aarch64-linux" ubuntu:20.04 debian:11 alpine:3.20 fedora:41
-            for kind in linux linux-glibc; do
+            try "bloody-secrets$extras-aarch64-linux-static" ubuntu:20.04 debian:11 alpine:3.20 fedora:41
+            for kind in linux linux-static; do
                 unpack "bloody-secrets$extras-aarch64-$kind"
                 echo "bloody-secrets$extras-aarch64-$kind on the processor of a Raspberry Pi 4"
                 check qemu-aarch64-static -cpu cortex-a72 "$work/b"
             done
-            try "bloody-secrets$extras-aarch64-linux-glibc" ubuntu:22.04 debian:12 fedora:41
+            try "bloody-secrets$extras-aarch64-linux" ubuntu:22.04 debian:12 fedora:41
             ;;
         'Darwin arm64')
             unpack "bloody-secrets$extras-aarch64-macos"
