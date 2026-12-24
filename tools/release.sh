@@ -30,7 +30,7 @@ case "$(uname -sm)" in
         DS_TARGET=x86_64-unknown-linux-musl pack x86_64-linux-static
         ;;
     'Linux aarch64')
-        # The default needs Armv8.2, which the Raspberry Pi 4 doesn't have.
+        # The default needs Armv8.2, so it stops at once on a Raspberry Pi 4, and is no faster on a new CPU.
         export BLOOD_CC="${BLOOD_CC:-clang-19}" BLOOD_CPU=generic
         BLOOD_NO_RELR=1 pack aarch64-linux
         DS_TARGET=aarch64-unknown-linux-musl pack aarch64-linux-static

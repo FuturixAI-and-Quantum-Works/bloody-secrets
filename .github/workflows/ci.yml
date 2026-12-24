@@ -15,7 +15,7 @@ jobs:
     env:
       BLOOD_CC: clang-19
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the toolchain
         run: |
           sudo apt-get update -qq
@@ -25,11 +25,11 @@ jobs:
           sh "$RUNNER_TEMP/install.sh" --version 0.0.19
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Reuse what the reference printed last time
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/reference
-          key: reference-py3.12.3-${{ hashFiles('tools/cases.py', 'tools/parity.py', 'tools/refenv.py') }}
-          restore-keys: reference-py3.12.3-
+          key: reference-ubuntu-24.04-py3.12.3-${{ hashFiles('tools/cases.py', 'tools/parity.py', 'tools/refenv.py') }}
+          restore-keys: reference-ubuntu-24.04-py3.12.3-
       - run: tools/setup.sh
       - run: blood check
       - run: blood test
@@ -51,3 +51,21 @@ jobs:
             .venv-$profile/bin/python tools/verify_gate.py --programs --cases 300
             .venv-$profile/bin/python tools/verify_gate.py --programs --custom --cases 150
           done
+  platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: tools/ci_setup.sh
+      - name: Reuse what the reference printed last time
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/reference
+          key: reference-${{ matrix.os }}-py3.12.3-${{ hashFiles('tools/cases.py', 'tools/parity.py', 'tools/refenv.py') }}
+          restore-keys: reference-${{ matrix.os }}-py3.12.3-
+      - run: tools/setup.sh
+      - run: tools/ci_check.sh
