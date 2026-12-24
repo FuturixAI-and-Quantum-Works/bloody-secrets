@@ -456,6 +456,11 @@ class Maker:
             [commit, ['git', 'checkout', '-qb', 'b'], ['prepend', path, 'b\n'], ['git', *commit[1:], '-a'], ['git', 'checkout', '-q', '-'], ['prepend', path, 'c\n'],
              ['git', *commit[1:], '-a'], ['git', 'merge', '-q', 'b']],
             [['index', rng.choice(('cut', 'flip', 'flip', 'empty')), rng.randrange(100000)]], [['write', '.git/HEAD', rng.choice(('ref: refs/heads/x\n', 'x', ''))]],
+            # Only the names of the shared index are missing from the index itself.
+            [['git', 'update-index', '--split-index']], [['git', 'update-index', '--split-index'], ['prepend', path, 'b\n'], ['git', 'add', path]],
+            # A file that both sides of a merge add has no first stage.
+            [['git', 'rm', '-q', '-f', '--cached', path], [*commit, '--allow-empty'], ['git', 'checkout', '-qb', 'b'], ['git', 'add', '-f', path], commit,
+             ['git', 'checkout', '-q', '-'], ['write', path, self.content(path)], ['git', 'add', '-f', path], commit, ['git', 'merge', '-q', 'b']],
             [['rm', '.git/index']], [['write', '.git/info/exclude', '*.py\n'], ['git', 'add', '-A']],
         ))
 
