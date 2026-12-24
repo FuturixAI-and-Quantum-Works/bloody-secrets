@@ -261,6 +261,17 @@ def path_of(function):
     return path if name in WATCH.modules and vars(WATCH.modules[name]).get(attribute) is function else None
 
 
+def is_loaded(settings) -> bool:
+    """Whether loading the filters again would find the same functions."""
+    get_filters = module('settings').get_filters
+    if not get_filters.cache_info().currsize:
+        return False
+    functions = get_filters()
+    if len(functions) != len(settings.filters):
+        return False
+    return all(f.path == path and path_of(f) == path for f, path in zip(functions, settings.filters))
+
+
 def load_filters() -> tuple:
     """Upstream's filter functions, and the path of each if it is one the library knows.
 
@@ -499,8 +510,9 @@ def replace_scan(scan) -> None:
                 raise Unsure('line')
             # Upstream does this first, too, so it doesn't matter if it does it again.
             settings = scan.get_settings()
-            settings.disable_filters(INVALID_FILE)
-            scan.get_filters.cache_clear()
+            if INVALID_FILE in settings.filters or not is_loaded(settings):
+                settings.disable_filters(INVALID_FILE)
+                scan.get_filters.cache_clear()
             entries = read_plugins(scan.get_plugins())
             filters = read_filters([p if p in FILTERS else None for p in settings.filters])
             scanner = plan(entries, filters)
@@ -515,6 +527,8 @@ def replace_scan(scan) -> None:
         if reached:
             scan.get_filters()
             warm_up(filters, 'secret')
+        else:
+            scan.get_filters.cache_clear()
         for kind, value in found:
             yield scan.PotentialSecret(type=kind, filename='adhoc-string-scan', secret=value, line_number=0)
 
