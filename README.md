@@ -2,9 +2,8 @@
 
 A native rewrite of [Yelp/detect-secrets](https://github.com/Yelp/detect-secrets) 1.5.0, written in
 [Blood](https://github.com/anomalyco/blood). It takes the same command lines, reads and writes the same
-baselines, and gives the same output, up to 2,200 times faster
-(v0.1.0 on Linux). The commands keep their names, `detect-secrets`
-and `detect-secrets-hook`, so it can take the original's place.
+baselines, and gives the same output, up to 2,200 times faster (v0.1.0 on Linux). The commands keep their
+names, `detect-secrets` and `detect-secrets-hook`, so it can take the original's place.
 
 > [!WARNING]
 > Without `-n` (`--no-verify`), the program sends the secrets it finds to the services they belong to, such as
@@ -16,6 +15,7 @@ and `detect-secrets-hook`, so it can take the original's place.
 name=bloody-secrets-x86_64-linux     # or bloody-secrets-aarch64-linux, or bloody-secrets-aarch64-macos
 curl -fsSLO "https://github.com/FuturixAI-and-Quantum-Works/bloody-secrets/releases/latest/download/$name.tar.gz"
 tar xzf "$name.tar.gz"
+sudo mkdir -p /usr/local/bin         # a new Mac has none
 sudo install "$name/detect-secrets" "$name/detect-secrets-hook" /usr/local/bin/
 ```
 
