@@ -1,0 +1,47 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    # The oldest glibc the programs need is set by the system that builds them.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: The tag must match the package's version
+        run: grep -q "version: \"${GITHUB_REF_NAME#v}\"" package.blood
+      - name: Install the toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-19 lld-19 hyperfine musl-dev python3.12 python3-venv
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: tools/setup.sh
+      - run: tools/release.sh
+      - name: Start the programs on other systems
+        run: |
+          echo 'key = "AKIAIOSFODNN7EXAMPLQ"' > sample.py
+          try() { # try ARCHIVE IMAGE...
+            archive=$1; shift
+            rm -rf unpacked && mkdir unpacked && tar -C unpacked --strip-components=1 -xzf "dist/$archive.tar.gz"
+            for image; do
+              echo "$archive on $image"
+              docker run --rm --network none -v "$PWD/unpacked:/b:ro" -v "$PWD/sample.py:/w/sample.py:ro" -w /w "$image" \
+                /b/detect-secrets scan -n sample.py | grep -q '"AWS Access Key"'
+            done
+          }
+          for extras in '' -extras; do
+            try "detect-secrets$extras-x86_64-linux" ubuntu:22.04 debian:12 fedora:41
+            try "detect-secrets$extras-x86_64-linux-static" ubuntu:20.04 debian:11 alpine:3.20
+          done
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes-file docs/RELEASE_NOTES.md
