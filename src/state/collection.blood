@@ -58,6 +58,15 @@ pub fn Collection.add_as(mut c: Collection, name: str, move secret: detect_secre
     c.files[file].secrets.push(secret)
 }
 
+/// `add_as` for all of `file.secrets`.
+pub fn Collection.add_file(mut c: Collection, move file: File) {
+    let File { name, secrets } = move file
+    if file_at(c, name).is_none() {
+        push_file(mut c, File { name: name.clone(), secrets: Vec.with_capacity(secrets.len()) })
+    }
+    for s in move secrets { c.add_as(name, s) }
+}
+
 /// Positions of a file's secrets by line, hash and type.
 fn secret_order(secrets: Vec<detect_secrets.model.Secret>) -> Vec<u64> {
     let order: Vec<u64> = Vec.with_capacity(secrets.len())
@@ -261,7 +270,10 @@ fn push_secret(s: detect_secrets.model.Secret, slim: bool, mut out: std.bytes.By
         out.push_str(",\n        \"line_number\": ")
         out.push_u64(s.line_number)
     }
-    if s.is_secret is .Some(b) { out.push_str(if b { ",\n        \"is_secret\": true" } else { ",\n        \"is_secret\": false" }) }
+    if s.is_secret is .Some(b) {
+        out.push_str(",\n        \"is_secret\": ")
+        out.push_str(if b { "true" } else { "false" })
+    }
     out.push_str("\n      }")
 }
 

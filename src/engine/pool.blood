@@ -23,32 +23,32 @@ priv const FILES_PER_WORKER: u64 = 32
 pub fn Scanner.scan_files(s: Scanner, files: Vec<str>, root: str, cores: u64) -> detect_secrets.state.Collection
 needs { detect_secrets.maclog.MathSys, Checking, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError, std.sys.IoError } {
     let all = detect_secrets.state.Collection.new()
-    for f in move s.find_secrets(files, root, cores)? { all.add_as(f.file, move f.secret) }
+    for f in move s.find_secrets(files, root, cores)? { all.add_file(f) }
     all
 }
 
-/// `scan_files` before the secrets are collected: in the order of `files`, then as found.
-pub fn Scanner.find_secrets(s: Scanner, files: Vec<str>, root: str, cores: u64) -> Vec<Finding>
+/// `scan_files` before the secrets are collected: in the order of `files`, without those that have none.
+pub fn Scanner.find_secrets(s: Scanner, files: Vec<str>, root: str, cores: u64) -> Vec<detect_secrets.state.File>
 needs { detect_secrets.maclog.MathSys, Checking, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError, std.sys.IoError } {
     // One file takes another path through the original, with other rules for its name.
     if files.len() == 1 { return s.find_named([detect_secrets.pypath.convert_local(files[0])], root, cores)? }
     s.find_named(files, root, cores)?
 }
 
-priv fn Scanner.find_named(s: Scanner, names: [str], root: str, cores: u64) -> Vec<Finding>
+priv fn Scanner.find_named(s: Scanner, names: [str], root: str, cores: u64) -> Vec<detect_secrets.state.File>
 needs { detect_secrets.maclog.MathSys, Checking, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError, std.sys.IoError } {
     let cwd = std.sys.Fs.resolve(".")?
     let single = names.len() == 1
     // Several files are scanned by child processes, which always check this, even with `-C`.
     let regular_only = !single || s.has_filter("detect_secrets.filters.common.is_invalid_file")
     let unused = std.sync.Atomic.new<bool>(false)
-    let out: Vec<Finding> = []
+    let out: Vec<detect_secrets.state.File> = []
     for part in move s.each_file(root, names, regular_only, false, unused, cores)? {
         let name = names[part.file]
         let file = if single { name.clone() } else {
             detect_secrets.pypath.relpath(cwd, detect_secrets.pypath.join(root, name), root)
         }
-        for secret in move part.secrets { out.push(Finding { file: file.clone(), secret }) }
+        out.push(detect_secrets.state.File { name: file, secrets: move part.secrets })
     }
     out
 }

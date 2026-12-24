@@ -61,3 +61,32 @@ test "many secrets in one file stay unique" {
     assert c.len() == 1000
     assert sha1_hex("") == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
 }
+
+test "a saved baseline is the text of its tree" {
+    let c = Collection.new()
+    let settings = detect_secrets.model.Settings { profile: .Plain }
+    assert saved(c, settings, .Some("now")) == to_file(format(c, settings, .Some("now")))
+    let odd = secret("b \"q\"\\\n\u{e9}\u{1f600}", "2", 7)
+    odd.is_secret = .Some(false)
+    odd.is_verified = true
+    c.add(odd)
+    c.add(secret("a", "2", 9))
+    c.add(secret("a", "1", 9))
+    let known = secret("a", "3", 1)
+    known.is_secret = .Some(true)
+    c.add(known)
+    assert saved(c, settings, .Some("now")) == to_file(format(c, settings, .Some("now")))
+    assert saved(c, settings, .None) == to_file(format(c, settings, .None))
+    // A baseline can have a secret without a line number.
+    c.add(secret("c", "1", 0))
+    assert saved(c, settings, .Some("now")) == to_file(format(c, settings, .Some("now")))
+}
+
+test "adding a whole file keeps the first of two equal secrets, and what the file has" {
+    let c = Collection.new()
+    c.add_file(File { name: "f", secrets: [secret("f", "1", 1), secret("f", "2", 2), secret("f", "1", 3)] })
+    c.add_file(File { name: "f", secrets: [secret("f", "2", 8), secret("f", "3", 9)] })
+    let files = c.sorted()
+    assert files.len() == 1 && files[0].secrets.len() == 3
+    assert files[0].secrets[0].line_number == 1 && files[0].secrets[1].line_number == 2
+}
