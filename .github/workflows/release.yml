@@ -14,7 +14,8 @@ jobs:
         with:
           persist-credentials: false
       - name: The tag must match the package's version
-        run: grep -q "version: \"${GITHUB_REF_NAME#v}\"" package.blood
+        run: |
+          grep -qF "version: \"${GITHUB_REF_NAME#v}\"" package.blood
       - name: Install the toolchain
         run: |
           sudo apt-get update -qq
@@ -27,14 +28,15 @@ jobs:
       - run: tools/release.sh
       - name: Start the programs on other systems
         run: |
-          echo 'key = "AKIAIOSFODNN7EXAMPLQ"' > sample.py
+          # The gibberish filter of the extras lets this one through.
+          echo 'password = "Xk9vQ2mZ7rTp4LwB"' > sample.py
           try() { # try ARCHIVE IMAGE...
             archive=$1; shift
             rm -rf unpacked && mkdir unpacked && tar -C unpacked --strip-components=1 -xzf "dist/$archive.tar.gz"
             for image; do
               echo "$archive on $image"
               docker run --rm --network none -v "$PWD/unpacked:/b:ro" -v "$PWD/sample.py:/w/sample.py:ro" -w /w "$image" \
-                /b/detect-secrets scan -n sample.py | grep -q '"AWS Access Key"'
+                /b/detect-secrets scan -n sample.py | grep -q '"Secret Keyword"'
             done
           }
           for extras in '' -extras; do
