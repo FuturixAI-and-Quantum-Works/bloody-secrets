@@ -1,5 +1,11 @@
 A native rewrite of Yelp's detect-secrets 1.5.0, for Linux on x86-64 and ARM, and for Macs with Apple silicon.
 
+New in this version:
+
+- **Linux on 64-bit ARM and Macs with Apple silicon.** Every change is now compared with the original on both.
+- **The static programs are up to five times faster on large repositories** than those of v0.1.0. That is with one
+  worker for each of 16 threads; small scans gain less. The plain programs are a little faster too.
+
 | Download | Use it for |
 |---|---|
 | `bloody-secrets-x86_64-linux.tar.gz` | Ubuntu 22.04, Debian 12, Fedora, RHEL 9 or newer, on x86-64 |
