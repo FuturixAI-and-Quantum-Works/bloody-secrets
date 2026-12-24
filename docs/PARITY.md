@@ -128,6 +128,9 @@ Each of these was measured, not guessed.
 - **The original can lose what custom code prints** in a scan of several files. `Pool.terminate` kills the
   workers at the moment they would write out their buffered output: 0 to 23 of 150 runs on a busy machine lost
   a line. The port waits for its workers and always prints it. So does `tools/fuzz_server.py`.
+- **On a Mac, a worker of the original may run what custom code gave to `atexit`**, or be killed before that, by chance.
+  Python starts workers afresh there. With that way of starting, 137 of 300 runs on Linux did. The port's workers
+  never do. The program itself always does, in both.
 - **`-n` matters.** Without it, upstream sends what it finds to AWS, Slack, Stripe and others to
   check it. The harness points both programs at a closed proxy port.
 

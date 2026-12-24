@@ -357,7 +357,17 @@ def compare(case: Case, profile: str, programs: Path, top: Path):
     return ('declared', '') if answer[0] == 'WRONG' and answer[2:] else answer[:2]
 
 
+def without_worker_ends(expected: str, got: str) -> str:
+    """Without what `atexit` functions of the original's workers printed. A Mac starts workers afresh, so they have such
+    functions, and whether one gets to run them before the pool kills it is chance. The program's own must be there."""
+    while expected.count('the end\n') > max(got.count('the end\n'), 1):
+        expected = expected.replace('the end\n', '', 1)
+    return expected
+
+
 def judge(case: Case, expected, got):
+    if MAC and expected:
+        expected['stdout'] = without_worker_ends(expected['stdout'], got['stdout'])
     if expected and got['stderr'].startswith('CRASH error: '):
         # The probe has no usage text.
         expected['stderr'] = 'CRASH ' + expected['stderr'].strip().rpartition('\n')[2]
