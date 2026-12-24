@@ -23,6 +23,7 @@ import random
 import re
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -360,6 +361,25 @@ class Case:
 TYPE_AHEAD = 900 if MAC else 3000
 
 
+END = b'<the end>'
+
+
+def lead(slave: int, status: int, leave: int) -> None:
+    """In a new process: starts a session on the terminal, and goes on in a child of it. The leader stays until
+    `leave` closes, like a shell. Without one, macOS drops output that nobody has read when the program ends."""
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    child = os.fork()
+    if not child:
+        return
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    os.dup2(status, 0)
+    os.dup2(leave, 1)
+    os.closerange(2, 1024)
+    os.write(0, b'%d' % os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+    os.read(1, 1)
+    os._exit(0)
+
+
 def run(command: list, case: Case, cwd: Path) -> dict:
     ways = case.way
     texts = {'out': b'', 'err': b''}
@@ -380,12 +400,15 @@ def run(command: list, case: Case, cwd: Path) -> dict:
                 raise TimeoutError(f'the terminal lost some of {len(typed)} characters typed ahead')
             texts['out'] += os.read(master, 65536)
     error = slave if ways in ('pty-merged', 'ctrl-c') else subprocess.PIPE
+    status, status_end = os.pipe()
+    leave_end, leave = os.pipe()
     process = subprocess.Popen(
         command, cwd=cwd, env=case.env, stdin=subprocess.PIPE if ways == 'pty-out' else slave,
         stdout=subprocess.PIPE if ways == 'pty-in' else slave, stderr=error, start_new_session=True,
-        preexec_fn=lambda: fcntl.ioctl(slave, termios.TIOCSCTTY, 0),
+        preexec_fn=lambda: lead(slave, status_end, leave_end),
     )
-    os.close(slave)
+    os.close(status_end)
+    os.close(leave_end)
     if ways == 'pty-out':
         try:
             process.stdin.write(keys)
@@ -393,25 +416,29 @@ def run(command: list, case: Case, cwd: Path) -> dict:
         except BrokenPipeError:
             pass
     pending = [line for line in re.split(rb'[\r\n]+', keys) if b'\0' not in line][:4] if paced else []
-    streams = {master: 'out'}
+    streams = {master: 'out', status: 'status'}
+    texts['status'] = b''
     if process.stdout:
         streams[process.stdout.fileno()] = 'out'
     if process.stderr:
         streams[process.stderr.fileno()] = 'err'
+    screen = b''
     asked, deadline = 0, time.time() + 60
     while streams:
         ready, _, _ = select.select(list(streams), [], [], 1)
         if time.time() > deadline:
-            process.kill()
+            os.killpg(process.pid, signal.SIGKILL)
             raise TimeoutError(command)
         for fd in ready:
-            try:
-                data = os.read(fd, 65536)
-            except OSError:         # What a terminal gives once the other end is closed.
-                data = b''
-            if not data:
+            data = os.read(fd, 65536)
+            texts[streams[fd]] += data
+            if fd == master:
+                screen += data
+            if fd == status:
+                # It has ended. What it wrote to the terminal comes before this.
+                os.write(slave, END)
+            if not data or fd == status or screen.endswith(END) and fd == master:
                 del streams[fd]
-            texts[streams.get(fd, 'out')] += data
         if paced and texts['out'].count(b'(q)uit: ') > asked and master in streams:
             asked = texts['out'].count(b'(q)uit: ')
             if pending:
@@ -420,9 +447,11 @@ def run(command: list, case: Case, cwd: Path) -> dict:
                 # The reference misses a Ctrl-C between its prompt and its `read`.
                 time.sleep(0.1)
                 os.write(master, b'\x03')
+    for fd in (leave, status, slave):
+        os.close(fd)
     process.wait(timeout=60)
     os.close(master)
-    return {'status': process.returncode, 'stdout': texts['out'], 'stderr': texts['err']}
+    return {'status': int(texts['status']), 'stdout': texts['out'].replace(END, b''), 'stderr': texts['err']}
 
 
 def snapshot(base: Path) -> dict:
