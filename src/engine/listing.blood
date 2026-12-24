@@ -87,6 +87,7 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     let workers = std.num.min(worker_count(cores), MOST_WALKERS)
     let git_dir = if root.is_empty() { "" } else { place.base.clone() }
     let (found, answer) = walk(place, starts, git_dir, workers)?
+    listed.reserve(found.files.len())
     for name in move found.files { listed.push(name) }
     if all_files { return reachable(place, move listed) }
     let .Some(tracked) = answer else { return [] }
@@ -167,6 +168,9 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     }
     queue.release()
     let all = Found {}
+    let count: u64 = 0
+    for part in parts { count += part.0.files.len() }
+    all.files.reserve(count)
     let top = known.clone()
     let names: Option<detect_secrets.git.Tracked> = .None
     for part in move parts {
@@ -320,7 +324,7 @@ priv fn keep_tracked(
     } else {
         for i in 0..listed.len() { untracked.push(i) }
     }
-    let kept: Vec<str> = []
+    let kept: Vec<str> = Vec.with_capacity(listed.len())
     let others: Vec<str> = []
     let i: u64 = 0
     for name in move listed {
