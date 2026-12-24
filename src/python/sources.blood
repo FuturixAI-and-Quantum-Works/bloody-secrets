@@ -4,7 +4,7 @@
 /// text because the program would have to adjust an array of texts whenever it starts.
 ///
 /// It holds unmodified files of Yelp/detect-secrets at 5e141933554a0b74e7341841f318be21e895339c,
-/// copyright Yelp Inc. and its contributors, under the Apache License 2.0 (see `LICENSE`).
+/// copyright Yelp Inc. and its contributors, under the Apache License 2.0 (see `licenses/detect-secrets.txt`).
 namespace detect_secrets.python
 
 const UPSTREAM: str = "detect_secrets/__init__.py 69

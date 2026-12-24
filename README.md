@@ -108,5 +108,6 @@ tools/parity.py         # compare with the original
 
 ## Licence
 
-Apache 2.0, like the original. See also the [third-party notices](THIRD-PARTY-NOTICES.md). This project is not
-affiliated with Yelp.
+This project's own work is under the [MIT licence](LICENSE). It is a port of Yelp's detect-secrets and contains
+some of its files, and those parts stay under the [Apache License 2.0](licenses/detect-secrets.txt). See the
+[third-party notices](THIRD-PARTY-NOTICES.md). This project is not affiliated with Yelp.

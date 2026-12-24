@@ -19,7 +19,7 @@ HEAD = f'''/// Python code for `helper.blood`. Written by `tools/gen_python.py`;
 /// text because the program would have to adjust an array of texts whenever it starts.
 ///
 /// It holds unmodified files of Yelp/detect-secrets at {REF_SHA},
-/// copyright Yelp Inc. and its contributors, under the Apache License 2.0 (see `LICENSE`).
+/// copyright Yelp Inc. and its contributors, under the Apache License 2.0 (see `licenses/detect-secrets.txt`).
 namespace detect_secrets.python
 
 '''
