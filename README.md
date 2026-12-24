@@ -25,6 +25,7 @@ sudo install "$name/detect-secrets" "$name/detect-secrets-hook" /usr/local/bin/
 | `aarch64-linux` | Linux on 64-bit ARM, from the Raspberry Pi 4 to AWS Graviton |
 | `aarch64-macos` | Macs with Apple silicon, macOS 15 or newer. There is no version for Intel Macs |
 
+- **The ARM and macOS downloads start with the release after v0.1.0.** Until then, only x86-64 Linux has them.
 - **Alpine, or a Linux older than Ubuntu 22.04 or Debian 12:** add `-static` to the name. The plain one fails there,
   with `not found` on Alpine and ``version `GLIBC_...' not found`` on old systems. Static programs run anywhere and
   start a little faster, so they are also a fine choice for a hook alone. Scans take longer with them.
