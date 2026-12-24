@@ -20,6 +20,8 @@ from importlib.machinery import SOURCE_SUFFIXES
 from importlib.machinery import SourceFileLoader
 from importlib.machinery import SourcelessFileLoader
 from itertools import chain
+from operator import attrgetter
+from types import FunctionType
 from types import ModuleType
 
 # What pip leaves for the original package.
@@ -53,6 +55,16 @@ def outside() -> tuple:
     )
 
 
+def inner(value):
+    """The function in a method, a property or a cache."""
+    for name in ('__func__', 'fget', '__wrapped__'):
+        value = getattr(value, name, None) or value
+    return value
+
+
+CODE = attrgetter('__code__')
+
+
 class Watch:
     """Tells whether the watched modules are still as upstream wrote them."""
 
@@ -64,7 +76,11 @@ class Watch:
         self.containers = []
         self.views = []
         self.values = ()
+        # Functions, and the code each came with.
+        self.functions = []
+        self.codes = []
         self.outside = outside()
+        self.loading = re.compile, os.stat, os.path.join, os.path.splitext
         self.spoiled = ''
 
     def add(self, module: ModuleType) -> None:
@@ -87,6 +103,10 @@ class Watch:
         self.owners.append((owner, names))
         self.views.append(vars(owner).values())
         for name, value in names.items():
+            function = inner(value)
+            if type(function) is FunctionType:
+                self.functions.append(function)
+                self.codes.append(function.__code__)
             # `__builtins__` is one, too.
             if not name.startswith('__') and type(value) in (list, set, dict):
                 self.containers.append((value, value.copy()))
@@ -95,6 +115,8 @@ class Watch:
         if self.spoiled or outside() != self.outside:
             return False
         try:
+            if list(map(CODE, self.functions)) != self.codes:
+                return False
             if tuple(chain.from_iterable(self.views)) != self.values and not self.look_closely():
                 return False
         except Exception:
@@ -104,6 +126,14 @@ class Watch:
             if value != copy:
                 return False
         return True
+
+    def is_clean_in(self, part: str) -> bool:
+        """The same for only some modules, by a pattern for their names."""
+        return not self.spoiled and all(
+            all(vars(owner).get(name) is value for name, value in names.items() if name not in OWN_NAMES)
+            for owner, names in self.owners
+            if re.match(part, owner.__name__ if isinstance(owner, ModuleType) else owner.__module__)
+        )
 
     def look_closely(self) -> bool:
         """Accepts changes that upstream's code can't notice."""

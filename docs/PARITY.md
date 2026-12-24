@@ -275,6 +275,13 @@ Known differences:
 - A function of `detect_secrets` that is replaced while a generator of `scan_file` is half read counts from the next
   call on. Settings, plugins, filters and caches that change by then count at once: upstream's code does the rest of
   the file. If the file has changed or gone by then, too, that raises an error, as its other lines are unknown.
+- Replaced functions, methods and constants of `detect_secrets` are noticed, also if a list, a dictionary or the code
+  of a function is edited in place. Two edits are not: the defaults of a function's parameters, and a list that one of
+  upstream's internal caches holds, such as the patterns of `pragma: allowlist secret`.
+- If a file raises an error in one of upstream's processes, `scan_files` keeps the secrets of the files that were done
+  by then. Which those are is chance, also with the original. When a file name raises it, as one with a null byte
+  does, the processes run only upstream's code, after as much has been loaded as with the original, so that the odds
+  are the same. When custom code raises it, more files are usually done, as each takes less time.
 - A mock that is active when upstream would load its transformers doesn't affect them.
 - `scan_files` scans in threads, not processes, so code that counts processes sees none.
 
