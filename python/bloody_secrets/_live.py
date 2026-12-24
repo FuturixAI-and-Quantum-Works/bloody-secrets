@@ -34,12 +34,13 @@ class Live:
         self.types = [p.secret_type for p in self.plugins]
         self.caches = [self.get_settings, self.get_plugins, self.get_filters]
         self.words = self.model = None
-        if _scan.WORD_LIST in self.options:
-            get_automaton = _scan.module('filters.wordlist').get_automaton
+        # One that is empty is made by the filter, if that is ever called.
+        get_automaton = _scan.module('filters.wordlist').get_automaton if _scan.WORD_LIST in self.options else None
+        if get_automaton and get_automaton.cache_info().currsize:
             self.words = get_automaton, _scan.Words(get_automaton())
             self.caches.append(get_automaton)
-        if _scan.GIBBERISH in self.options:
-            get_model = _scan.module('filters.gibberish').get_model
+        get_model = _scan.module('filters.gibberish').get_model if _scan.GIBBERISH in self.options else None
+        if get_model and get_model.cache_info().currsize:
             self.model = get_model, _scan.version_of(get_model())
             self.caches.append(get_model)
 
