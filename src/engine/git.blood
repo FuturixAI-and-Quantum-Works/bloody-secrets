@@ -51,8 +51,9 @@ pub fn Tracked.first_inside(t: Tracked, dir: str) -> u64 { t.lower_bound("$dir/"
 
 /// Reads the output of `git ls-files`.
 pub fn Tracked.parse(move text: str) -> Tracked {
-    let at: Vec<Range> = []
     let b: [u8] = text
+    // Room for names of ordinary length.
+    let at: Vec<Range> = Vec.with_capacity(b.len() / 32 + 1)
     let ascii = std.bytes.is_ascii(b)
     let broken = false
     let lo: u64 = 0
