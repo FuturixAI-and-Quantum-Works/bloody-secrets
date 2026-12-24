@@ -10,6 +10,7 @@ import hashlib
 import http.cookiejar
 import io
 import json
+import multiprocessing
 import os
 import sys
 import tempfile
@@ -151,8 +152,14 @@ def program(job: dict) -> dict:
 
 
 def run(job: dict) -> dict:
+    seed = os.environ['PYTHONHASHSEED']
     os.environ.clear()
     os.environ.update(job['env'])
+    if multiprocessing.get_start_method() == 'spawn':
+        # On a Mac, worker processes start afresh, so they have to be told.
+        os.environ['PYTHONHASHSEED'] = seed
+        if 'argv' not in job:
+            os.environ['VERIFY_NOW'] = str(job['now'])
     os.chdir(job['folder'])
     if 'argv' in job:
         sys.path[1:1] = filter(None, [job['env'].get('PYTHONPATH')])
@@ -164,19 +171,26 @@ def run(job: dict) -> dict:
         return {'crash': [c.__name__ for c in type(error).__mro__], 'text': str(error)[:300]}
 
 
+def answer_jobs() -> None:
+    for text in sys.stdin:
+        reader, writer = os.pipe()
+        child = os.fork()
+        if not child:
+            os.close(reader)
+            with os.fdopen(writer, 'w') as pipe:
+                pipe.write(json.dumps(run(json.loads(text))))
+            os._exit(0)
+        os.close(writer)
+        with os.fdopen(reader) as pipe:
+            answer = pipe.read()
+        os.waitpid(child, 0)
+        print(answer or '{"died": true}', flush=True)
+
+
 if os.environ['PYTHONHASHSEED'] == '0':
     fix_order()
 
-for text in sys.stdin:
-    reader, writer = os.pipe()
-    child = os.fork()
-    if not child:
-        os.close(reader)
-        with os.fdopen(writer, 'w') as pipe:
-            pipe.write(json.dumps(run(json.loads(text))))
-        os._exit(0)
-    os.close(writer)
-    with os.fdopen(reader) as pipe:
-        answer = pipe.read()
-    os.waitpid(child, 0)
-    print(answer or '{"died": true}', flush=True)
+if __name__ == '__main__':
+    answer_jobs()
+elif 'VERIFY_NOW' in os.environ:
+    stop_clock(int(os.environ['VERIFY_NOW']))
