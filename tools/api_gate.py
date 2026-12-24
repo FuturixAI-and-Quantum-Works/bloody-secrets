@@ -11,11 +11,16 @@ Everything a program can see must be the same: results and their order, exceptio
 was called with, and the settings and caches afterwards. `api_run.py` runs the programs. With `--image`, both
 packages are installed in that Docker image, to compare them on another Python.
 
+Processes and threads race, so some programs have several results even with the original. A program that differs is
+repeated with both, and the gate prints how often each result came. It fails if ours has one that the original never
+has, or one clearly more often.
+
 There is no network, so nothing is verified for real.
 """
 import argparse
 import collections
 import json
+import math
 import os
 import random
 import re
@@ -509,6 +514,11 @@ class SettingsProgram(Program):
 
 # Running them
 
+# A program that differs is run this often again with both, and up to the second number to see a rare result.
+REPEATS = 30
+MOST_REPEATS = 1000
+RARE = .001
+
 ENVIRONMENTS = (
     {}, {}, {}, {'LC_ALL': 'C'}, {'LC_ALL': 'C', 'PYTHONUTF8': '0', 'PYTHONCOERCECLOCALE': '0'},
     {'PYTHONWARNINGS': 'error::DeprecationWarning:__main__'},
@@ -539,6 +549,15 @@ def run(python: list, cases: list, number: int) -> list:
         print(f'{python} failed: {done.stderr.decode()[-3000:]}', flush=True)
         os._exit(1)
     return [(json.loads(lines[i]), json.loads(lines[i + 1])) for i in range(0, len(lines), 2)]
+
+
+def chance(many: int, tries: int, few: int, other_tries: int) -> float:
+    """How likely so uneven a split is if both sides are the same (Fisher's exact test)."""
+    total, hits = tries + other_tries, many + few
+    return sum(
+        math.comb(hits, k) * math.comb(total - hits, tries - k) for k in range(many, min(hits, tries) + 1)
+        if tries - k <= total - hits
+    ) / math.comb(total, tries)
 
 
 def first_difference(a, b, where: str = ''):
@@ -587,6 +606,8 @@ def main() -> int:
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--jobs', type=int, default=8)
     parser.add_argument('--only', type=int, help='show this case in full')
+    parser.add_argument('--repeat', type=int, metavar='NUMBER', help='run this case often, even if both agree at first')
+    parser.add_argument('--times', type=int, help='how often `--repeat` runs it with each')
     parser.add_argument('--keep-going', action='store_true')
     parser.add_argument('--settings', action='store_true')
     args = parser.parse_args()
@@ -611,19 +632,48 @@ def main() -> int:
             print(f'DIFFERENT {a}\n{b}')
         return a != b
 
-    def is_random(case: dict, a: list, b: list, number: int) -> bool:
-        """Whether the original does this, too, only not each time: processes and threads race."""
-        ours_seen, seen = [b], [a]
-        for _ in range(12):
-            if all(result in seen for result in ours_seen):
-                return True
-            seen.append(run(theirs, [case], number)[0][0])
-            # Only ending late, under the load of the other jobs, is forgiven. Any other result must be the original's.
-            if b[0] == 'DIED':
-                ours_seen = [run(ours, [case], number)[0][0]]
-        return False
+    def repeat(case: dict, a: list, b: list, number: int) -> tuple:
+        """Whether both do the same if they run often, and a line that says what they did. Processes and threads race,
+        so the original can have several results. Ours may have only those, and none clearly more often."""
+        names, counts = {}, (collections.Counter(), collections.Counter())
 
-    lock, wrong, useless, unsteady, stuck, done = threading.Lock(), [], [], [], [], 0
+        def note(side: int, result: list) -> str:
+            text = 'never ends' if result[0] == 'DIED' else json.dumps(result)
+            name = names.setdefault(text, 'never ends' if text == 'never ends' else chr(ord('A') + len(names)))
+            counts[side][name] += 1
+            return name
+
+        first = note(0, a), note(1, b)
+        for side in counts:
+            # They were picked because they differ, so they say nothing about how often that is.
+            side.clear()
+        for times in range(1, MOST_REPEATS + 1):
+            for side, python in enumerate((theirs, ours)):
+                note(side, run(python, [case], number)[0][0])
+            # The jobs of this gate can make a program late.
+            unknown = {first[1], *counts[1]} - {first[0], *counts[0]} - {'never ends'}
+            if times >= (args.times or REPEATS) and not unknown:
+                break
+        unknown |= {'never ends'} & counts[1].keys() - {first[0], *counts[0]}
+        often = [
+            name for name in counts[1]
+            if chance(counts[1][name], times, counts[0][name], times) < RARE
+        ]
+        both = '; '.join(
+            f'{who} first {name}, then ' + ', '.join(f'{n}: {k}' for n, k in sorted(side.items()))
+            for who, name, side in zip(('original', 'ours'), first, counts)
+        )
+        why = f'  ONLY OURS: {sorted(unknown)}' if unknown else f'  MORE OFTEN WITH OURS: {often}' if often else ''
+        return not why, f'{number}: {both}{why}'
+
+    if args.repeat is not None:
+        case = make(args.repeat)
+        fine, line = repeat(case, *(run(python, [case], args.repeat)[0][0] for python in (theirs, ours)), args.repeat)
+        print(line)
+        return not fine
+
+    lock, wrong, useless, unsteady, done = threading.Lock(), [], [], [], 0
+    dead = collections.Counter()
     totals, reasons = collections.Counter(), collections.Counter()
     batches = iter(range(args.seed, args.seed + args.cases, BATCH))
 
@@ -638,11 +688,14 @@ def main() -> int:
                 cases = [make(number) for number in range(start, start + BATCH)]
             results = [*zip(run(theirs, cases, start), run(ours, cases, start))]
             for index, ((a, _), (b, _)) in enumerate(results):
-                if a != b and is_random(cases[index], a, b, start + index):
-                    results[index] = (a, None), (a, None)
+                if a != b:
+                    fine, line = repeat(cases[index], a, b, start + index)
+                    if fine:
+                        results[index] = (a, None), (a, None)
                     with lock:
                         # Upstream's `Pool` sometimes waits forever for a process that has failed.
-                        (stuck if 'DIED' in (a[0], b[0]) else unsteady).append(start + index)
+                        dead.update(who for who, x in (('original', a), ('ours', b)) if x[0] == 'DIED')
+                        unsteady.append(line)
             with lock:
                 for number, ((a, _), (b, counts)) in enumerate(results, start):
                     done += 1
@@ -666,9 +719,9 @@ def main() -> int:
     if useless:
         print(f'told nothing, as they failed with both: {useless}')
     if unsteady:
-        print(f'the original has several results, and ours is one of them, in {len(unsteady)}: {unsteady}')
-    if stuck:
-        print(f'one of the two never ended the first time, and then both agreed, in {len(stuck)}: {stuck}')
+        print(f'{len(unsteady)} programs were repeated. Each letter is a result, with how often it came:')
+        print(*(f'  {line}' for line in sorted(unsteady)), sep='\n')
+        print(f'  never ended the first time: original {dead["original"]}, ours {dead["ours"]}')
     print(f'{done} programs, {len(wrong)} wrong; calls: {dict(totals)}; to Python because of: {dict(reasons)}')
     return 1 if wrong or not totals['native'] else 0
 

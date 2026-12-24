@@ -20,6 +20,8 @@ import unicodedata
 import warnings
 from collections import Counter
 from collections import deque
+from contextlib import contextmanager
+from contextlib import nullcontext
 from functools import wraps
 from importlib import import_module
 
@@ -85,6 +87,39 @@ class Unsure(Exception):
 def give_up(why: str) -> None:
     COUNTS['python'] += 1
     REASONS[why] += 1
+
+
+def catch_up() -> None:
+    """Loads what upstream's scans would have loaded by now, before processes start that run upstream's code.
+
+    They inherit it. Otherwise each would need 14 ms for it. That is not only slow: if a file raises an error,
+    `scan_files` keeps the secrets of the files that were done before, and that would change which those are.
+    """
+    if not OWED or multiprocessing.get_start_method() != 'fork':
+        return
+    # Whatever is replaced right now must not end up in what stays.
+    if (re.compile, os.stat, os.path.join, os.path.splitext) != WATCH.loading:
+        return
+    if not WATCH.is_clean_in(r'detect_secrets\.(transformers|types|util|filters)\b'):
+        for name in ('yaml', 'configparser') if 'files' in OWED else ():
+            import_module(name)
+        return
+    if 'files' in OWED:
+        module('transformers').get_transformers()
+        module('transformers.yaml')._yaml_comment_regex()
+    heuristic, allowlist = module('filters.heuristic'), module('filters.allowlist')
+    heuristic._get_uuid_regex()
+    heuristic._get_id_detector_regex()
+    heuristic._get_indirect_reference_regex()
+    heuristic._get_swagger_regex()
+    for comment in allowlist._get_comment_tuples():
+        for nextline in (False, True):
+            allowlist.get_allowlist_regexes(comment_tuple=comment, nextline=nextline)
+    OWED.clear()
+
+
+# What the library has scanned without upstream's code: 'files' or 'lines'.
+OWED = set()
 
 
 class Native:
@@ -498,6 +533,26 @@ def say(name: str, level: int, message: str) -> None:
 # Our versions of upstream's functions. `REPLACE` puts them in when a module has loaded.
 
 
+@contextmanager
+def upstream_functions():
+    """Puts upstream's own scan functions back, for processes that start meanwhile. Other threads get the same results
+    from them."""
+    scan = module('core.scan')
+    # Not what a program has put there instead.
+    ours = {name: value for name, value in REPLACED.items() if getattr(scan, name, None) is value}
+    for name, value in ours.items():
+        setattr(scan, name, value.__wrapped__)
+    try:
+        yield
+    finally:
+        for name, value in ours.items():
+            setattr(scan, name, value)
+
+
+# Our functions that are in upstream's `scan` module.
+REPLACED = {}
+
+
 def has_allowlisted(scan, filename: str) -> bool:
     """Whether upstream gets past `is_line_allowlisted` in this file, and so loads its filters."""
     try:
@@ -543,6 +598,7 @@ def replace_scan(scan) -> None:
             if scanner is None:
                 from . import _mixed
                 COUNTS['mixed'] += 1
+                OWED.add('files')
                 yield from _mixed.scan_file(filename, entries, functions, paths, allowlisted)
                 return
             if is_cold(filters, 'file') and scan._is_filtered_out(['filename'], filename=filename):
@@ -570,6 +626,7 @@ def replace_scan(scan) -> None:
         COUNTS['native'] += 1
         if found is None:
             return
+        OWED.add('files')
         if found == 1:
             say(name, logging.WARNING, f'Unable to open file: {filename}')
             return
@@ -621,6 +678,7 @@ def replace_scan(scan) -> None:
             yield from from_line(line)
             return
         COUNTS['native'] += 1
+        OWED.add('lines')
         if reached:
             scan.get_filters()
         else:
@@ -671,10 +729,9 @@ def replace_scan(scan) -> None:
         read_filters(paths)
         return NATIVE.scanner(entries, ())
 
-    scan.scan_file = scan_file
-    scan.scan_line = scan_line
-    scan.scan_diff = scan_diff
-    scan.scan_for_allowlisted_secrets_in_file = scan_for_allowlisted_secrets_in_file
+    for function in (scan_file, scan_line, scan_diff, scan_for_allowlisted_secrets_in_file):
+        REPLACED[function.__name__] = function
+        setattr(scan, function.__name__, function)
 
 
 def replace_collection(collection) -> None:
@@ -715,7 +772,12 @@ def replace_collection(collection) -> None:
             answers = scan_all(scanner, names, num_processors or multiprocessing.cpu_count())
         except Unsure as error:
             give_up(str(error))
-            upstream(self, *filenames, num_processors=num_processors)
+            catch_up()
+            # Such a name raises an error in one process. How far the others get until they are stopped depends on the
+            # time each file takes, and custom code can tell. So that must be upstream's time.
+            raises = any(type(name) is not str or '\0' in name for name in filenames)
+            with upstream_functions() if raises else nullcontext():
+                upstream(self, *filenames, num_processors=num_processors)
             return
         COUNTS['native'] += 1
         rest = []
@@ -732,6 +794,7 @@ def replace_collection(collection) -> None:
         if rest:
             # As upstream does it, for the files that only its code can scan.
             REASONS['file'] += len(rest)
+            catch_up()
             with collection.mp.Pool(
                 processes=min(num_processors or multiprocessing.cpu_count(), len(rest)),
                 initializer=collection.configure_settings_from_baseline,
