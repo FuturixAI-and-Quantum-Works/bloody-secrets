@@ -217,7 +217,8 @@ The port reports each of these. It never passes them off as "no secrets", except
   original's own `requests` and PyYAML aren't supplied. A plugin that inherits a built-in `verify` needs
   neither, unless it calls `super().verify`.
 - **Not reported:** what custom code prints in worker processes. The original loses some of it by chance;
-  the port prints it if the scan succeeds.
+  the port prints it if the scan succeeds. If the scan crashes, the port never does, and the original does in
+  a few cases, depending on the files left to scan: 10 of 9,000 random runs.
 - **Not reported:** if a plugin's `json()` can't be written as JSON, the original empties the baseline
   and the port leaves it alone.
 - **Not reported:** Python's `FutureWarning` text for some user patterns.
