@@ -83,6 +83,10 @@ Each step ends with its cases passing in `tools/parity.py`.
   it needs nothing; a binding that verifies calls `scan_owned` with a layer of its own, or with `Network`.
 - **Verification sends live credentials over TLS**, and Blood's TLS is unaudited. Proposal: use the
   system's `curl` until that changes.
+- **Linux arm64 is built with `BLOOD_CPU=generic`.** Blood's default needs Armv8.2, so it doesn't run on
+  a Raspberry Pi 4 (tried with QEMU's Cortex-A72), and it gains nothing: Django with one worker took a median of 69.6 ms, and 69.5 ms
+  with `generic`, over 180 runs each on a Neoverse V3.
+
 ## Static linking
 
 **The static build becomes the default download, and the glibc build stays as an option** for very large

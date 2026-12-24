@@ -56,6 +56,17 @@ that into runs of both programs: 941 of the 1,039 tests. The other 98 can't be a
 | 8 in `audit` | The iterator and the prompt by themselves. Labelling uses both |
 | `plugins/base_test.py`, `transformers/import_test.py` | They list Python classes |
 
+## Platforms
+
+Everything is compared with the original on the same machine: Linux on x86-64 and arm64, and macOS 15 on arm64,
+always with Python 3.12.3. Linux arm64 has no differences of its own. On macOS:
+
+- **Python starts worker processes afresh**, where Linux copies the main process. So with several files, `-v` says
+  nothing about them, the gibberish model is merged only once, with other scores than on Linux, and files with
+  custom code are loaded again in every worker. The port does the same.
+- **The port always asks git** for the files of a repository, because `src/engine/git_find.blood` knows the rules
+  of git on Linux only.
+
 ## Two references
 
 A plain `pip install detect-secrets` and one with the optional extras behave differently **by
@@ -235,4 +246,5 @@ The port reports each of these. It never passes them off as "no secrets", except
 
 ## Not covered yet
 
-- Windows and macOS
+- Windows
+- Macs with Intel processors: Blood has no toolchain for them

@@ -12,19 +12,26 @@ and `detect-secrets-hook`, so it can take the original's place.
 
 ## Install
 
-For Linux on x86-64, on a processor with AVX2 (most since 2013):
-
 ```sh
-curl -fsSLO https://github.com/FuturixAI-and-Quantum-Works/bloody-secrets/releases/latest/download/bloody-secrets-x86_64-linux.tar.gz
-tar xzf bloody-secrets-x86_64-linux.tar.gz
-sudo install bloody-secrets-x86_64-linux/detect-secrets bloody-secrets-x86_64-linux/detect-secrets-hook /usr/local/bin/
+name=bloody-secrets-x86_64-linux     # or bloody-secrets-aarch64-linux, or bloody-secrets-aarch64-macos
+curl -fsSLO "https://github.com/FuturixAI-and-Quantum-Works/bloody-secrets/releases/latest/download/$name.tar.gz"
+tar xzf "$name.tar.gz"
+sudo install "$name/detect-secrets" "$name/detect-secrets-hook" /usr/local/bin/
 ```
 
-- **After v0.1.0, this download is the static build**, which runs on any Linux. In v0.1.0 it is the glibc build,
-  which needs Ubuntu 22.04, Debian 12 or newer. On older systems and Alpine, take
+| Name | For |
+|---|---|
+| `x86_64-linux` | Linux on Intel and AMD processors with AVX2, most since 2013 |
+| `aarch64-linux` | Linux on 64-bit ARM, from the Raspberry Pi 4 to AWS Graviton |
+| `aarch64-macos` | Macs with Apple silicon, macOS 15 or newer. There is no version for Intel Macs |
+
+- **The Linux downloads are static** and run on any distribution. v0.1.0 has only x86-64, and there this name is the
+  glibc build, which needs Ubuntu 22.04, Debian 12 or newer. On older systems and Alpine, take
   `bloody-secrets-x86_64-linux-static.tar.gz` from that release.
-- **Very large repositories:** releases after v0.1.0 also have the glibc build, as
-  `bloody-secrets-x86_64-linux-glibc.tar.gz`. It scans them faster, but starts more slowly.
+- **Very large repositories:** releases after v0.1.0 also have a glibc build, with `-glibc` added to the name. It
+  scans them faster, but starts more slowly.
+- **macOS blocks a program you downloaded with a browser**, because these aren't notarised by Apple. `curl` avoids
+  that; otherwise run `xattr -d com.apple.quarantine` on both programs.
 - **`gibberish` and `word_list`:** the `bloody-secrets-extras-...` archives behave like the original with both
   extras installed. As there, that changes the results of ordinary scans too.
 
@@ -63,7 +70,7 @@ and on hundreds of thousands of random ones. The command line is complete, but a
 - Most of what the port can't do ends with exit status 70 and a message. A few rare differences are silent. Both
   are listed under [known gaps](docs/PARITY.md#known-gaps).
 - `import detect_secrets` from Python isn't possible yet.
-- Only Linux is tested.
+- Windows isn't supported. Linux on x86-64 and ARM, and macOS on ARM, are compared on every change.
 
 ## Speed
 
@@ -94,7 +101,8 @@ Both builds have become faster since. They were timed together, but not yet agai
 
 ## Develop
 
-You need Ubuntu 24.04 with its Python 3.12, Blood 0.0.19, `clang-19`, `lld-19` and `hyperfine`. Then:
+You need Ubuntu 24.04 with its Python 3.12, Blood 0.0.19, `clang-19`, `lld-19` and `hyperfine`. On a Mac,
+`tools/ci_setup.sh` fetches all that, using Homebrew, and `BLOOD_CC` is `clang`. Then:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=clang-19
@@ -104,7 +112,7 @@ tools/parity.py         # compare with the original
 ```
 
 [AGENTS.md](AGENTS.md) has the rules for changes. To release, set `version` in `package.blood` and push the tag
-`v` plus that version.
+`v` plus that version. Running the release workflow by hand does everything but publish.
 
 | Command | Use |
 |---|---|
@@ -118,7 +126,7 @@ tools/parity.py         # compare with the original
 | `tools/fuzz.py --minutes 10 --seed 7` | Compare random runs of both programs and shrink what differs |
 | `tools/fuzz.py --upstream` | Compare runs made of the inputs of upstream's tests |
 | `tools/bench.py` | Time both programs |
-| `tools/release.sh` | Build, compare and pack a release |
+| `tools/release.sh` | Build, compare and pack a release for this machine |
 
 - [docs/PLAN.md](docs/PLAN.md): performance, module map and order of work
 - [docs/PARITY.md](docs/PARITY.md): what "the same" means, and the traps found so far
