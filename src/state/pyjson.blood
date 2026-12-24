@@ -296,7 +296,8 @@ pub fn dumps_into(value: Value, indent: u64, sort_keys: bool, mut out: std.bytes
     dump(value, indent, sort_keys, 0, mut out)
 }
 
-fn dump(value: Value, indent: u64, sort_keys: bool, pad: u64, mut out: std.bytes.Bytes) {
+/// The same for a value inside another one that starts `pad` spaces in.
+pub fn dump(value: Value, indent: u64, sort_keys: bool, pad: u64, mut out: std.bytes.Bytes) {
     match value {
         .Null => out.push_str("null"),
         .Bool(b) => out.push_str(if b { "true" } else { "false" }),

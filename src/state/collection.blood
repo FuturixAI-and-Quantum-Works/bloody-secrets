@@ -227,6 +227,44 @@ fn results_json(c: Collection, slim: bool) -> detect_secrets.pyjson.Value {
     .Dict(files)
 }
 
+/// `results_json` as text, inside a baseline.
+fn push_results(c: Collection, slim: bool, mut out: std.bytes.Bytes) {
+    out.push_str("{")
+    let first = true
+    for i in file_order(c) {
+        let file = c.files[i]
+        out.push_str(if first { "\n    " } else { ",\n    " })
+        first = false
+        detect_secrets.pyjson.dump_text(file.name, mut out)
+        out.push_str(": [")
+        let start = out.len()
+        for j in secret_order(file.secrets) {
+            if out.len() > start { out.push_str(",") }
+            push_secret(file.secrets[j], slim, mut out)
+        }
+        out.push_str("\n    ]")
+    }
+    out.push_str(if first { "}" } else { "\n  }" })
+}
+
+/// `secret_json` as text.
+fn push_secret(s: detect_secrets.model.Secret, slim: bool, mut out: std.bytes.Bytes) {
+    out.push_str("\n      {\n        \"type\": ")
+    detect_secrets.pyjson.dump_text(s.kind, mut out)
+    out.push_str(",\n        \"filename\": ")
+    detect_secrets.pyjson.dump_text(s.filename, mut out)
+    out.push_str(",\n        \"hashed_secret\": ")
+    detect_secrets.pyjson.dump_text(s.hash, mut out)
+    out.push_str(",\n        \"is_verified\": ")
+    out.push_str(if s.is_verified { "true" } else { "false" })
+    if s.line_number != 0 && !slim {
+        out.push_str(",\n        \"line_number\": ")
+        out.push_u64(s.line_number)
+    }
+    if s.is_secret is .Some(b) { out.push_str(if b { ",\n        \"is_secret\": true" } else { ",\n        \"is_secret\": false" }) }
+    out.push_str("\n      }")
+}
+
 fn secret_json(s: detect_secrets.model.Secret, slim: bool) -> detect_secrets.pyjson.Value {
     let pairs: Vec<detect_secrets.pyjson.Pair> = Vec.with_capacity(6)
     pairs.push(text_pair("type", s.kind))

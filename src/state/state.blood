@@ -159,18 +159,56 @@ pub fn format(
     secrets: Collection, settings: detect_secrets.model.Settings, generated_at: Option<str>,
 ) -> detect_secrets.pyjson.Value {
     let slim = generated_at.is_none()
-    if slim {
-        for f in secrets.files {
-            for s in f.secrets { assert s.line_number != 0 }
-        }
+    if slim { check_lines(secrets) }
+    let out = head(settings)
+    out.push(detect_secrets.pyjson.Pair { key: "results", value: results_json(secrets, slim) })
+    if generated_at is .Some(at) { out.push(text_pair("generated_at", at)) }
+    .Dict(out)
+}
+
+/// `to_file(format(secrets, settings, generated_at))`, without a tree of all the secrets. With very many,
+/// making and freeing one took longer than the scan.
+pub fn saved(secrets: Collection, settings: detect_secrets.model.Settings, generated_at: Option<str>) -> str {
+    let slim = generated_at.is_none()
+    if slim { check_lines(secrets) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    for p in head(settings) {
+        push_key(p.key, mut out)
+        detect_secrets.pyjson.dump(p.value, 2, false, 2, mut out)
+        out.push_str(",")
     }
+    push_key("results", mut out)
+    push_results(secrets, slim, mut out)
+    if generated_at is .Some(at) {
+        out.push_str(",")
+        push_key("generated_at", mut out)
+        detect_secrets.pyjson.dump_text(at, mut out)
+    }
+    out.push_str("\n}\n")
+    // `json.dumps` writes ASCII only.
+    try { out.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
+fn push_key(key: str, mut out: std.bytes.Bytes) {
+    out.push_str("\n  ")
+    detect_secrets.pyjson.dump_text(key, mut out)
+    out.push_str(": ")
+}
+
+fn check_lines(secrets: Collection) {
+    for f in secrets.files {
+        for s in f.secrets { assert s.line_number != 0 }
+    }
+}
+
+/// What a baseline has before its `results`.
+fn head(settings: detect_secrets.model.Settings) -> Vec<detect_secrets.pyjson.Pair> {
     let out: Vec<detect_secrets.pyjson.Pair> = [text_pair("version", detect_secrets.VERSION)]
     if settings_json(settings) is .Dict(pairs) {
         for p in pairs { out.push(p.clone()) }
     }
-    out.push(detect_secrets.pyjson.Pair { key: "results", value: results_json(secrets, slim) })
-    if generated_at is .Some(at) { out.push(text_pair("generated_at", at)) }
-    .Dict(out)
+    out
 }
 
 /// What the hook saves over a baseline whose version isn't the current one: `old_text` with new
