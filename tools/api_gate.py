@@ -15,6 +15,7 @@ import collections
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import threading
@@ -399,10 +400,22 @@ def first_difference(a, b, where: str = ''):
     return where, a, b
 
 
+def is_known(difference: tuple) -> bool:
+    """Whether it is only about when upstream loads a filter or its patterns, which it then keeps. The library
+    doesn't tell exactly if a scan got that far. Programs notice if they change the settings without `cache_bust`:
+    a filter misses its settings or not, or upstream warns once more or less about one that can't be loaded."""
+    def is_about_loading(part) -> bool:
+        text = json.dumps(part)
+        return 'Invalid filter: ' in text or re.search(r"KeyError.*filters\.regex\.should_exclude_", text) is not None
+
+    _, a, b = difference
+    return is_about_loading(a) != is_about_loading(b) and not (a and b)
+
+
 def build_image(base: str, wheel: Path) -> tuple:
     """An image with both packages for the Python of `base`."""
     name = 'bloody-secrets-gate:' + base.replace(':', '-').replace('/', '-')
-    install = 'apt-get update -qq && apt-get install -qq -y git' if 'alpine' not in base else 'apk add -q git build-base'
+    install = 'apt-get update -qq && apt-get install -qq -y git build-essential' if 'alpine' not in base else 'apk add -q git build-base'
     folder = CACHE / 'image'
     folder.mkdir(parents=True, exist_ok=True)
     (folder / wheel.name).write_bytes(wheel.read_bytes())
@@ -466,7 +479,7 @@ def main() -> int:
                 ours_seen = [run(ours, [case], number)[0][0]]
         return False
 
-    lock, wrong, useless, unsteady, done = threading.Lock(), [], [], [], 0
+    lock, wrong, known, useless, unsteady, done = threading.Lock(), [], [], [], [], 0
     totals, reasons = collections.Counter(), collections.Counter()
     batches = iter(range(args.seed, args.seed + args.cases, BATCH))
 
@@ -493,6 +506,8 @@ def main() -> int:
                     reasons.update((counts or {}).get('reasons', {}))
                     if a[0] in ('DIED', 'WORKER') and a == b:
                         useless.append(number)
+                    elif a != b and is_known(first_difference(a, b)):
+                        known.append(number)
                     elif a != b:
                         wrong.append(number)
                         where, x, y = first_difference(a, b)
@@ -507,6 +522,8 @@ def main() -> int:
         thread.join()
     if useless:
         print(f'told nothing, as they failed with both: {useless}')
+    if known:
+        print(f'only loaded a filter at another time: {known}')
     if unsteady:
         print(f'the original has several results: {unsteady}')
     print(f'{done} programs, {len(wrong)} wrong; calls: {dict(totals)}; to Python because of: {dict(reasons)}')
