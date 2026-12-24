@@ -1,0 +1,152 @@
+"""Puts our functions into `detect_secrets`, and notices when anyone else changes it.
+
+`detect_secrets/__init__.py` calls `install` before it imports anything else. From then on, every module of the
+package is noted down right after it has run, before any other code can get at it.
+"""
+import builtins
+import hashlib
+import io
+import os
+import re
+import sys
+from enum import Enum
+from importlib.machinery import BYTECODE_SUFFIXES
+from importlib.machinery import FileFinder
+from importlib.machinery import SOURCE_SUFFIXES
+from importlib.machinery import SourceFileLoader
+from importlib.machinery import SourcelessFileLoader
+from itertools import chain
+from types import ModuleType
+
+PACKAGE = 'detect_secrets'
+FOLDERS = (
+    '', 'core', 'core/plugins', 'core/upgrades', 'core/usage', 'plugins', 'filters', 'filters/gibberish', 'transformers',
+    'util', 'audit',
+)
+# What a scan runs through. Changes elsewhere don't matter to it.
+WATCHED = re.compile(
+    r'detect_secrets\.(settings|plugins|filters|transformers'
+    r'|core|core\.(scan|secrets_collection|log|potential_secret|plugins)'
+    r'|util|util\.(inject|code_snippet|path|filetype|importlib)'
+    r'|plugins\..*|filters\..*|transformers\..*|core\.plugins\..*)',
+)
+# Imported by modules that a scan runs through, but not used by one.
+UNUSED = {'colorize'}
+# Names that Python itself adds to a module or a class after it has run.
+OWN_NAMES = {
+    '__warningregistry__', '__annotations__', '__annotations_cache__', '__annotate_func__', '__annotate__',
+    '__abstractmethods__', '_abc_impl', '__slotnames__',
+}
+
+
+def outside() -> tuple:
+    """Functions of the standard library that people replace, for example to fake files."""
+    path = os.path
+    return (
+        builtins.open, io.open, os.stat, os.getcwd, path.isfile, path.join, path.splitext, path.basename, path.relpath,
+        hashlib.sha1, re.compile,
+    )
+
+
+class Watch:
+    """Tells whether the watched modules are still as upstream wrote them."""
+
+    def __init__(self) -> None:
+        self.modules = {}
+        # Every watched module and class, with a copy of its names.
+        self.owners = []
+        # Lists, sets and dictionaries among the values, with copies.
+        self.containers = []
+        self.views = []
+        self.values = ()
+        self.outside = outside()
+        self.spoiled = ''
+
+    def add(self, module: ModuleType) -> None:
+        name = module.__name__
+        if not WATCHED.fullmatch(name):
+            return
+        if name in self.modules:
+            self.spoiled = f'{name} was loaded twice'
+            return
+        self.modules[name] = module
+        self.note(module)
+        for value in list(vars(module).values()):
+            # Nobody replaces the members of an enumeration.
+            if isinstance(value, type) and value.__module__ == name and not issubclass(value, Enum):
+                self.note(value)
+        self.values = tuple(chain.from_iterable(self.views))
+
+    def note(self, owner) -> None:
+        names = dict(vars(owner))
+        self.owners.append((owner, names))
+        self.views.append(vars(owner).values())
+        for name, value in names.items():
+            # `__builtins__` is one, too.
+            if not name.startswith('__') and type(value) in (list, set, dict):
+                self.containers.append((value, value.copy()))
+
+    def is_clean(self) -> bool:
+        if self.spoiled or outside() != self.outside:
+            return False
+        try:
+            if tuple(chain.from_iterable(self.views)) != self.values and not self.look_closely():
+                return False
+        except Exception:
+            # Another thread is changing something, or a replacement can't be compared.
+            return False
+        for value, copy in self.containers:
+            if value != copy:
+                return False
+        return True
+
+    def look_closely(self) -> bool:
+        """Accepts changes that upstream's code can't notice."""
+        for owner, names in self.owners:
+            now = dict(vars(owner))
+            for name, value in names.items():
+                if name in now and now[name] is value or name in OWN_NAMES or name in UNUSED:
+                    continue
+                return False
+            for name in now.keys() - names.keys() - OWN_NAMES:
+                # A new global matters only if it hides a built-in function, a new attribute always might.
+                if not isinstance(owner, ModuleType) or hasattr(builtins, name):
+                    return False
+        # What there is besides `owners` may change again, and is then looked at again.
+        self.values = tuple(chain.from_iterable(self.views))
+        return True
+
+
+WATCH = Watch()
+
+
+class Loader(SourceFileLoader):
+    def exec_module(self, module) -> None:
+        super().exec_module(module)
+        loaded(module)
+
+
+class SourcelessLoader(SourcelessFileLoader):
+    def exec_module(self, module) -> None:
+        super().exec_module(module)
+        loaded(module)
+
+
+def loaded(module: ModuleType) -> None:
+    from . import _scan
+    replace = _scan.REPLACE.get(module.__name__)
+    if replace and module.__name__ not in WATCH.modules:
+        replace(module)
+    WATCH.add(module)
+
+
+def install(roots: list) -> None:
+    """`roots` is the `__path__` of `detect_secrets`."""
+    if os.environ.get('BLOODY_SECRETS_PYTHON'):
+        return
+    for root in roots:
+        for folder in FOLDERS:
+            path = os.path.join(root, *folder.split('/')) if folder else root
+            sys.path_importer_cache[path] = FileFinder(
+                path, (Loader, SOURCE_SUFFIXES), (SourcelessLoader, BYTECODE_SUFFIXES),
+            )
