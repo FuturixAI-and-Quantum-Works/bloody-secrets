@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Time both Linux builds of the port against the Python reference. Use `-k TEXT` to pick scenarios.
+"""Time the port against the Python reference: both builds on Linux, the only one on a Mac. Use `-k TEXT` to pick scenarios.
 
 The static build needs `musl-dev`. Times are medians, except that Python scans Django only once.
 
@@ -9,6 +9,7 @@ answer is not a result. Reference times are cached in .cache/bench.json; `--fres
 import argparse
 import json
 import os
+import platform
 import subprocess
 import sys
 from pathlib import Path
@@ -23,11 +24,14 @@ from parity import reference
 from refenv import build
 from refenv import CACHE
 from refenv import check_reference
+from refenv import MAC
 from refenv import reference_bin
 
 PROFILE = 'plain'
 # The value of `DS_TARGET` for each build, as in `tools/release.sh`.
-TARGETS = {'static': 'x86_64-unknown-linux-musl', 'glibc': ''}
+TARGETS = {'macos': ''} if MAC else {'static': f'{platform.machine()}-unknown-linux-musl', 'glibc': ''}
+if platform.machine() == 'aarch64':
+    os.environ.setdefault('BLOOD_CPU', 'generic')
 BY_NAME = {case.name: case for case in CASES}
 SCENARIOS = {
     'startup': BY_NAME['cli/version'],
@@ -49,7 +53,9 @@ def measure(case: Case, program: Path, runs: int, warmup: int = 3) -> float:
         cwd=tree, env=environment(0), check=True, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    return json.loads(report.read_text())['results'][0]['median']
+    result = json.loads(report.read_text())['results'][0]
+    # hyperfine 2 has another format.
+    return result['median'] if 'median' in result else result['summary']['time_wall_clock']['median']
 
 
 def show(seconds: float) -> str:
