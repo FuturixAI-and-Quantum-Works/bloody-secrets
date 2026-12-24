@@ -3,6 +3,7 @@ import ctypes
 import os
 import platform
 import sys
+import threading
 
 from . import NativeError
 from ._scan import Unsure
@@ -15,6 +16,40 @@ SIZE = 1 << 16
 ALLOWLISTED = 1
 # What the library uses on x86-64 (`x86-64-v3`), as Linux calls it. Processors have all of it since about 2013.
 CPU_NEEDS = {'avx2', 'bmi1', 'bmi2', 'f16c', 'fma', 'abm', 'movbe'}
+
+
+# Nested YAML makes the library use up to 192 KB, and running out of stack would end the whole program.
+STACK = 512 << 10
+THREAD = threading.local()
+
+
+def has_stack() -> bool:
+    """Whether this thread has enough stack for the library. Programs can make threads with only 32 KB."""
+    try:
+        return THREAD.has_stack
+    except AttributeError:
+        THREAD.has_stack = found = stack_size() >= STACK
+        return found
+
+
+def stack_size() -> int:
+    if threading.current_thread() is threading.main_thread():
+        import resource
+        limit, _ = resource.getrlimit(resource.RLIMIT_STACK)
+        return STACK if limit == resource.RLIM_INFINITY else limit
+    libc = ctypes.CDLL(None)
+    libc.pthread_self.restype = ctypes.c_void_p
+    this = ctypes.c_void_p(libc.pthread_self())
+    if sys.platform == 'darwin':
+        libc.pthread_get_stacksize_np.restype = ctypes.c_size_t
+        return libc.pthread_get_stacksize_np(this)
+    # Larger than `pthread_attr_t` anywhere.
+    attributes, start, size = ctypes.create_string_buffer(256), ctypes.c_void_p(), ctypes.c_size_t()
+    if libc.pthread_getattr_np(this, attributes):
+        return 0
+    libc.pthread_attr_getstack(attributes, ctypes.byref(start), ctypes.byref(size))
+    libc.pthread_attr_destroy(attributes)
+    return size.value
 
 
 class Refused(Unsure):

@@ -110,12 +110,14 @@ class Native:
 
         :raises: Unsure
         """
+        from . import _native
+        if not _native.has_stack():
+            raise Unsure('small stack')
         key = plugins, filters, get_digits()
         try:
             found = self.scanners[key]
         except KeyError:
             library = self.load()
-            from . import _native
             config = {'plugins': [[name, dict(options)] for name, options in plugins], 'filters': []}
             for path, options in filters:
                 options = dict(options)
@@ -704,6 +706,9 @@ def scan_all(scanner, names: list, most: int) -> list:
     answers, errors = {}, []
 
     def work() -> None:
+        # The program decides how much stack new threads get. This one is known to have enough.
+        if not _native.has_stack():
+            return
         try:
             session = scanner.take()
             while not errors:
