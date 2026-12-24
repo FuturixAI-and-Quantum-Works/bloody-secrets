@@ -6,7 +6,8 @@ The static build needs `musl-dev`. Times are medians, except that Python scans D
 A speedup is printed only for scenarios whose output matches the reference: a fast wrong
 answer is not a result. Reference times are cached in .cache/bench.json; `--fresh` redoes them.
 
-`--api PYTHON` times `import detect_secrets` instead, where PYTHON has our wheel installed. Both packages take turns.
+`--api PYTHON` times `import detect_secrets` instead, where PYTHON has our wheel installed: one from CI, which builds
+it with an empty store, too. Both packages take turns.
 """
 import argparse
 import json
