@@ -2,8 +2,8 @@
 """Builds the Python package for the machine it runs on: `tools/wheel.py [--musl] [--out dist]`.
 
 The wheel holds upstream's own Python code at the pinned commit, our package `bloody_secrets`, the scanner as a
-library, and the native commands. It fits every Python from 3.8 on. Needs `tools/setup.sh`, and for `--musl`,
-Debian's `musl-dev`.
+library, and the native commands. It fits every Python from 3.8 on. Needs `tools/setup.sh`, and on Linux Debian's
+`musl-dev`: the commands are static there, so that one build of them runs with any C library.
 """
 import argparse
 import base64
@@ -16,10 +16,12 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import urllib.request
 import zipfile
 from pathlib import Path
 
 from refenv import BLOOD
+from refenv import CACHE
 from refenv import REF
 from refenv import REF_SHA
 from refenv import ROOT
@@ -29,11 +31,19 @@ CC = os.environ.get('BLOOD_CC', 'clang' if sys.platform == 'darwin' else 'clang-
 CPU = {'arm64': 'aarch64'}.get(platform.machine(), platform.machine())
 GLIBC = (2, 17)
 MACOS = '11.0'
-WRAPPED = (
-    'dlsym', 'pthread_attr_setguardsize', 'pthread_attr_setstacksize', 'pthread_create', 'pthread_detach',
-    'pthread_getspecific', 'pthread_join', 'pthread_key_create', 'pthread_setspecific', 'fstat', 'lstat', 'stat',
-    'fstatat', 'posix_spawn_file_actions_addchdir_np', '__libc_start_main',
-)
+# Linking with an old glibc is what makes the library run on old systems. Debian 10 has 2.28, and in a library that
+# uses no newer function than ours, that asks for no more than 2.17.
+DEBIAN = 'https://archive.debian.org/debian/pool/main/g/glibc'
+PACKAGES = {
+    'x86_64': {
+        'libc6_2.28-10+deb10u1_amd64.deb': '0ee0f0bfcd7b59ffda1dbc76ef58fa79512913204f2a336206467bfbf45bc69f',
+        'libc6-dev_2.28-10+deb10u1_amd64.deb': '76b8413920d91a9a4289f99839933d0d30095e0ec12b05bb4f1a7f27e5ef4a55',
+    },
+    'aarch64': {
+        'libc6_2.28-10+deb10u1_arm64.deb': '09f5e92b1527cdc06b757499bb4d97ddf1b064fc3d163f978e5de18b131cd330',
+        'libc6-dev_2.28-10+deb10u1_arm64.deb': '04097716018288cef8b82339faa1a9847838b89f39574b5b169f4657da8bf269',
+    },
+}
 PROGRAMS = {'detect-secrets': 'detect_secrets.installed.main', 'detect-secrets-hook': 'detect_secrets.installed_hook.main'}
 EXPORTS = '{ global: bloody_*; blood_last_trap_code; blood_last_trap_msg; local: *; };\n'
 # Runs before anything else of the package. Apache 2.0 wants the change to be marked.
@@ -56,32 +66,76 @@ def build(entry: str, out: Path, cpu: str, *options, **env) -> None:
     run(BLOOD, 'build', entry, '-o', out, *options, env=env)
 
 
-def make_linker(name: str, *flags: str) -> str:
-    """A compiler that adds `tools/glibc_shim.c` when it links."""
-    shim = WORK / f'{name}.o'
-    run(CC, '-O2', '-fPIC', '-Wall', '-Werror', *flags, '-c', ROOT / 'tools/glibc_shim.c', '-o', shim)
-    extra = [
-        str(shim), *(f'-Wl,--wrap={f}' for f in WRAPPED),
-        # Before 2.34, these held the functions. Later versions have them as empty files.
-        '-Wl,--push-state,--no-as-needed', '-l:libpthread.so.0', '-l:libdl.so.2', '-Wl,--pop-state',
+def fetch_glibc() -> Path:
+    """The folder with the old glibc. Nothing in it is installed or run."""
+    root = CACHE / f'glibc-2.28-{CPU}'
+    if root.exists():
+        return root
+    fresh = CACHE / f'glibc-{os.getpid()}'
+    for name, expected in PACKAGES[CPU].items():
+        with urllib.request.urlopen(f'{DEBIAN}/{name}', timeout=60) as reply:
+            package = reply.read()
+        if hashlib.sha256(package).hexdigest() != expected:
+            sys.exit(f'{name} is not the file that tools/wheel.py expects')
+        unpack(package, fresh)
+    fresh.rename(root)
+    return root
+
+
+def unpack(package: bytes, root: Path) -> None:
+    """Unpacks the libraries of a Debian package: an `ar` archive with a tar file."""
+    at = 8
+    while not package[at:].startswith(b'data.tar'):
+        size = int(package[at + 48:at + 58])
+        at += 60 + size + size % 2
+    data = io.BytesIO(package[at + 60:at + 60 + int(package[at + 48:at + 58])])
+    with tarfile.open(fileobj=data) as tar:
+        for member in tar:
+            path = root / member.name
+            if f'/{CPU}-linux-gnu/' not in member.name or path.suffix not in ('.o', '.a') and '.so' not in path.name:
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if member.issym():
+                # Absolute links would lead to this system's libraries.
+                target = member.linkname
+                path.symlink_to(os.path.relpath(root / target[1:], path.parent) if target[0] == '/' else target)
+            elif member.isfile():
+                path.write_bytes(tar.extractfile(member).read())
+
+
+def make_linker(root: Path) -> str:
+    """A linker that takes the C library from `root`. It may only add flags: we ship nothing written in C."""
+    gcc = subprocess.run([CC, '--print-libgcc-file-name'], check=True, capture_output=True, text=True).stdout
+    flags = [
+        f'--sysroot={root}', f'--gcc-install-dir={Path(gcc).parent}', '-static-libgcc',
+        # Parts of the C library itself since 2.34.
+        '-Wl,--push-state,--as-needed', '-lpthread', '-ldl', '-Wl,--pop-state',
     ]
-    path = WORK / f'{name}.sh'
-    quoted = ' '.join(f"'{part}'" for part in extra)
+    path = WORK / 'linker.sh'
+    quoted = ' '.join(f"'{flag}'" for flag in flags)
     path.write_text(f'#!/bin/sh\ncase " $* " in\n*" -c "*|*" --version "*) exec {CC} "$@" ;;\nesac\nexec {CC} "$@" {quoted}\n')
     path.chmod(0o755)
     return str(path)
 
 
-def build_glibc(out: Path) -> str:
-    # The library runs in other people's processes, so bloody_secrets checks the CPU before it loads it. The
-    # programs are for any CPU since 2009, which costs them little.
-    fast, plain = ('x86-64-v3', 'x86-64-v2') if CPU == 'x86_64' else ('generic', 'generic')
-    build('detect_secrets.api', out / 'libbloody.so', fast, '--emit', 'cdylib', BLOOD_CC=make_linker('library'))
-    linker = make_linker('program', '-DPROGRAM')
+def build_programs(out: Path) -> None:
+    """The commands. They are for any CPU since 2009, which costs them little."""
     for name, entry in PROGRAMS.items():
-        build(entry, out / name, plain, BLOOD_CC=linker)
-    for file in out.iterdir():
-        check_glibc(file)
+        build(entry, out / name, 'x86-64-v2' if CPU == 'x86_64' else 'generic', '--target', f'{CPU}-unknown-linux-musl')
+        headers = subprocess.run(['readelf', '-lW', str(out / name)], check=True, capture_output=True, text=True).stdout
+        if 'INTERP' in headers or 'LOAD' not in headers:
+            sys.exit(f'{name} is not static')
+
+
+# The library runs in other people's processes, so bloody_secrets checks the CPU before it loads it.
+FAST = 'x86-64-v3' if CPU == 'x86_64' else 'generic'
+
+
+def build_glibc(out: Path) -> str:
+    library = out / 'libbloody.so'
+    build('detect_secrets.api', library, FAST, '--emit', 'cdylib', BLOOD_CC=make_linker(fetch_glibc()))
+    check_glibc(library)
+    build_programs(out)
     return f'manylinux_{GLIBC[0]}_{GLIBC[1]}_{CPU}.manylinux2014_{CPU}'
 
 
@@ -89,16 +143,15 @@ def check_glibc(file: Path) -> None:
     text = subprocess.run(['objdump', '-T', str(file)], check=True, capture_output=True, text=True).stdout
     for line in text.splitlines():
         found = re.search(r'GLIBC_(\d+)\.(\d+)', line)
-        if found and (int(found[1]), int(found[2])) > GLIBC:
+        if 'GLIBC_PRIVATE' in line or found and (int(found[1]), int(found[2])) > GLIBC:
             sys.exit(f'{file.name} needs a newer glibc: {line}')
 
 
 def build_musl(out: Path) -> str:
-    fast, plain = ('x86-64-v3', 'x86-64-v2') if CPU == 'x86_64' else ('generic', 'generic')
     target = f'{CPU}-unknown-linux-musl'
     # Blood can't make a shared library for musl, but everything that belongs into one.
     archive = WORK / 'libbloody.a'
-    build('detect_secrets.api', archive, fast, '--emit', 'staticlib', '--target', target)
+    build('detect_secrets.api', archive, FAST, '--emit', 'staticlib', '--target', target)
     exports = WORK / 'exports'
     exports.write_text(EXPORTS)
     musl = Path(f'/usr/lib/{CPU}-linux-musl')
@@ -111,8 +164,7 @@ def build_musl(out: Path) -> str:
         '-Wl,--gc-sections,--build-id=none,-z,relro,-z,now,-z,noexecstack,--no-undefined,-s,-soname,libbloody.so',
         f'-Wl,--version-script={exports}',
     )
-    for name, entry in PROGRAMS.items():
-        build(entry, out / name, plain, '--target', target)
+    build_programs(out)
     return f'musllinux_1_2_{CPU}'
 
 

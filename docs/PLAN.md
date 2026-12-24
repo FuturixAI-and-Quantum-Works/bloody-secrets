@@ -239,7 +239,11 @@ What made it slow, in milliseconds on Django. Each cause was measured by replaci
 - **`_scan.py`** decides who scans: the library alone, the library with upstream's code for custom plugins, filters
   and verification (`_mixed.py`), or only upstream's code.
 - **`src/installed.blood`** is the wheel's command. It looks beside itself for the extras that are installed.
-- **glibc 2.17** is enough, thanks to `tools/glibc_shim.c`.
+- **The library needs glibc 2.17** or newer. `tools/wheel.py` links it with the glibc of Debian 10, which it downloads
+  and checks by its hash. Such a library asks for nothing newer than 2.16 on x86-64, although Debian 10 has 2.28.
+  Linked with Ubuntu 24.04's, it would need 2.34.
+- **The wheel's commands are static** and need no glibc, so both Linux wheels hold the same ones.
+- **Nothing shipped is written in C.** `tools/no_c_gate.py` checks that the repository holds none.
 - **The library needs AVX2,** because building it without costs 18%. The wheel's commands don't need it.
 - **No source distribution.** `pip` would try to build it wherever no wheel fits, and needs the Blood compiler
   for that. A clear "no matching distribution" is better.
