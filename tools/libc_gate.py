@@ -29,7 +29,7 @@ LOG_CALLERS = {
     'src/filters/gibberish.blood',
 }
 LOG_CALL = r'if std\.os\.macos\(\) \{ (?:return )?detect_secrets\.maclog\.MathSys\.log\(x\) \}'
-LOG_ROOTS = r'src/(main|extras|pre_commit_hook|extras_hook|\w+_probe)\.blood|src/.*_tests\.blood'
+LOG_ROOTS = r'src/(main|extras|pre_commit_hook|extras_hook|installed|installed_hook|\w+_probe)\.blood|src/.*_tests\.blood'
 # The one file whose exports the Python package calls. Like a program, it says which `log` scanning gets.
 LOG_EXPORTS = 'src/api/api.blood'
 # What the Python package calls. It may export functions under this prefix, and still call none of C's.

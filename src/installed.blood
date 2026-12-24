@@ -11,14 +11,14 @@ pub fn main() -> u8
 needs {
     std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Tty,
 } fails { std.sys.IoError } {
-    provide { std.tasks.PoolTasks } { start(.Main)? }
+    provide { std.tasks.PoolTasks, detect_secrets.maclog.MathSys } { start(.Main)? }
 }
 
 /// Runs `program` as it behaves in this program's Python.
 pub fn start(program: detect_secrets.cli.Parser) -> u8
 needs {
     std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Tty,
-    std.tasks.Tasks,
+    std.tasks.Tasks, detect_secrets.maclog.MathSys,
 } fails { std.sys.IoError } {
     let .Some(home) = find_home() else { return detect_secrets.start(program, .Plain)? }
     let profile = profile_of(home)
