@@ -28,6 +28,7 @@ from refenv import build
 from refenv import BUILD
 from refenv import CACHE
 from refenv import check_reference
+from refenv import PATH
 from refenv import REF
 from refenv import REF_SHA
 from refenv import reference_bin
@@ -58,7 +59,7 @@ BLOCKED = 'http://127.0.0.1:9'
 
 def environment(seed: int) -> dict:
     return {
-        'PATH': '/usr/bin:/bin', 'HOME': str(CACHE / 'home'), 'LANG': 'C.UTF-8',
+        'PATH': PATH, 'HOME': str(CACHE / 'home'), 'LANG': 'C.UTF-8',
         'TERM': 'xterm', 'COLUMNS': '80', 'PYTHONHASHSEED': str(seed),
         'HTTP_PROXY': BLOCKED, 'HTTPS_PROXY': BLOCKED,
         'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CEILING_DIRECTORIES': str(CACHE),

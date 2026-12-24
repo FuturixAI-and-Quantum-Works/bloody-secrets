@@ -43,6 +43,7 @@ from parity import environment
 from refenv import BLOOD
 from refenv import CACHE
 from refenv import check_reference
+from refenv import LINKER
 from refenv import REF
 from refenv import reference_bin
 from refenv import ROOT
@@ -86,7 +87,7 @@ def build(detectors: str) -> Path:
             subprocess.run(['tar', '-x'], cwd=top, input=tar, check=True)
         out = top / 'probe'
     subprocess.run([str(BLOOD), 'build', 'detect_secrets.audit_probe.main', '-o', str(out)], cwd=top,
-                   env={'BLOOD_CC': 'clang-19', **os.environ}, check=True, stdout=subprocess.DEVNULL)
+                   env={'BLOOD_CC': LINKER, **os.environ}, check=True, stdout=subprocess.DEVNULL)
     return out
 
 

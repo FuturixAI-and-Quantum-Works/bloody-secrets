@@ -51,7 +51,11 @@ from refenv import BUILD
 from refenv import build
 from refenv import CACHE
 from refenv import check_reference
+from refenv import in_group
+from refenv import MAC
+from refenv import PATH
 from refenv import ROOT
+from refenv import SYSTEM_PYTHON
 from verify_server import make_certificates
 from verify_server import Reply
 from verify_server import Server
@@ -445,7 +449,7 @@ def netrc(rng, folder: Path) -> str:
 def environment(rng, folder: Path, port: int) -> dict:
     ours = f'http://127.0.0.1:{port}'
     env = {
-        'PATH': '/usr/bin:/bin', 'HOME': str(folder / 'home'), 'LANG': 'C.UTF-8', 'HTTP_PROXY': ours, 'HTTPS_PROXY': ours,
+        'PATH': PATH, 'HOME': str(folder / 'home'), 'LANG': 'C.UTF-8', 'HTTP_PROXY': ours, 'HTTPS_PROXY': ours,
         'REQUESTS_CA_BUNDLE': str(CERTIFICATES / 'ca.pem'),
     }
     (folder / 'home').mkdir()
@@ -566,7 +570,7 @@ def add_custom(job: dict, folder: Path, always: bool) -> None:
     job['custom'] = True
     # Without third-party packages, so the port can't lean on any.
     python = folder / 'python'
-    python.write_text('#!/bin/sh\nexec /usr/bin/python3 -S "$@"\n')
+    python.write_text(f'#!/bin/sh\nexec {SYSTEM_PYTHON} -S "$@"\n')
     python.chmod(0o755)
     job['env']['DETECT_SECRETS_PYTHON'] = str(python)
     # Python runs on both sides, so both can have the same order in their sets.
@@ -913,12 +917,12 @@ def check_orphans() -> list:
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                 silent_server.settimeout(20)
                 held = [silent_server.accept()[0]]
-                before = marked(f'orphan-{port}')
+                before = marked(f'orphan-{port}', run.pid)
                 # Only the program itself, as `kill` does; a terminal would tell the children too.
                 run.send_signal(how)
                 run.wait(10)
                 for _ in range(100):
-                    left = marked(f'orphan-{port}')
+                    left = marked(f'orphan-{port}', run.pid)
                     if not left:
                         break
                     time.sleep(0.05)
@@ -932,8 +936,10 @@ def check_orphans() -> list:
         shutil.rmtree(folder)
 
 
-def marked(mark: str) -> list:
-    """The command names of processes with `MARK=mark` in their environment."""
+def marked(mark: str, group: int) -> list:
+    """The command names of processes with `MARK=mark` in their environment, or in `group` on a Mac."""
+    if MAC:
+        return [name for _, name in in_group(group)]
     out = []
     for each in Path('/proc').iterdir():
         try:

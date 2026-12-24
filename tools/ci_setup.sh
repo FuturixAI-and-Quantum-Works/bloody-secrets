@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# tools/ci_setup.sh: installs what this machine needs to build and compare the port. For CI, on Ubuntu
+# 24.04 or a Mac. On a Mac it also collects the programs that the gates use into `.cache/bin`.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+blood="$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)"
+downloads="$(mktemp -d)"
+
+if [ "$(uname)" = Darwin ]; then
+    export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+    brew install -q hyperfine gnu-sed
+    # Messages differ between 3.12 releases, and Homebrew only has the last one.
+    python="$HOME/.cache/bloody-secrets/python-3.12.3"
+    if [ ! -x "$python/bin/python3" ]; then
+        curl -fsSL --proto '=https' -o "$downloads/python.tar.gz" \
+            https://github.com/astral-sh/python-build-standalone/releases/download/20240415/cpython-3.12.3%2B20240415-aarch64-apple-darwin-install_only.tar.gz
+        echo "ccc40e5af329ef2af81350db2a88bbd6c17b56676e82d62048c15d548401519e  $downloads/python.tar.gz" | shasum -a 256 -c -
+        mkdir -p "$python"
+        tar -xzf "$downloads/python.tar.gz" -C "$python" --strip-components=1
+    fi
+    mkdir -p .cache/bin
+    ln -sf "$python/bin/python3" .cache/bin/python3
+    ln -sf "$(brew --prefix)/bin/gsed" .cache/bin/sed
+    if [ -n "${GITHUB_PATH:-}" ]; then echo "$PWD/.cache/bin" >> "$GITHUB_PATH"; fi
+else
+    sudo apt-get update -qq
+    sudo apt-get install -y -qq clang-19 lld-19 hyperfine musl-dev python3.12 python3-venv
+fi
+
+curl -fsSL --proto '=https' -o "$downloads/install.sh" \
+    "https://raw.githubusercontent.com/anomalyco/blood/v$blood/tools/install/install.sh"
+sh "$downloads/install.sh" --version "$blood"
+if [ -n "${GITHUB_PATH:-}" ]; then echo "$HOME/.blood/bin" >> "$GITHUB_PATH"; fi
+rm -r "$downloads"

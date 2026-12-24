@@ -22,6 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from refenv import build  # noqa: E402
+from refenv import PATH  # noqa: E402
 from refenv import ROOT  # noqa: E402
 
 NOT_PORTED = 70
@@ -341,7 +342,7 @@ def main() -> int:
         folder = base / 'tree'
         folder.mkdir()
         fixture(folder)
-        env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': temporary, 'PYTHONDONTWRITEBYTECODE': '1'}
+        env = {'PATH': PATH, 'LANG': 'C.UTF-8', 'HOME': temporary, 'PYTHONDONTWRITEBYTECODE': '1'}
         want = [None] * len(cases)
         running = []
         for profile in PROFILES:

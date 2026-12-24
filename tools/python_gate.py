@@ -25,8 +25,11 @@ import time
 from pathlib import Path
 
 import parity
+from refenv import in_group
+from refenv import MAC
 from refenv import REF
 from refenv import ROOT
+from refenv import SYSTEM_PYTHON
 
 SAMPLES = ROOT / 'tools/python_samples'
 AWS = 'AKIA' + 'IOSFODNN7EXAMPLE'
@@ -124,7 +127,7 @@ def prepare(place: Path, generated: dict) -> None:
     for name, text in generated.items():
         (place / 'samples' / name).write_text(text)
     # Without third-party packages, so the port can't lean on any.
-    (place / 'python').write_text('#!/bin/sh\nexec /usr/bin/python3 -S "$@"\n')
+    (place / 'python').write_text(f'#!/bin/sh\nexec {SYSTEM_PYTHON} -S "$@"\n')
     (place / 'python').chmod(0o755)
     for name, data in files().items():
         path = place / 'tree' / name
@@ -231,6 +234,9 @@ class Ending(BasePlugin):
 
 def left(session: int) -> list:
     """The processes of a session."""
+    if MAC:
+        # There, `ps` doesn't tell sessions. The one group that `start_new_session` makes is as good.
+        return [pid for pid, _ in in_group(session)]
     out = []
     for path in Path('/proc').glob('[0-9]*/stat'):
         try:
