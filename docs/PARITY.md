@@ -18,12 +18,25 @@ stdout, stderr and every changed file. To claim a behaviour works, add a case fo
 | The order of files in `-v` logs | Python lists files in the file system's order and scans them in parallel. See below |
 | Which filter a log line names, if several apply | Python keeps its default filters in a set. Any answer seen across 24 hash seeds counts |
 | Characters added after Unicode 15.0 | Upstream's own answer depends on the Python version |
+| An audit contacts no service | See below |
 
 `-v` logs of several files are compared in one of two ways, set by `Case.log`. With `files`, the
 reference runs with `-c 1`, so a file's lines stay together: they must match exactly and in order, and
 only whole files may trade places. With `lines`, for parallel runs, the sorted lines must match, so a
 missing, extra or changed line still shows, but not which file it belongs to. Use `files` where possible.
-A log of one file, or of the hook, is compared as it is. The port logs files in the order it lists them.
+If custom code is named, by an option or in a baseline, several of the port's workers can log at once, and
+`tools/fuzz.py` uses `lines`. A log of one file, or of the hook, is compared as it is. The port logs files in the
+order it lists them.
+
+If the verification filter is on, which it is unless the baseline was made with `-n`, upstream's `audit`,
+`audit --diff` and `audit --report` verify each secret again when they look it up in its file. They never use the
+answer: they take the value, and the labels and `is_verified` come from the baseline. The port sends nothing. So
+it also doesn't stop where the original crashes while it prepares such a request, for example for a Cloudant
+password with `İ`, which can't be sent as Latin-1. Custom plugins don't matter here. Neither program can audit
+their secrets: both stop with status 1 before any `verify` of theirs runs.
+
+`tools/fuzz.py` expects from the port what the original does when its plugins verify nothing, but only if the
+original's traceback goes from `audit` through a plugin's `verify`.
 
 ## Random runs
 
@@ -36,6 +49,11 @@ baseline, label it, run the hook. It makes a differing case as small as it can a
   and every difference, also runs with the real program.
 - A run the port refuses with status 70 isn't counted as the same, but by its reason.
 - `timeout` counts runs in which the original took over 25 seconds. The case is stored, with what the port did.
+  Only the original's known hang after a crash (see "Traps") is excused, as `the original hung`: the case is
+  played again, and the port must have ended with status 1 and the message of the exception that the original
+  then raises.
+- Before a git index is damaged, its file times and inodes are set to zero. Git's message can show bytes of
+  the index, and these were chance.
 - `by seed` counts runs that are only the same under another hash seed (see "Allowed differences").
 - Everything runs in the network jail of `tools/verify_gate.py`, so runs without `-n` can't reach a service:
   they show what happens when nothing answers.

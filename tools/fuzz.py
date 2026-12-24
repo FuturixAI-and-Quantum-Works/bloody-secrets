@@ -28,6 +28,7 @@ import random
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -63,6 +64,7 @@ SAMPLES = ROOT / 'tools/python_samples'
 SEEDS = 24
 # Under load the real program lost output in up to one run of six.
 REAL_TRIES = 10
+HANG_TRIES = 3
 TIMEOUT = 25
 NOW = r'\g<1>2026-01-01T00:00:00Z\2'
 SIDES = ('ref', 'port')
@@ -182,12 +184,14 @@ class Box:
     # Runs
 
     def execute(self, side: str, profile: str, name: str, args: list, stdin: str, seed: int = 0, real: bool = False,
-                every: bool = False) -> dict:
+                every: bool = False, unverified: bool = False) -> dict:
+        """What one run does. `unverified` is for the reference: its plugins verify nothing."""
         if not JAILED:
             raise Unsafe('no program may run outside the jail')
         root = str(self.root(side))
         args = [self.fill(a, root) for a in args]
         env = {**self.environment(), 'PYTHONHASHSEED': str(seed)}
+        custom = self.names_custom_code(args, root)
         self.trace.write_bytes(b'')
         paths = {key: str(self.folder / f'{side}.{key}') for key in ('stdin', 'stdout', 'stderr')}
         for key, path in paths.items():
@@ -196,7 +200,7 @@ class Box:
             if (profile, seed) not in self.servers:
                 self.servers[profile, seed] = Server(profile, seed, self.environment())
             status = self.servers[profile, seed].run({
-                'cwd': root, 'name': name, 'program': str(reference_bin(profile, name)), 'args': args, 'timeout': TIMEOUT, 'every': every, 'env': env, **paths,
+                'cwd': root, 'name': name, 'program': str(reference_bin(profile, name)), 'args': args, 'timeout': TIMEOUT, 'every': every, 'unverified': unverified, 'env': env, **paths,
             })
         else:
             program = reference_bin(profile, name) if side == 'ref' else BUILD / profile / name
@@ -210,6 +214,11 @@ class Box:
                     status = -signal.SIGALRM
         out, err = (self.text(side, Path(paths[key]).read_bytes()) for key in ('stdout', 'stderr'))
         crashed = parity.TRACEBACK.decode() in err
+        # The exception, before the lines are sorted.
+        raised = err.strip().split('\n')[-1] if crashed else ''
+        if side == 'ref' and name == MAIN and not unverified and crashed_verifying_in_audit(err):
+            # The port's audit verifies nothing, so it goes on. See "Allowed differences" in docs/PARITY.md.
+            return {**self.execute(side, profile, name, args, stdin, seed, every=every, unverified=True), 'unverified': True}
         calls = self.text(side, self.trace.read_bytes())
         # In scans with several processes the order of the calls is chance.
         ordered = name == HOOK or ONE_CORE.search(' '.join(args)) or any(a.startswith('--string') for a in args)
@@ -219,9 +228,20 @@ class Box:
             err = ''.join(sorted({l for l in lines if INVALID in l}) + [l for l in lines if INVALID not in l])
         if name == MAIN:
             # Python runs custom code, and a filter that doesn't exist, in several processes that mix their lines.
-            err = parity.unordered(err, 'lines' if not ordered and (calls or INVALID in err) else 'files')
+            err = parity.unordered(err, 'lines' if not ordered and (calls or custom or INVALID in err) else 'files')
         return {'status': status, 'stdout': out, 'stderr': parity.CRASH if crashed else err, 'files': self.snapshot(side),
-                'calls': calls if ordered else '', 'custom': bool(calls)}
+                'calls': calls if ordered else '', 'custom': bool(calls), 'raised': raised, 'unverified': False}
+
+    def names_custom_code(self, args: list, root: str) -> bool:
+        """Whether an option or a baseline names a filter or plugin that isn't built in. Not all of them record calls."""
+        for option in args:
+            if re.match(r'-[pf]|--(p|fi)', option):
+                return True
+            path = os.path.join(root, option.split('=', 1)[-1] if option.startswith('-') else option)
+            # What this can't read, the programs can't either.
+            if os.path.isfile(path) and os.access(path, os.R_OK) and re.search(rb'"path": "(?!detect_secrets\.)', Path(path).read_bytes()):
+                return True
+        return False
 
     def text(self, side: str, data: bytes) -> str:
         # The names of these depend on when the files were written. With `-C`, the log can lack their first letters.
@@ -281,7 +301,7 @@ class Box:
                 (self.folder / 'home' / rest[0]).write_text(rest[1])
             elif op == 'index':
                 index = Path(root, '.git/index')
-                index.write_bytes(damaged(index.read_bytes(), rest[0], rest[1]))
+                index.write_bytes(damaged(timeless(index.read_bytes()), rest[0], rest[1]))
             elif op == 'copy':
                 shutil.copytree(REF / rest[0], path, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__', '.git'))
             elif op == 'git':
@@ -357,6 +377,32 @@ class Box:
         return False
 
 
+def timeless(index: bytes) -> bytes:
+    """A git index without what the file system adds to each entry: times, device, inode, owner and size.
+
+    Git can print bytes of a damaged index, and these would be chance. Git takes such an entry as one it has
+    to look at again. An index that can't be parsed was damaged before, without times, and stays as it is.
+    """
+    version, count = struct.unpack('>II', index[4:12]) if index[:4] == b'DIRC' and len(index) > 32 else (0, 0)
+    out, at = bytearray(index), 12
+    for _ in range(count if version in (2, 3, 4) else 0):
+        flags = int.from_bytes(index[at + 60:at + 62], 'big')
+        name = at + (64 if flags & 0x4000 else 62)
+        if version == 4:
+            while name < len(index) and index[name] & 0x80:
+                name += 1
+            name += 1
+        end = index.find(b'\0', name, len(index) - 20)
+        if end < 0:
+            return index
+        out[at:at + 24] = bytes(24)         # Both times, device and inode, but not the mode.
+        out[at + 28:at + 40] = bytes(12)    # Owner, group and size.
+        at = end + 1 if version == 4 else at + (end - at + 8) // 8 * 8
+    if at > 12 and any(index[-20:]):
+        out[-20:] = hashlib.sha1(out[:-20]).digest()
+    return bytes(out)
+
+
 def damaged(index: bytes, how: str, at: int) -> bytes:
     at %= max(1, len(index))
     if how == 'cut':
@@ -364,6 +410,13 @@ def damaged(index: bytes, how: str, at: int) -> bytes:
     if how == 'flip':
         return index[:at] + bytes([index[at] ^ 1]) + index[at + 1:] if index else index
     return b''
+
+
+def crashed_verifying_in_audit(log: str) -> bool:
+    """Whether the exception that ended the original came out of a plugin's `verify` that an audit called."""
+    frames = log.rpartition(parity.TRACEBACK.decode())[2]
+    audit = re.search(r'/detect_secrets/audit/common\.py", line \d+, in get_raw_secrets_from_file\n', frames)
+    return bool(audit and re.search(r'/detect_secrets/plugins/\w+\.py", line \d+, in verify\n', frames[audit.end():]))
 
 
 def in_any_order(calls: str) -> str:
@@ -376,7 +429,7 @@ def in_any_order(calls: str) -> str:
 
 def leveled(want: dict, got: dict) -> tuple:
     """Both without what may differ."""
-    want, got = {**want, 'custom': False}, {**got, 'custom': False}
+    want, got = ({**outcome, 'custom': False, 'raised': '', 'unverified': False} for outcome in (want, got))
     if want['stderr'] == parity.CRASH and got['stderr']:
         got['stderr'] = parity.CRASH
         want['calls'] = got['calls'] = ''
@@ -598,7 +651,7 @@ class Count:
             self.by['verdict'][verdict if last else 'same'] += 1
             words = {w for step in case['steps'] if step[0] in ('git', 'index', 'home') for w in step[:2]} - {'git', 'init', 'add'}
             self.by['about'].update(
-                (['calls custom code'] if want['custom'] else []) + ([] if '-n' in args or command == 'audit' else ['without -n'])
+                (['audit that crashes verifying'] if want['unverified'] else []) + (['calls custom code'] if want['custom'] else []) + ([] if '-n' in args or command == 'audit' else ['without -n'])
                 + (['GIT_ variables'] if case.get('guarded') else []) + (['git beyond add'] if words else []))
             for option in options(args):
                 self.by['option'][option] += 1
@@ -658,6 +711,28 @@ def real_program(box: Box, case: dict, at: int, expected: dict) -> tuple:
     return False, outcome, wanted
 
 
+def hang_excused(box: Box, case: dict, seen: list, got: dict) -> bool:
+    """Whether only the original is to blame for a run it didn't finish, the last one in `seen`.
+
+    After a worker process fails, for example on a broken pattern, `Pool.terminate` can wait forever. When the
+    case is played again, the original must finish, crash with status 1, and agree with the port in every run.
+    What the port did while the original hung must be what it did then, with the message of that exception.
+    """
+    for _ in range(HANG_TRIES):
+        verdict, _, _, _, again = box.play(case)
+        if verdict == 'timeout':
+            continue
+        if verdict != 'same':
+            return False
+        want = again[len(seen) - 1][1]
+        said = [line for line in got['stderr'].split('\n') if line.startswith('detect-secrets: ')]
+        return (
+            want['stderr'] == parity.CRASH and want['status'] == got['status'] == 1 and same(want, got)
+            and len(said) == 1 and re.fullmatch(r"detect-secrets: '.*': " + re.escape(want['raised']), said[0]) is not None
+        )
+    return False
+
+
 def one(box: Box, case: dict, seed: str, count: Count, shrunk: collections.Counter, args: argparse.Namespace) -> dict:
     """Plays a case. Returns a report if something is wrong."""
     verdict, at, want, got, seen = box.play(case)
@@ -670,6 +745,9 @@ def one(box: Box, case: dict, seed: str, count: Count, shrunk: collections.Count
         if not good:
             return {'seed': seed, 'signature': 'server: ' + signature(expected, outcome), 'case': case, 'want': outcome, 'got': expected}
     if verdict == 'timeout':
+        if hang_excused(box, case, seen, got):
+            count.by['verdict']['the original hung'] += 1
+            return {}
         # Is it the case that takes this long, or was it chance?
         again = [box.play(case)[0] for _ in range(3)]
         return {'seed': seed, 'signature': f'the original timed out, the port ended with {got["status"]}; played again: {", ".join(again)}',

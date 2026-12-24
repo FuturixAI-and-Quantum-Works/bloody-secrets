@@ -24,6 +24,7 @@ import detect_secrets.main
 import detect_secrets.plugins
 import detect_secrets.pre_commit_hook
 import detect_secrets.transformers
+from detect_secrets.plugins.base import BasePlugin
 
 for package in (detect_secrets.filters, detect_secrets.plugins, detect_secrets.transformers, detect_secrets.audit):
     for found in pkgutil.iter_modules(package.__path__):
@@ -94,6 +95,13 @@ for stream, (path, flags) in enumerate((
     os.dup2(opened, stream)
     os.close(opened)
 sys.argv = [job['program'], *job['args']]
+if job['unverified']:
+    # `analyze_line` then gives what it gives without the verification filter, but the filter stays in the settings.
+    todo = [BasePlugin]
+    while todo:
+        plugin = todo.pop()
+        todo += plugin.__subclasses__()
+        plugin.verify = BasePlugin.verify
 if job['every']:
     detect_secrets.main.scan_adhoc_string = every_answer
 sys.exit(PROGRAMS[job['name']]())
