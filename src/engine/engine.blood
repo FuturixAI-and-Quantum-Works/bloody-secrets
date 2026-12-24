@@ -182,6 +182,9 @@ priv fn Scanner.must_ask(s: Scanner, hits: Vec<detect_secrets.model.Hit>) -> boo
     false
 }
 
+/// Secrets of a file to make room for before the first one is found.
+priv const MOST_AT_ONCE: u64 = 64
+
 /// Searches all lines at once. False if anything went wrong, and then `out` has too much or too little.
 priv fn Scanner.scan_quickly(
     s: Scanner, name: str, kind: detect_secrets.model.FileType, mut lines: detect_secrets.model.Lines, allowlisted: bool,
@@ -199,6 +202,8 @@ priv fn Scanner.scan_quickly(
         let previous = line_before(lines, at, allowlisted)
         let skip = s.ignores(name, line, previous, allowlisted, mut filters)
         while i < hits.len() && hits[i].line == at {
+            // The rest of the hits may well be secrets too.
+            if !skip && out.is_empty() { out.reserve(std.num.min(hits.len() - i, MOST_AT_ONCE)) }
             if !skip && !s.keep(name, line, previous, at + 1, hits[i], mut filters, mut out) { return false }
             i += 1
         }

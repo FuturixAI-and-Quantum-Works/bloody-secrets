@@ -167,7 +167,7 @@ pub fn format(
 }
 
 /// `to_file(format(secrets, settings, generated_at))`, without a tree of all the secrets. With very many,
-/// making and freeing one took longer than the scan.
+/// making and freeing one took as long as the scan.
 pub fn saved(secrets: Collection, settings: detect_secrets.model.Settings, generated_at: Option<str>) -> str {
     let slim = generated_at.is_none()
     if slim { check_lines(secrets) }
@@ -187,7 +187,7 @@ pub fn saved(secrets: Collection, settings: detect_secrets.model.Settings, gener
     }
     out.push_str("\n}\n")
     // `json.dumps` writes ASCII only.
-    try { out.into_str()? } catch { std.Malformed { .. } => "" }
+    try { out.into_str()? } catch { std.Malformed { .. } => { assert false; "" } }
 }
 
 fn push_key(key: str, mut out: std.bytes.Bytes) {
