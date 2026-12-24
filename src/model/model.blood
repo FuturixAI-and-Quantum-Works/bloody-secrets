@@ -8,7 +8,17 @@ pub enum Profile {
     Plain,
     /// With the `gibberish` and `word_list` extras: their flags exist and the gibberish filter is on.
     Extras,
+    /// With only the `gibberish` extra.
+    Gibberish,
+    /// With only the `word_list` extra.
+    WordList,
 }
+
+/// Whether the gibberish filter is there.
+pub fn Profile.has_gibberish(p: Profile) -> bool { p == .Extras || p == .Gibberish }
+
+/// Whether the word list filter is there.
+pub fn Profile.has_word_list(p: Profile) -> bool { p == .Extras || p == .WordList }
 
 /// `FileType` in `util/filetype.py`.
 @derive(Copy, Eq, Show)

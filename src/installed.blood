@@ -1,0 +1,127 @@
+/// `detect-secrets` as `pip install bloody-secrets` puts it next to a Python: it behaves as if the extras are
+/// there if that Python has their packages, and runs custom plugins with it.
+namespace detect_secrets.installed
+
+/// The Pythons to look for: 3.8 and up.
+priv const FIRST_MINOR: u64 = 8
+priv const LAST_MINOR: u64 = 30
+
+/// Runs `detect-secrets`.
+pub fn main() -> u8
+needs {
+    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Tty,
+} fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { start(.Main)? }
+}
+
+/// Runs `program` as it behaves in this program's Python.
+pub fn start(program: detect_secrets.cli.Parser) -> u8
+needs {
+    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Tty,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let .Some(home) = find_home() else { return detect_secrets.start(program, .Plain)? }
+    let profile = profile_of(home)
+    if home.python.is_empty() || std.sys.Env.var(detect_secrets.python.INTERPRETER_VARIABLE).is_some() {
+        return detect_secrets.start(program, profile)?
+    }
+    let patch = try {
+        std.sys.EnvPatch.new().set(detect_secrets.python.INTERPRETER_VARIABLE, home.python)?
+    } catch { std.Malformed { .. } => return detect_secrets.start(program, profile)? }
+    provide { std.sys.Env.Overlay(move patch) } { detect_secrets.start(program, profile)? }
+}
+
+/// Where this program is installed.
+priv struct Home {
+    /// The folder with the packages.
+    packages: str,
+    /// As in `python3.12`, or 0 if the folder doesn't tell.
+    minor: u64,
+    python: str,
+}
+
+priv fn find_home() -> Option<Home> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(own) = own_path() else { return .None }
+    let bin = parent(own)
+    let top = parent(bin)
+    let best: Option<Home> = .None
+    let newest: i64 = 0
+    for minor in FIRST_MINOR..LAST_MINOR + 1 {
+        // Debian's own Python has the other name.
+        for folder in ["site-packages", "dist-packages"] {
+            let packages = "$top/lib/python3.$minor/$folder"
+            let .Some(when) = changed(packages) else { continue }
+            // Several Pythons can share a `bin`, and then this program came with the last.
+            if best.is_some() && when <= newest { continue }
+            newest = when
+            let beside = "$bin/python3.$minor"
+            let python = if exists(beside) { beside } else { "python3.$minor" }
+            best = .Some(Home { packages, minor, python })
+        }
+    }
+    // `pip install --target`
+    if best.is_none() && changed(top).is_some() { return .Some(Home { packages: top, minor: 0, python: "" }) }
+    best
+}
+
+/// The file this program runs from, with links resolved: tools like pipx link to it.
+priv fn own_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Linux {
+        if (try std.sys.Fs.resolve("/proc/self/exe")) is .Ok(path) { return .Some(path) }
+    }
+    let .Some(raw) = std.os.argv0_bytes() else { return .None }
+    let name = try { raw.to_str()? } catch { std.Malformed { .. } => return .None }
+    if name.contains("/") {
+        return try { .Some(std.sys.Fs.resolve(name)?) } catch { std.sys.IoError { .. } => .None }
+    }
+    for folder in std.text.split_views(std.sys.Env.var("PATH") ?? "", ":") {
+        let path = "$folder/$name"
+        if !folder.is_empty() && exists(path) {
+            return try { .Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => .None }
+        }
+    }
+    .None
+}
+
+priv fn parent(path: str) -> str {
+    let at = path.len()
+    let bytes: [u8] = path
+    while at > 0 && bytes[at - 1] != '/' { at -= 1 }
+    if at <= 1 { path[0..at].clone() } else { path[0..at - 1].clone() }
+}
+
+/// When `bloody_secrets` was installed in `packages`.
+priv fn changed(packages: str) -> Option<i64> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat("$packages/bloody_secrets/_version.py")?.modified.ns) } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { detect_secrets.pypath.kind_of(path).is_some() }
+
+/// What the extras install.
+priv fn profile_of(home: Home) -> detect_secrets.model.Profile needs { std.sys.Fs } {
+    let gibberish = exists("${home.packages}/gibberish_detector/__init__.py")
+    let words = has_extension(home)
+    if gibberish && words { .Extras } else if gibberish { .Gibberish } else if words { .WordList } else { .Plain }
+}
+
+/// Whether the compiled module `ahocorasick` is there. Asking for the few names it can have is faster than
+/// listing the folder.
+priv fn has_extension(home: Home) -> bool needs { std.sys.Fs } {
+    let base = "${home.packages}/ahocorasick"
+    if exists("$base.abi3.so") || exists("$base.so") { return true }
+    for minor in FIRST_MINOR..LAST_MINOR + 1 {
+        if home.minor != 0 && minor != home.minor { continue }
+        for build in ["", "t"] {
+            for platform in PLATFORMS {
+                if exists("$base.cpython-3$minor$build-$platform.so") { return true }
+            }
+        }
+    }
+    false
+}
+
+priv const PLATFORMS: [str; 5] = [
+    "x86_64-linux-gnu", "x86_64-linux-musl", "aarch64-linux-gnu", "aarch64-linux-musl", "darwin",
+]
