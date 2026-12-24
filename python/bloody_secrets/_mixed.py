@@ -1,0 +1,146 @@
+"""Scans with custom plugins or filters, or with verification. The library finds what upstream's plugins look for,
+and upstream's code does the rest.
+
+`_helper.py` is the code that the native commands run for the same purpose, src/python/helper.py. There it asks the
+program through pipes, here it asks the library.
+"""
+import json
+import logging
+import struct
+
+from . import _native
+from . import _scan
+from ._helper import Bridge
+
+
+class Direct(Bridge):
+    """One scan of one file."""
+
+    def __init__(self, session, entries: tuple, own: set, allowlisted: bool) -> None:
+        super().__init__(None)
+        self.session = session
+        self.entries = entries
+        self.native_filters = own
+        self.allowlisted = allowlisted
+        self.scan = _scan.module('core.scan')
+        self.settings = _scan.module('settings')
+        self.filters = _scan.module('filters')
+        self.base = _scan.module('plugins.base').BasePlugin
+        self.original_lines = self.scan._process_line_based_plugins
+        self.channel = self
+        self.natives = {id(p) for p, entry in zip(self.settings.get_plugins(), entries) if entry}
+
+    def ask(self, ask: str, **question):
+        """What the program answers to the same question."""
+        text = json.dumps(question).encode() if ask == 'lines' else b''
+        answer = self.session.ask(self.session.library.bloody_look, text, len(text))
+        size, = struct.unpack_from('<I', answer)
+        reply = json.loads(answer[4:4 + size])
+        if reply['kind'] == 'stop':
+            # Upstream's code runs into the same trouble by itself.
+            raise _native.Refused
+        return reply, answer[4 + size:]
+
+    def is_native(self, plugin) -> bool:
+        return id(plugin) in self.natives
+
+    def verifies(self, plugin) -> bool:
+        # Upstream's `verify` does it, with `requests`.
+        return self.is_native(plugin) and type(plugin).verify is not self.base.verify
+
+    def connect_plugins(self) -> None:
+        pass
+
+    def own_filters(self):
+        return self.native_filters
+
+    def attempts(self, filename: str):
+        """`_get_lines_from_file`."""
+        given = 0
+        try:
+            for lines in self.lines_of(filename):
+                given += 1
+                yield lines
+        except _native.Refused:
+            _scan.REASONS['file'] += 1
+            for index, lines in enumerate(self.scan._get_lines_from_file(filename)):
+                if index >= given:
+                    self.answer = None
+                    yield lines
+
+
+def scan_file(filename: str, entries: tuple, functions: list, paths: list, allowlisted: bool):
+    """Upstream's `scan_file`, or `scan_for_allowlisted_secrets_in_file`, from its second step on."""
+    scan = _scan.module('core.scan')
+    if scan._is_filtered_out(required_filter_parameters=['filename'], filename=filename):
+        return
+    # File names are done. The library needs to know only filters that look at lines and secrets.
+    own = [(f, p) for f, p in zip(functions, paths) if p and 'filename' != ''.join(f.injectable_variables)]
+    own = [(f, p) for f, p in own if not (allowlisted and p == _scan.ALLOWLIST)]
+    try:
+        filters = [_scan.read_filters([p])[0] for _, p in own]
+        own = [(f, entry) for (f, _), entry in zip(own, filters) if entry]
+        scanner = _scan.NATIVE.scanner(tuple(e for e in entries if e), tuple(entry for _, entry in own))
+        session = scanner.take()
+    except (_scan.Unsure, _native.Refused):
+        # The settings of a built-in filter are odd. Do without the library's opinion on lines.
+        own = []
+        try:
+            scanner = _scan.NATIVE.scanner(tuple(e for e in entries if e), ())
+            session = scanner.take()
+        except (_scan.Unsure, _native.Refused):
+            session = None
+    bridge = Direct(session, entries if session else (), {f for f, _ in own}, allowlisted)
+    attempts = bridge.attempts(filename) if session else scan._get_lines_from_file(filename)
+    process = bridge.process_allowlisted if allowlisted else bridge.process_lines
+    try:
+        has_secret = False
+        for lines in attempts:
+            for secret in process(list(enumerate(lines, start=1)), filename):
+                has_secret = True
+                yield secret
+            if has_secret or allowlisted:
+                break
+    except IOError:
+        name = 'scan_for_allowlisted_secrets_in_file' if allowlisted else 'scan_file'
+        _scan.say(name, logging.WARNING, f'Unable to open file: {filename}')
+        return
+    finally:
+        if session:
+            scanner.free.append(session)
+
+
+def scan_lines(lines: list, filename: str, scanner, plugins: list):
+    """`_process_line_based_plugins`, for upstream's own plugins and filters. Skips lines without a candidate."""
+    scan = _scan.module('core.scan')
+    content = [line for _, line in lines]
+    stripped = [line.rstrip() for line in content]
+    try:
+        _scan.check_names([filename])
+        text = '\n'.join(stripped).encode()
+        if text.count(b'\n') != max(len(lines) - 1, 0):
+            raise _scan.Unsure('lines')
+        name = filename.encode()
+        found = scanner.run(scanner.library.bloody_hits, name, len(name), text, len(text))
+    except (_scan.Unsure, _native.Refused, UnicodeEncodeError):
+        _scan.REASONS['lines'] += 1
+        yield from scan._process_line_based_plugins(lines, filename=filename)
+        return
+    hits = {}
+    for index, plugin in json.loads(found):
+        hits.setdefault(index, set()).add(plugin)
+    for index in sorted(hits):
+        line_number, line = lines[index][0], stripped[index]
+        context = scan.get_code_snippet(lines=content, line_number=line_number)
+        if scan._is_filtered_out(required_filter_parameters=['line'], filename=filename, line=line, context=context):
+            continue
+        for number in sorted(hits[index]):
+            plugin = plugins[number]
+            for secret in scan._scan_line(
+                plugin=plugin, filename=filename, line=line, line_number=line_number, context=context,
+            ):
+                if not scan._is_filtered_out(
+                    required_filter_parameters=['context'], filename=secret.filename, secret=secret.secret_value,
+                    plugin=plugin, line=line, context=context,
+                ):
+                    yield secret

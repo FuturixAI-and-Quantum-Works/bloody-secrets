@@ -1,0 +1,105 @@
+"""Calls the native library, `src/api`."""
+import ctypes
+import os
+import sys
+
+from . import NativeError
+
+# Must match `VERSION` in src/api/api.blood.
+VERSION = 1
+NAME = 'libbloody.dylib' if sys.platform == 'darwin' else 'libbloody.so'
+# Most answers fit. The buffer is kept with its session.
+SIZE = 1 << 16
+ALLOWLISTED = 1
+
+
+class Refused(Exception):
+    """The library leaves this to upstream's code."""
+
+
+def load(path: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), NAME)):
+    """:raises: OSError"""
+    library = ctypes.CDLL(path)
+    handle, text, size, out = ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p
+    for name, result, arguments in (
+        ('bloody_version', ctypes.c_uint32, []),
+        ('bloody_open', handle, [text, size]),
+        ('bloody_close', None, [handle]),
+        ('bloody_line', ctypes.c_int64, [handle, text, size, out, size]),
+        ('bloody_files', ctypes.c_int64, [handle, text, size, ctypes.c_uint32, out, size]),
+        ('bloody_hits', ctypes.c_int64, [handle, text, size, text, size, out, size]),
+        ('bloody_look', ctypes.c_int64, [handle, text, size, out, size]),
+        ('bloody_rest', ctypes.c_int64, [handle, out, size]),
+        ('blood_last_trap_code', ctypes.c_int32, []),
+        ('blood_last_trap_msg', text, []),
+    ):
+        function = getattr(library, name)
+        function.restype = result
+        function.argtypes = arguments
+    if library.bloody_version() != VERSION:
+        raise OSError(f'{path} belongs to another version of bloody-secrets')
+    return library
+
+
+class Session:
+    """One scanner. Used by one thread at a time."""
+
+    def __init__(self, library, config: bytes) -> None:
+        self.library = library
+        self.handle = 0
+        self.handle = library.bloody_open(config, len(config))
+        if not self.handle:
+            self.check_trap()
+            raise Refused
+        self.buffer = ctypes.create_string_buffer(SIZE)
+
+    def __del__(self) -> None:
+        if self.handle:
+            self.library.bloody_close(self.handle)
+
+    def check_trap(self) -> None:
+        if self.library.blood_last_trap_code():
+            message = (self.library.blood_last_trap_msg() or b'').decode('utf-8', 'replace')
+            raise NativeError(f'the native library of bloody-secrets failed: {message}')
+
+    def ask(self, function, *arguments) -> bytes:
+        """:raises: Refused"""
+        size = function(self.handle, *arguments, self.buffer, SIZE)
+        if 0 < size <= SIZE:
+            return ctypes.string_at(self.buffer, size)
+        if size > SIZE:
+            buffer = ctypes.create_string_buffer(size)
+            if self.library.bloody_rest(self.handle, buffer, size) == size:
+                return ctypes.string_at(buffer, size)
+        self.check_trap()
+        if size == -2:
+            raise Refused
+        raise NativeError(f'the native library of bloody-secrets gave no answer ({size})')
+
+
+class Scanner:
+    """The sessions for one configuration. A thread takes one, or makes one if none is free."""
+
+    def __init__(self, library, config: bytes) -> None:
+        self.library = library
+        self.config = config
+        self.free = []
+
+    def take(self) -> Session:
+        """:raises: Refused"""
+        try:
+            return self.free.pop()
+        except IndexError:
+            return Session(self.library, self.config)
+
+    def run(self, function, *arguments) -> bytes:
+        """:raises: Refused"""
+        session = self.take()
+        try:
+            answer = session.ask(function, *arguments)
+        except Refused:
+            self.free.append(session)
+            raise
+        # After any other exception the session is not used again.
+        self.free.append(session)
+        return answer
