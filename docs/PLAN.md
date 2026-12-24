@@ -3,9 +3,11 @@
 ## Performance
 
 Measured on 24 December 2026 with `tools/bench.py --fresh`, on an idle Xeon 6975P with 8 cores and 16
-threads. The goal was 1000x. Both programs scan with `-n` and give the same output.
+threads. The goal was 1000x. **These are figures of the glibc build of v0.1.0**, not of the static build, the
+default download from the next release on. [Static linking](#static-linking) has both builds as they are now,
+without Python. Both programs scan with `-n` and give the same output.
 
-| Scenario | Python | Blood | Speedup |
+| Scenario | Python | glibc build of v0.1.0 | Speedup |
 |---|---|---|---|
 | Django, one worker | 111.6 s | 50 ms | 2,200x |
 | Django, one worker per CPU | 11.8 s | 10.8 ms | 1,090x |
@@ -16,11 +18,11 @@ threads. The goal was 1000x. Both programs scan with `-n` and give the same outp
 
 Django 5.1 is 6,815 files and 44 MB.
 
-- **Small runs can't reach 1000x.** Starting any process takes about 0.34 ms, which caps them between 300x
-  and 400x. The detect-secrets repository is small too: Python needs only 458 ms for it.
+- **Small runs can't reach 1000x.** Starting a program that uses glibc takes about 0.34 ms, which caps that build
+  between 300x and 400x. The detect-secrets repository is small too: Python needs only 458 ms for it.
 - **One worker per CPU stays the default.** Three quarters of the CPUs looked faster on a busy machine. On an
-  idle one, Django took a median of 10.7 ms with 12, 14 and all 16 threads, over 150 runs each.
-- **Measure on an idle machine.** With two CPUs kept busy, Django took 18.6 ms, not 10.8 ms.
+  idle one, the glibc build took a median of 10.7 ms for Django with 12, 14 and all 16 threads, over 150 runs each.
+- **Measure on an idle machine.** With two CPUs kept busy, the glibc build took 18.6 ms for Django, not 10.8 ms.
 
 ## Pipeline
 
@@ -81,12 +83,16 @@ Each step ends with its cases passing in `tools/parity.py`.
   it needs nothing; a binding that verifies calls `scan_owned` with a layer of its own, or with `Network`.
 - **Verification sends live credentials over TLS**, and Blood's TLS is unaudited. Proposal: use the
   system's `curl` until that changes.
-- **One Linux download or two?** The static build runs on any Linux and starts twice as fast, but is up to
-  2.2 ms slower on a big scan. See [Static linking](#static-linking).
-
 ## Static linking
 
-`tools/release.sh` builds the static programs against musl, with `--target x86_64-unknown-linux-musl`.
+**The static build becomes the default download, and the glibc build stays as an option** for very large
+repositories. The static one runs on any Linux and starts twice as fast. The glibc one took 10.0 ms for Django
+instead of 12.2, and leads by more when there are very many findings.
+
+From the release after v0.1.0, `bloody-secrets[-extras]-x86_64-linux` is static, built against musl with
+`--target x86_64-unknown-linux-musl`, and `...-x86_64-linux-glibc` is the other one. "Before" is `main` before
+the static build was made faster.
+
 Medians of alternating runs with the same output, on the idle machine from above:
 
 | | glibc before | glibc | Static before | Static | Static with C |
@@ -118,8 +124,8 @@ What made it slow, in milliseconds on Django. Each cause was measured by replaci
   be all Blood, and an allocator without musl's hardening is a risk in a tool that reads untrusted files.
 - **Blood 0.0.19 can't replace `malloc` itself.** `@export("malloc")` passes `blood check`, but programs leave
   it out.
-- **Very many findings are the worst case.** On 3,000 files with 160,000 secrets, static took about 50% longer
-  than glibc with 16 workers and 30% longer with one.
+- **Very many findings are the worst case.** On 3,000 files with 160,000 secrets, static took 318 ms and
+  glibc 206 ms with 16 workers, 55% more. With one worker it took about 30% more. The machine was busy then.
 - **Nothing else differs.** Neither build calls `getpwnam`, `getaddrinfo` or `setlocale`, so user lookups, DNS and
   locales behave the same. Both give the right output when newer system calls such as `epoll_pwait2`, `clone3`
   and `statx` fail, as on an old kernel. No real old kernel was tried, nor a machine with more than 16 threads.
