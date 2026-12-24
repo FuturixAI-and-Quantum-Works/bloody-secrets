@@ -53,6 +53,32 @@ TIMESTAMP = re.compile(r'("generated_at": ")[^"]*(")')
 NEW_FILE = re.compile(r'^(?=\[scan\]\t(?:INFO\tChecking file: |WARNING\tUnable to open file: |INFO\tSkipping "(?!0" due to `1`\.$)))', re.M)
 TRACEBACK = b'Traceback (most recent call last)'
 CRASH = '<python traceback>'
+# How often the original is asked again after it hung. It can when a scan of several files fails: `Pool.terminate`
+# may kill a worker that holds the lock of the queue for results, and then waits for that lock forever. On a busy
+# machine, 23 of 9,000 such scans hung, but none of 3,000 with one file and none of 5,000 that succeeded.
+HANG_TRIES = 3
+# Exceptions that the port reports in its own words, and what the original's says. All others are the same.
+OWN_WORDS = (
+    ('AttributeError: Not an Aho-Corasick automaton yet', r'AttributeError: Not an Aho-Corasick automaton yet: call add_word .*'),
+    ('UnicodeEncodeError: a secret contains a lone surrogate', r"UnicodeEncodeError: 'utf-8' codec can't encode .* surrogates not allowed"),
+    # The port doesn't know which exception it is.
+    ('Exception: the original fails on this YAML', r'(?!re\.error)[\w.]+(: .*)?'),
+    # Verification
+    ('UnicodeError: label empty or too long',
+     r"UnicodeError: label empty or too long\nencoding with 'idna' codec failed|urllib3\.exceptions\.LocationParseError: Failed to parse: .*"),
+    ("UnicodeEncodeError: 'latin-1' codec can't encode a user name or password", r"UnicodeEncodeError: 'latin-1' codec can't encode .* ordinal not in range\(256\)"),
+    ('UnicodeEncodeError: the name of the CA bundle', r"UnicodeEncodeError: 'utf-8' codec can't encode .*"),
+    ('UnicodeDecodeError: .netrc is not UTF-8', r"UnicodeDecodeError: 'utf-8' codec can't decode .*"),
+    ('UnicodeDecodeError: a Location header is not UTF-8', r"UnicodeDecodeError: 'utf-8' codec can't decode .*"),
+    ('ValueError: min_level is not a valid VerifiedResult', r'ValueError: .* is not a valid VerifiedResult'),
+    ("TypeError: Slack's answer is not an object", r'TypeError: (.* object is not subscriptable|.* indices must be integers.*)'),
+    ('ValueError: Exceeds the limit (4300 digits) for integer string conversion', r'ValueError: Exceeds the limit \(4300 digits\) for integer string conversion: .*'),
+    ('RecursionError: maximum recursion depth exceeded', r'RecursionError: maximum recursion depth exceeded .*'),
+    ('ProtocolError: Connection broken: IncompleteRead', r"urllib3\.exceptions\.ProtocolError: \('Connection broken: IncompleteRead.*"),
+    ('RuntimeError: Calling read(decode_content=False) is not supported', r'RuntimeError: Calling read\(decode_content=False\) is not supported after .*'),
+)
+# Lines of a traceback that custom code gets after the port's message.
+PLACES = r'(?:  File "[^\n]*", line \d+(?:, in [^\n]*)?\n(?:    [^\n]*\n)*|  \[Previous line repeated \d+ more times?\]\n)*'
 # A closed port, so neither side can send a test secret to a real service.
 BLOCKED = 'http://127.0.0.1:9'
 
@@ -82,6 +108,38 @@ def prepare(case: Case, profile: str) -> Path:
     for line in case.setup:
         subprocess.run(['bash', '-c', line], cwd=WORK, env=env, check=True)
     return WORK
+
+
+class Hung(SystemExit):
+    """A program didn't end. Unless caught, this ends the gate with its message."""
+
+
+def exception(log: str) -> str:
+    """The exception after the last traceback in `log`, with all its lines, but not where a syntax error is."""
+    lines = log.rpartition(TRACEBACK.decode())[2].split('\n')[1:]
+    while lines and lines[0].startswith(' '):
+        del lines[0]
+    return '\n'.join(lines).rstrip('\n')
+
+
+def failed_in_worker(log: str) -> bool:
+    """Whether the original's scan of several files failed in a worker, the only time it can hang."""
+    return 'multiprocessing.pool.RemoteTraceback:' in log.rpartition(TRACEBACK.decode())[0]
+
+
+def names(log: str, raised: str, bare: bool) -> bool:
+    """Whether the port's `log` ends with its message for exactly the exception `raised`, and has no other message.
+
+    The scan writes `detect-secrets: 'FILE': EXCEPTION`. With custom code, for which `bare` must be true, Python
+    scans and writes `detect-secrets: EXCEPTION`, then where in the code that was. `EXCEPTION` is the last line of
+    the original's traceback in full, or what `OWN_WORDS` has for it.
+    """
+    before, *said = re.split(r'^detect-secrets: ', log, flags=re.M)
+    address = re.compile(r'\b0x[0-9a-f]+')
+    words = [address.sub('0x', raised), *(ours for ours, theirs in OWN_WORDS if re.fullmatch(theirs, raised, re.S))]
+    text = f'(?:{"|".join(map(re.escape, words))})'
+    forms = [rf'(?:\'[^\n]*\'|"[^\n]*"): {text}\n', *([rf'{text}\n{PLACES}'] if bare else [])]
+    return bool(raised) and len(said) == 1 and any(re.fullmatch(form, address.sub('0x', said[0])) for form in forms)
 
 
 def snapshot(tree: Path) -> dict:
@@ -120,8 +178,7 @@ def execute(case: Case, profile: str, program: Path, seed: int = 0) -> dict:
     except subprocess.TimeoutExpired:
         os.killpg(process.pid, signal.SIGKILL)
         process.communicate()
-        sys.exit(f'{case.name}: {program} was still running after {PATIENCE} s. The reference can hang by '
-                 'chance when a worker fails; nothing was cached, so run this again.')
+        raise Hung(f'{case.name}: {program} was still running after {PATIENCE} s') from None
     result = subprocess.CompletedProcess(case.args, process.returncode, stdout, stderr)
     after = {} if case.tree == 'django' else snapshot(tree)
 
@@ -140,6 +197,16 @@ def execute(case: Case, profile: str, program: Path, seed: int = 0) -> dict:
     }
 
 
+def patiently(case: Case, profile: str, program: Path, seed: int) -> dict:
+    """What the reference does. It can hang by chance, see `HANG_TRIES`. The port gets no second try."""
+    for _ in range(HANG_TRIES):
+        try:
+            return execute(case, profile, program, seed)
+        except Hung as error:
+            print(f'{error}. Trying again.', file=sys.stderr)
+    return execute(case, profile, program, seed)
+
+
 def reference(case: Case, profile: str) -> list:
     """Every distinct outcome the reference gives. Cached, because the reference never changes."""
     # Without the field for most cases, so that adding it kept their results.
@@ -152,7 +219,7 @@ def reference(case: Case, profile: str) -> list:
     outcomes = []
     # Two seeds are enough to notice a case that ought to be marked `unstable`.
     for seed in range(24 if case.unstable else 2):
-        outcome = execute(case, profile, program, seed)
+        outcome = patiently(case, profile, program, seed)
         if outcome not in outcomes:
             outcomes.append(outcome)
     if len(outcomes) > 1 and not case.unstable:

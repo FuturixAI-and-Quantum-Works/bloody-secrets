@@ -48,17 +48,20 @@ baseline, label it, run the hook. It makes a differing case as small as it can a
 - For speed, the reference is loaded once and forks for each run, with one worker process. One in 50 cases,
   and every difference, also runs with the real program.
 - A run the port refuses with status 70 isn't counted as the same, but by its reason.
-- `timeout` counts runs in which the original took over 25 seconds. The case is stored, with what the port did.
-  Only the original's known hang after a crash (see "Traps") is excused, as `the original hung`: the case is
-  played again, and the port must have ended with status 1 and the message of the exception that the original
-  then raises.
+- `timeout` counts runs in which the original took over 25 seconds. The case is stored, with what the port
+  did. Only the original's known hang after a crash (see "Traps") is excused, as `the original hung`. The
+  case is played again until the original ends. Then its scan must have failed in a worker, and the port
+  must agree with it as after any crash, and must also have named its exception in full. `OWN_WORDS` in
+  `tools/parity.py` lists the few exceptions that the port words differently. `tools/verify_gate.py` has the
+  same rule.
 - Before a git index is damaged, its file times and inodes are set to zero. Git's message can show bytes of
   the index, and these were chance.
 - `by seed` counts runs that are only the same under another hash seed (see "Allowed differences").
 - Everything runs in the network jail of `tools/verify_gate.py`, so runs without `-n` can't reach a service:
   they show what happens when nothing answers.
 - Custom plugins and filters come from `tools/python_samples` and from files in the tree, named by options
-  or by the baseline. For the hook, `--string` and `-c 1`, the calls that custom code gets are compared too.
+  or by the baseline. For the hook, `--string` and `-c 1`, the calls that custom code gets are compared too. After a
+  crash, the port's must be the first of the original's, whose worker goes on to other files until it is stopped.
 - Repositories have odd indexes, links, nested repositories, damaged files and other index versions. One in
   ten cases sets `GIT_` variables, with which the port asks git. Otherwise it reads the index itself.
 
@@ -115,9 +118,13 @@ Each of these was measured, not guessed.
 - **Entropy** adds terms in charset order. Floating-point order matters at the limit and in the three
   decimals `--string` prints.
 - **`--only-allowlisted` crashes** on an empty file.
-- **The original sometimes never ends** when a worker process fails, for example on a broken `--exclude-lines`
-  with several files: 6 of 615 runs. Python's `Pool.terminate` then waits for a thread that waits for a lock.
-  The port ends with status 1.
+- **The original sometimes never ends** when a worker process fails, for example on a broken
+  `--exclude-lines` with several files: 2 or 3 of 1,000 runs on a busy machine. `Pool.terminate` kills the
+  workers, which may have gone on to other files. If one of them holds the lock of the queue for results
+  just then, a thread waits for that lock forever, and `terminate` for the thread. It never happened with
+  one file, or in a scan that succeeds. The port ends with status 1.
+- **Gates that meet this ask the original again**, up to three times: `fuzz.py`, `verify_gate.py`, `parity.py` and
+  `flow_gate.py`. `python_gate.py` always gives it several tries. A port that hangs is always wrong.
 - **The original can lose what custom code prints** in a scan of several files. `Pool.terminate` kills the
   workers at the moment they would write out their buffered output: 0 to 23 of 150 runs on a busy machine lost
   a line. The port waits for its workers and always prints it. So does `tools/fuzz_server.py`.

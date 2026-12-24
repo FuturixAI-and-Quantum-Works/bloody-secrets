@@ -45,6 +45,7 @@ import zlib
 from collections import Counter
 from pathlib import Path
 
+import parity
 import verify_jail
 from detect_secrets.filters import wordlist
 from refenv import BUILD
@@ -638,6 +639,7 @@ class Worker:
         except subprocess.TimeoutExpired:
             return {'hung': True}
         out, err = (GENERATED.sub(r'\1\2', s.decode('utf-8', 'replace')) for s in (done.stdout, done.stderr))
+        whole = err
         answer = {'status': done.returncode, 'stdout': out, 'stderr': err}
         if done.returncode == 70:
             return {'refused': err.splitlines()[-1]}
@@ -646,7 +648,7 @@ class Worker:
             err = re.sub(r'(?<=\n)(?:  .*\n)+\Z', '', err)
         last = re.search(r'^detect-secrets(?:-hook)?: (?:\'[^\']*\': |"[^"]*": )?(?:[\w.]+\.)?(\w+)(?::.*)?\n\Z', err, re.M)
         if done.returncode == 1 and last:
-            answer.update(stderr=err[:last.start()], crash=last[1], text=last[0])
+            answer.update(stderr=err[:last.start()], crash=last[1], text=last[0], said=whole)
         return answer
 
     def ask_real_reference(self, job: dict, order: int = 0) -> dict:
@@ -668,7 +670,8 @@ class Worker:
         if done.returncode in (1, 3):
             # Files that ended early come first.
             last = err[err.rfind('\ncrash: ') + 1:]
-            return {'crash': last.split(': ', 1)[1].split(':')[0], 'text': err}
+            said = re.sub(r'^crash: ', 'detect-secrets: ', err, flags=re.M) if done.returncode == 1 else ''
+            return {'crash': last.split(': ', 1)[1].split(':')[0], 'text': err, 'said': said}
         if done.returncode == 70:
             return {'refused': err}
         if done.returncode:
@@ -690,18 +693,29 @@ class Worker:
                 add_custom(job, folder, self.custom)
             got = self.observe(job, ask_port)
             if 'custom' in job:
-                return self.judge(job, self.observe(job, lambda job: ask_reference(job, 1)), got)
-            first = self.judge(job, self.observe(job, ask_reference), got)
-            if first['kind'] != 'wrong':
+                return self.judge(job, *self.patiently(job, lambda job: ask_reference(job, 1)), got)
+            want, hung = self.patiently(job, ask_reference)
+            first = self.judge(job, want, hung, got)
+            if first['kind'] != 'wrong' or 'hung' in want[0] or 'hung' in got[0]:
                 return first
             # The original keeps a line's secrets in a set, so the order of two depends on the hash seed.
             for order in range(1, ORDERS):
-                again = self.judge(job, self.observe(job, lambda job: ask_reference(job, order)), got)
+                # If the original hung at first, no order lifts the strict rule for that.
+                want, late = self.patiently(job, lambda job: ask_reference(job, order))
+                again = self.judge(job, want, hung or late, got)
                 if again['kind'] == 'same':
                     return {**again, 'reordered': True}
             return first
         finally:
             shutil.rmtree(folder)
+
+    def patiently(self, job: dict, ask) -> tuple:
+        """(what the original does, what it did before if it hung). It can hang by chance, see `parity.HANG_TRIES`."""
+        want = first = self.observe(job, ask)
+        for _ in range(parity.HANG_TRIES):
+            if 'hung' in want[0]:
+                want = self.observe(job, ask)
+        return want, first if 'hung' in first[0] else None
 
     def observe(self, job: dict, ask) -> tuple:
         self.server.reset(script(job['seed'], self.server.port, job['wildness']))
@@ -740,15 +754,30 @@ class Worker:
             known['filters_used'].append({'path': 'detect_secrets.filters.common.is_ignored_due_to_verification_policies', 'min_level': 2})
         (folder / BASELINE).write_text(json.dumps(known, indent=2) + '\n')
 
-    def judge(self, job: dict, want: tuple, got: tuple) -> dict:
+    def excused(self, job: dict, want: tuple, hung: tuple, got: tuple) -> bool:
+        """Whether only the original is to blame that it hung at first. `judge` compares the rest with `want`.
+
+        When asked again, it must have failed in a worker, and the port must have named that exception in full,
+        with status 1. The probe never names a file. Until it hung, the original must have done what the port did.
+        """
+        return (
+            'crash' in want[0] and 'crash' in got[0] and want[0].get('status', 1) == got[0].get('status', 1) == 1
+            and parity.failed_in_worker(want[0]['traceback'])
+            and parity.names(got[0]['said'], parity.exception(want[0]['traceback']), 'custom' in job or 'argv' not in job)
+            and hung[1][:len(got[1])] == got[1] and hung[0].get('trace', '').startswith(got[0].get('trace', ''))
+            and hung[0].get('baseline') == got[0].get('baseline')
+        )
+
+    def judge(self, job: dict, want: tuple, hung: tuple | None, got: tuple) -> dict:
         requests = sum('request' in e for e in want[1])
+        shown = [{k: v for k, v in side[0].items() if k not in ('traceback', 'said')} for side in (want, got)]
         out = {
             'seed': job['seed'], 'mode': job['mode'], 'requests': requests, 'ours': sum('request' in e for e in got[1]),
             'connects': (want[2], got[2]), 'kind': 'same', 'hosts': [(e['tunnel'] or 'plain').split(':')[0] for e in want[1] if 'request' in e],
-            'custom': 'custom' in job, 'verified': json.dumps(want[0]).count('true'), 'crash': want[0].get('crash', [''])[0],
+            'custom': 'custom' in job, 'hung': hung is not None, 'verified': json.dumps(shown[0]).count('true'), 'crash': want[0].get('crash', [''])[0],
         }
         if 'refused' in got[0]:
-            return {**out, 'kind': 'refused', 'text': f'{got[0]["refused"]} (reference: {want[0]})'[:600]}
+            return {**out, 'kind': 'refused', 'text': f'{got[0]["refused"]} (reference: {shown[0]})'[:600]}
         rest = ('status', 'stdout', 'stderr', 'baseline', 'trace')
         if job.get('program') == 'detect-secrets' and len(job['files']) > 1 and 'crash' in want[0] and 'crash' in got[0]:
             # After a crash, the original's worker may start on another file before it is stopped.
@@ -759,10 +788,14 @@ class Worker:
                 want = (want[0], got[1], want[2])
         same = want[1] == got[1] and all(want[0].get(k, '') == got[0].get(k, '') for k in rest) and (
             got[0].get('crash') in [*want[0]['crash'], want[0]['text'].startswith('Failed to parse') and 'UnicodeError'] if 'crash' in want[0] else want[0] == got[0])
+        if 'hung' in want[0] or 'hung' in got[0] or hung and not self.excused(job, want, hung, got):
+            same = False
         if not same:
             text = [f'seed {job["seed"]} {job["mode"]} level {job["level"]} wildness {job["wildness"]} env '
                     + json.dumps({k: v for k, v in job['env'].items() if k not in ('PATH', 'LANG')})]
-            a, b = (json.dumps(side[0], indent=0).replace('\\n', '\n').splitlines() for side in (want, got))
+            if hung:
+                text.append(f'  the original hung at first: {json.dumps(hung[0])[:900]}\n  the port said: {got[0].get("said")!r}')
+            a, b = (json.dumps(side, indent=0).replace('\\n', '\n').splitlines() for side in shown)
             text += [f'  {line}' for line in difflib.unified_diff(a, b, 'want', 'got', lineterm='', n=1)][:30]
             for i in range(max(len(want[1]), len(got[1]))):
                 a, b = (json.dumps(side[1][i])[:900] if i < len(side[1]) else 'nothing' for side in (want, got))
@@ -831,6 +864,7 @@ def main() -> int:
         total['reordered'] += r.get('reordered', False)
         total['verified'] += bool(r['verified'])
         total['custom'] += r['custom']
+        total['hung'] += r['hung']
         hosts.update(r['hosts'])
         if r['crash']:
             crashes[r['crash']] += 1
@@ -847,7 +881,7 @@ def main() -> int:
     print(f'  requests: reference {total["requests"]}, port {total["our requests"]};',
           f'tunnels: reference {total["connections"]}, port {total["our connections"]}; cases with a verified secret: {total["verified"]}, with custom code: {total["custom"]}')
     print(f'  of these, in cases the port refused: reference {total["refused requests"]}, port {total["our refused requests"]}')
-    print('  reference ended with:', dict(crashes))
+    print('  reference ended with:', dict(crashes), f'and hung at first {total["hung"]} times')
     print('  hosts:', dict(hosts.most_common(16)))
     for reason, n in reasons.most_common():
         print(f'  refused {n}: {reason}')
