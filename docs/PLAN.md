@@ -39,6 +39,28 @@ Django 5.1 is 6,815 files and 44 MB.
 - **Measure on an idle machine.** With two CPUs kept busy, the glibc build of v0.1.0 took 18.6 ms for Django, not
   10.8 ms.
 
+### Python package
+
+`tools/bench.py --api`, on the same machine while others used it too. Both packages take turns, and the results are the
+same. Django includes loading the library, but not listing the files.
+
+| Median | Original | Ours | Speedup |
+|---|---|---|---|
+| `import detect_secrets` | 77 ms | 74 ms | 1.0x |
+| First `scan_file` | 11.0 ms | 3.2 ms | 3.5x |
+| `scan_line`, no secret | 211 us | 42 us | 5x |
+| `scan_line`, one secret | 162 us | 36 us | 4.5x |
+| `scan_file`, 3 lines | 316 us | 37 us | 8x |
+| `scan_file`, 2,600 lines | 322 ms | 75 us | 4,300x |
+| The same with a custom plugin | 191 ms | 7.8 ms | 25x |
+| `scan_file`, 5,000 secrets | 712 ms | 10.5 ms | 68x |
+| `scan_files`, Django | 14.1 s | 19 ms | 750x |
+| The same, one worker | 137 s | 54 ms | 2,500x |
+
+- **Small calls are Python's cost, not the scanner's.** Of the 40 us, the scan takes about 7. The rest checks that
+  nothing was replaced, reads the settings and makes objects.
+- **Many secrets are, too.** The 5,000 cost 2 us each, mostly to make the objects.
+
 ## Pipeline
 
 ```
@@ -92,10 +114,6 @@ Each step ends with its cases passing in `tools/parity.py`.
 
 ## Open decisions
 
-- **`import detect_secrets`** comes after the command line. Until then, keep `model`, `detect`,
-  `filters`, `transform` and `Scanner.scan_bytes` free of I/O and global state, so a C ABI library can
-  wrap them. A scan verifies through the service `Checking`. `scan_bytes` provides a layer that refuses, so
-  it needs nothing; a binding that verifies calls `scan_owned` with a layer of its own, or with `Network`.
 - **Verification sends live credentials over TLS**, and Blood's TLS is unaudited. Proposal: use the
   system's `curl` until that changes.
 - **Linux arm64 is built with `BLOOD_CPU=generic`.** Blood's default needs Armv8.2, so it doesn't run on
@@ -209,6 +227,22 @@ What made it slow, in milliseconds on Django. Each cause was measured by replaci
 - **Nothing else differs.** Neither build calls `getpwnam`, `getaddrinfo` or `setlocale`, so user lookups, DNS and
   locales behave the same. Both give the right output when newer system calls such as `epoll_pwait2`, `clone3`
   and `statx` fail, as on an old kernel. No real old kernel was tried, nor a real machine with more than 16 threads.
+
+## Python package
+
+`tools/wheel.py` builds one wheel for all Python versions, because the library is loaded with `ctypes`.
+
+- **`src/api/api.blood`** exports plain C functions. One call takes many file names and returns one buffer of JSON.
+  `ctypes` lets other threads run meanwhile, and `scan_files` starts short-lived Python threads, so nothing is left
+  over that would break `fork`.
+- **`_hook.py`** notices what a program replaces, by comparing every watched module and class before each call.
+- **`_scan.py`** decides who scans: the library alone, the library with upstream's code for custom plugins, filters
+  and verification (`_mixed.py`), or only upstream's code.
+- **`src/installed.blood`** is the wheel's command. It looks beside itself for the extras that are installed.
+- **glibc 2.17** is enough, thanks to `tools/glibc_shim.c`.
+- **The library needs AVX2,** because building it without costs 18%. The wheel's commands don't need it.
+- **No source distribution.** `pip` would try to build it wherever no wheel fits, and needs the Blood compiler
+  for that. A clear "no matching distribution" is better.
 
 ## Custom Python plugins and filters
 

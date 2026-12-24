@@ -244,6 +244,34 @@ Each of these was measured, not guessed.
   `/bin/echo` alone lost its line in 12 of 3,000 runs. A gate that uses a terminal has to keep it open, as a shell
   does. `tools/audit_gate.py` does, and lost none of 3,000.
 
+## Python package
+
+The wheel holds upstream's own Python files. Only `detect_secrets/__init__.py` has lines added, which let
+`python/bloody_secrets` replace the scan functions while the modules load. Whenever the native scanner can't give
+the same answer, upstream's function runs unchanged.
+
+- **What counts as the same** is what a program can see: results and their order, exceptions, log messages, and the
+  settings afterwards. `tools/api_gate.py` compares random programs, and `tools/api_suite.py` runs upstream's tests.
+- **Results depend on the Python version, and the package follows the one it runs in,** as the original does.
+  `argparse` texts of `detect_secrets.main` come from that Python. The installed commands are native and print what
+  3.12.3 prints.
+- **Unicode:** characters on which Python 3.8 to 3.15 disagree go to Python, and so does all text outside ASCII on a
+  Python with a newer Unicode.
+- **Gibberish scores** need Python 3.12's `sum`, so that filter runs in Python on older versions.
+- **PyYAML** other than 6.0, or a `SafeLoader` that a program changed, means that Python does the scan.
+- **A trap** in the library raises `bloody_secrets.NativeError`. It doesn't end the program or return a wrong result.
+- **Threads with less than 512 KB of stack** scan in Python.
+
+Known differences:
+
+- Upstream loads filters, and the patterns of `--exclude-*`, the first time it needs them. The library can't always
+  tell if a scan got that far. Programs notice only if they change `get_settings().filters` by hand without clearing
+  the caches: a filter then uses its older or newer settings, or `Invalid filter` is logged once more or less.
+- Settings that change while a generator of `scan_file` is half read apply to the next call, not to the rest of the
+  file.
+- A mock that is active when upstream would load its transformers doesn't affect them.
+- `scan_files` scans in threads, not processes, so code that counts processes sees none.
+
 ## Known gaps
 
 The port reports each of these. It never passes them off as "no secrets", except where noted.

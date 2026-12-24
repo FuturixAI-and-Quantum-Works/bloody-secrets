@@ -40,6 +40,19 @@ sudo install "$name/detect-secrets" "$name/detect-secrets-hook" /usr/local/bin/
 The scanner needs `git` to be installed. Custom plugins and filters need Python 3.8 or newer, and verification
 needs `curl`.
 
+### Python package
+
+The wheel has the commands and `import detect_secrets`, with the same modules, functions and results as the original.
+It isn't on PyPI yet. To build it for your machine, after the [setup](#develop):
+
+```sh
+tools/wheel.py                         # --musl for Alpine
+pip uninstall detect-secrets           # both use the same folder, so never install both
+pip install dist/bloody_secrets-*.whl
+```
+
+[Its own page](python/README.md) says when it is fast, and when it runs the original's Python code instead.
+
 ## Use
 
 ```sh
@@ -71,7 +84,8 @@ and on hundreds of thousands of random ones. The command line is complete, but a
 
 - Most of what the port can't do ends with exit status 70 and a message. A few rare differences are silent. Both
   are listed under [known gaps](docs/PARITY.md#known-gaps).
-- `import detect_secrets` from Python isn't possible yet.
+- The Python package runs the original's code where the native scanner can't give the same answer. The few
+  differences are [listed too](docs/PARITY.md#python-package).
 - Windows isn't supported. Linux on x86-64 and ARM, and macOS on ARM, are compared on every change.
 
 ## Speed
@@ -95,7 +109,7 @@ Without verification, on Linux. The numbers with an `x` say how many times as fa
 - **Times are medians**, and the large factors are rounded down. Python scanned Django once in each of three rounds.
 - **The static build** is about 1,000 times as fast as Python on Django with one worker per CPU.
 
-[How this was measured](docs/PLAN.md#performance)
+[How this was measured](docs/PLAN.md#performance), and [the same from Python](docs/PLAN.md#python-package)
 
 ## Develop
 
@@ -124,6 +138,11 @@ tools/parity.py         # compare with the original
 | `tools/fuzz.py --minutes 10 --seed 7` | Compare random runs of both programs and shrink what differs |
 | `tools/fuzz.py --upstream` | Compare runs made of the inputs of upstream's tests |
 | `tools/bench.py` | Time both programs |
+| `tools/wheel.py` | Build the Python package for this machine |
+| `tools/api_suite.py --python PYTHON` | Run upstream's own tests against the installed wheel |
+| `.venv-extras/bin/python tools/api_gate.py --ours PYTHON` | Compare random Python programs |
+| `PYTHON tools/api_host.py` | Check memory, `fork`, threads and traps |
+| `tools/bench.py --api PYTHON` | Time `import detect_secrets` |
 | `tools/release.sh` | Build, compare and pack a release for this machine |
 
 - [docs/PLAN.md](docs/PLAN.md): performance, module map and order of work
