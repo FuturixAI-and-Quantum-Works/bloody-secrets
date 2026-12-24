@@ -413,6 +413,10 @@ class SettingsProgram(Program):
             # several processes the odds aren't the original's. See docs/PARITY.md.
             most = 1
             plugins = [entry for entry in plugins if entry['name'] != 'Lazy']
+            if len(plugins) > 2:
+                # It notes which lines it sees, and how many of the next file it still gets is chance as well.
+                files.remove('raises.py')
+                files.append('raises.py')
         config = repr({'plugins_used': plugins, 'filters_used': wanted}).replace('{samples}', "' + SAMPLES + '")
         names = ', '.join(map(repr, files))
         self.say('try:')
