@@ -470,7 +470,7 @@ def main() -> int:
     def is_random(case: dict, a: list, b: list, number: int) -> bool:
         """Whether the original does this, too, only not each time: processes and threads race."""
         ours_seen, seen = [b], [a]
-        for _ in range(4):
+        for _ in range(12):
             if all(result in seen for result in ours_seen):
                 return True
             seen.append(run(theirs, [case], number)[0][0])

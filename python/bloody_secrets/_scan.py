@@ -431,6 +431,21 @@ def say(name: str, level: int, message: str) -> None:
 # Our versions of upstream's functions. `REPLACE` puts them in when a module has loaded.
 
 
+def has_allowlisted(scan, filename: str) -> bool:
+    """Whether upstream gets past `is_line_allowlisted` in this file, and so loads its filters."""
+    try:
+        with open(filename, 'rb') as f:
+            if not re.search(rb'(?i)(allow|white)list', f.read()):
+                return False
+        lines = [line.rstrip() for line in next(scan._get_lines_from_file(filename))]
+    except (OSError, StopIteration):
+        return False
+    return any(
+        scan.is_line_allowlisted(filename=filename, line=line, context=scan.get_code_snippet(lines, number))
+        for number, line in enumerate(lines, 1)
+    )
+
+
 def replace_scan(scan) -> None:
     from_file, from_line, from_diff = scan.scan_file, scan.scan_line, scan.scan_diff
     allowlisted = scan.scan_for_allowlisted_secrets_in_file
@@ -488,7 +503,7 @@ def replace_scan(scan) -> None:
         if allowlisted:
             scan.get_settings().disable_filters(ALLOWLIST)
             scan.get_filters.cache_clear()
-            if found:
+            if found or has_allowlisted(scan, filename):
                 scan.get_filters()
         if found:
             warm_up(filters, 'secret')
@@ -534,35 +549,39 @@ def replace_scan(scan) -> None:
 
     @wraps(from_diff)
     def scan_diff(diff):
-        from . import _mixed
         try:
             check()
             plugins = get_plugins('scan_diff')
             if not plugins:
                 raise Unsure('no plugins')
-            entries = read_plugins(plugins)
-            if None in entries:
-                raise Unsure('custom code in scan_diff')
-            cold = not scan.get_filters.cache_info().currsize
-            try:
-                _, paths = load_filters()
-            except Exception:
-                # Upstream reads the diff first, and may fail there.
-                raise Unsure('settings')
-            if None in paths:
-                raise Unsure('custom code in scan_diff')
-            read_filters(paths)
-            scanner = NATIVE.scanner(entries, ())
-            if cold:
-                # Upstream loads the filters once it has read the diff, if that works and there is a file in it.
-                scan.get_filters.cache_clear()
         except Unsure as error:
             give_up(str(error))
             yield from from_diff(diff)
             return
-        COUNTS['mixed'] += 1
+        from . import _mixed
+        # Upstream's code reads the diff. It loads the filters when it gets to the first file.
+        scanner, decided = None, False
         for filename, lines in scan._get_lines_from_diff(diff):
-            yield from _mixed.scan_lines(lines, filename, scanner, plugins)
+            if not decided:
+                decided = True
+                try:
+                    scanner = diff_scanner(plugins)
+                    COUNTS['mixed'] += 1
+                except Unsure as error:
+                    give_up(str(error))
+            if scanner is None:
+                yield from scan._process_line_based_plugins(lines, filename=filename)
+            else:
+                yield from _mixed.scan_lines(lines, filename, scanner, plugins)
+
+    def diff_scanner(plugins: list):
+        """:raises: Unsure"""
+        entries = read_plugins(plugins)
+        _, paths = load_filters()
+        if None in entries or None in paths:
+            raise Unsure('custom code in scan_diff')
+        read_filters(paths)
+        return NATIVE.scanner(entries, ())
 
     scan.scan_file = scan_file
     scan.scan_line = scan_line
