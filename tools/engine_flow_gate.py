@@ -38,7 +38,7 @@ def build_with_fakes() -> Path:
         shutil.copy(ROOT / name, top)
     for part in ('engine', 'model', 'state'):
         shutil.copytree(ROOT / 'src' / part, top / 'src' / part)
-    for name in ('engine_probe.blood', 'version.blood'):
+    for name in ('engine_probe.blood', 'maclog.blood', 'version.blood'):
         shutil.copy(ROOT / 'src' / name, top / 'src')
     shutil.copy(ROOT / 'tools/engine_fakes/fakes.blood', top / 'src')
     target = ['--target', os.environ['DS_TARGET']] if os.environ.get('DS_TARGET') else []
