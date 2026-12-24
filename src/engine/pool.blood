@@ -237,7 +237,9 @@ priv fn read_into(path: str, regular_only: bool, mut data: std.bytes.Bytes) -> b
     // Opening a pipe nobody writes to would hang, unless asked not to wait.
     let how: std.sys.OpenHow = if regular_only { .ReadNonBlock } else { .Read }
     try {
-        let fd = std.sys.Fs.open(path, how)?
+        // `openat`. musl's `open` makes a second system call for each file, which takes a lock all
+        // threads share. The mode is only for new files.
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 0)?
         defer std.sys.Fs.close_quiet(move fd)
         let about = std.sys.Fs.stat_fd(fd)?
         let regular = about.kind is .File
