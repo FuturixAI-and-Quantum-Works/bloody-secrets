@@ -55,6 +55,9 @@ PLAIN = {
 }
 FILTERS = {*PLAIN, *PATTERNS, BASELINE, WORD_LIST, GIBBERISH}
 
+# The versions of Unicode that `RARE` in src/api/careful.blood covers: Python 3.8 to 3.15.
+UNICODE = {'12.1.0', '13.0.0', '14.0.0', '15.0.0', '15.1.0', '16.0.0', '17.0.0'}
+
 # How many scanners to keep. Each configuration needs its own.
 KEPT = 16
 # Files a thread takes at a time, and files worth another thread.
@@ -115,6 +118,7 @@ class Native:
                         config[name] = options.pop(name)
                 config['filters'].append([path, options])
             config['rare'] = unicodedata.unidata_version != '15.0.0'
+            config['unknown'] = unicodedata.unidata_version not in UNICODE
             config['digits'] = key[2] != 4300
             while len(self.scanners) >= KEPT:
                 try:
