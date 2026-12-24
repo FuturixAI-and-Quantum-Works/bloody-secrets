@@ -69,6 +69,8 @@ priv struct FileEnds {}
 pub struct Answered {
     pub secrets: Vec<detect_secrets.model.Secret>,
     pub answers: Vec<str>,
+    /// Whether any plugin found anything, before the filters. Only then does the original load them.
+    pub reached: bool = false,
 }
 
 /// The original never got to these.
