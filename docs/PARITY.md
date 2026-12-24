@@ -35,6 +35,7 @@ baseline, label it, run the hook. It makes a differing case as small as it can a
 - For speed, the reference is loaded once and forks for each run, with one worker process. One in 50 cases,
   and every difference, also runs with the real program.
 - A run the port refuses with status 70 isn't counted as the same, but by its reason.
+- `timeout` counts runs in which the original took over 25 seconds. The case is stored, with what the port did.
 - `by seed` counts runs that are only the same under another hash seed (see "Allowed differences").
 - Everything runs in the network jail of `tools/verify_gate.py`, so runs without `-n` can't reach a service:
   they show what happens when nothing answers.
@@ -84,6 +85,9 @@ Each of these was measured, not guessed.
 - **Entropy** adds terms in charset order. Floating-point order matters at the limit and in the three
   decimals `--string` prints.
 - **`--only-allowlisted` crashes** on an empty file.
+- **The original sometimes never ends** when a worker process fails, for example on a broken `--exclude-lines`
+  with several files: 6 of 615 runs. Python's `Pool.terminate` then waits for a thread that waits for a lock.
+  The port ends with status 1.
 - **`-n` matters.** Without it, upstream sends what it finds to AWS, Slack, Stripe and others to
   check it. The harness points both programs at a closed proxy port.
 
@@ -116,6 +120,8 @@ Each of these was measured, not guessed.
 - **Merging the gibberish model again changes its scores.** The original does that once per
   configuration and once more in every worker, so a file can score differently alone than in a scan of
   several files. `tools/gibberish_rounds.py` checks every flow.
+  For what custom plugins find, `gibberish/` in `tools/python_gate.py` has a secret whose score tells the
+  number of merges.
 - Gibberish scores need Python 3.12's corrected `sum` and glibc's exact `log`.
 - An empty word list crashes the original the first time the filter runs.
 - With IGNORECASE, a class such as `[𐐀x]` doesn't match `𐐀` itself, and `(?a:\W)` at the start of a
