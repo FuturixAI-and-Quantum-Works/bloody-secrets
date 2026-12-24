@@ -25,6 +25,7 @@ class Direct(Bridge):
         self.scan = _scan.module('core.scan')
         self.settings = _scan.module('settings')
         self.filters = _scan.module('filters')
+        _scan.module('filters.common')
         self.base = _scan.module('plugins.base').BasePlugin
         self.original_lines = self.scan._process_line_based_plugins
         self.channel = self

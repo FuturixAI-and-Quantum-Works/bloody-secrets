@@ -5,6 +5,7 @@ import platform
 import sys
 
 from . import NativeError
+from ._scan import Unsure
 
 # Must match `VERSION` in src/api/api.blood.
 VERSION = 1
@@ -16,7 +17,7 @@ ALLOWLISTED = 1
 CPU_NEEDS = {'avx2', 'bmi1', 'bmi2', 'f16c', 'fma', 'abm', 'movbe'}
 
 
-class Refused(Exception):
+class Refused(Unsure):
     """The library leaves this to upstream's code."""
 
 
@@ -69,7 +70,7 @@ class Session:
         self.handle = library.bloody_open(config, len(config))
         if not self.handle:
             self.check_trap()
-            raise Refused
+            raise Refused("settings")
         self.buffer = ctypes.create_string_buffer(SIZE)
 
     def __del__(self) -> None:
@@ -92,7 +93,7 @@ class Session:
                 return ctypes.string_at(buffer, size)
         self.check_trap()
         if size == -2:
-            raise Refused
+            raise Refused("not sure")
         raise NativeError(f'the native library of bloody-secrets gave no answer ({size})')
 
 

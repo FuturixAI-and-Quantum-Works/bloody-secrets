@@ -13,6 +13,7 @@ import locale
 import logging
 import multiprocessing
 import os
+import re
 import sys
 import threading
 import unicodedata
@@ -20,6 +21,7 @@ import warnings
 from collections import Counter
 from collections import deque
 from functools import wraps
+from importlib import import_module
 
 from ._hook import WATCH
 
@@ -58,6 +60,9 @@ FILTERS = {*PLAIN, *PATTERNS, BASELINE, WORD_LIST, GIBBERISH}
 # The versions of Unicode that `RARE` in src/api/careful.blood covers: Python 3.8 to 3.15.
 UNICODE = {'12.1.0', '13.0.0', '14.0.0', '15.0.0', '15.1.0', '16.0.0', '17.0.0'}
 
+# A class of PyYAML gets its own when a program adds something to it.
+YAML_TABLES = {'yaml_constructors', 'yaml_multi_constructors', 'yaml_implicit_resolvers', 'yaml_path_resolvers'}
+
 # How many scanners to keep. Each configuration needs its own.
 KEPT = 16
 # Files a thread takes at a time, and files worth another thread.
@@ -84,6 +89,7 @@ class Native:
         # What `read_plugins`, `words_of` and `model_of` worked out last.
         self.plugins = self.words = self.model = None
         self.classes = None
+        self.yaml_version = None
 
     def load(self):
         """:raises: Unsure"""
@@ -118,6 +124,7 @@ class Native:
                         config[name] = options.pop(name)
                 config['filters'].append([path, options])
             config['rare'] = unicodedata.unidata_version != '15.0.0'
+            config['merges'] = not re.match(r'6\.0(\.[1-3])?$', NATIVE.yaml_version)
             config['unknown'] = unicodedata.unidata_version not in UNICODE
             config['digits'] = key[2] != 4300
             while len(self.scanners) >= KEPT:
@@ -142,7 +149,36 @@ get_digits = getattr(sys, 'get_int_max_str_digits', lambda: 0)
 
 
 def module(name: str):
-    return WATCH.modules[f'detect_secrets.{name}']
+    name = f'detect_secrets.{name}'
+    try:
+        return WATCH.modules[name]
+    except KeyError:
+        # Upstream loads many of its modules only when it needs them.
+        import_module(name)
+        return WATCH.modules[name]
+
+
+def is_usual_yaml() -> bool:
+    """Whether PyYAML reads files as the library does. Programs can teach `SafeLoader` new tags, and older versions
+    read some numbers differently."""
+    yaml = sys.modules.get('yaml')
+    if yaml is None:
+        # Upstream's code would load it now, which takes longer than all the rest.
+        if NATIVE.yaml_version is None:
+            from importlib.util import find_spec
+            with open(find_spec('yaml').origin, encoding='utf-8') as f:
+                found = re.search(r"^__version__ = '(.+)'$", f.read(), re.M)
+            NATIVE.yaml_version = found[1] if found else ''
+        return NATIVE.yaml_version.startswith('6.0')
+    try:
+        NATIVE.yaml_version = yaml.__version__
+        return (
+            yaml.__version__.startswith('6.0') and YAML_TABLES.isdisjoint(vars(yaml.SafeLoader))
+            and len(yaml.constructor.SafeConstructor.yaml_constructors) == 13
+            and len(yaml.resolver.Resolver.yaml_implicit_resolvers) == 30
+        )
+    except AttributeError:
+        return False
 
 
 def check() -> None:
@@ -158,6 +194,8 @@ def check() -> None:
         raise Unsure('locale')
     if NATIVE.missing:
         raise Unsure('no library')
+    if not is_usual_yaml():
+        raise Unsure('PyYAML')
 
 
 def check_names(names: list) -> None:
@@ -221,6 +259,20 @@ def path_of(function):
     return path if name in WATCH.modules and vars(WATCH.modules[name]).get(attribute) is function else None
 
 
+def load_filters() -> tuple:
+    """Upstream's filter functions, and the path of each if it is one the library knows.
+
+    :raises: Unsure
+    """
+    settings = module('settings')
+    functions = settings.get_filters()
+    if [f.path for f in functions] != list(settings.get_settings().filters):
+        # The settings have changed without `cache_clear`, and upstream notices only at some places. Or a filter
+        # can't be loaded, which upstream logs each time it tries.
+        raise Unsure('filters')
+    return functions, [path_of(f) for f in functions]
+
+
 def read_filters(paths: list) -> tuple:
     """The path and options of each filter, `None` for one the library doesn't have.
 
@@ -230,7 +282,9 @@ def read_filters(paths: list) -> tuple:
 
 
 def read_filter(path: str):
-    config = module('settings').get_settings().filters.get(path, {})
+    config = module('settings').get_settings().filters.get(path)
+    if config is None:
+        raise Unsure('settings')
     if path in PATTERNS:
         cached = getattr(module('filters.regex'), PATTERNS[path])
         # The filter keeps what it read first.
@@ -239,6 +293,12 @@ def read_filter(path: str):
         else:
             patterns = config.get('pattern')
         if type(patterns) is not list or not all(type(p) is str for p in patterns):
+            raise Unsure('settings')
+        try:
+            for pattern in patterns:
+                # Python keeps what it compiled.
+                re.compile(pattern)
+        except re.error:
             raise Unsure('settings')
         return path, (('pattern', Texts(patterns)),)
     if path == BASELINE:
@@ -298,15 +358,31 @@ def model_of(model, limit):
     return GIBBERISH, (('limit', limit), ('model', last[1]))
 
 
-def warm_up(filters: tuple) -> None:
-    """These filters read their settings on their first call and keep them. So let them."""
-    regex, common = module('filters.regex'), module('filters.common')
+def is_cold(filters: tuple, *names: str) -> bool:
+    """Whether one of these filters, by the last word of their names, has yet to read its settings."""
+    for path, options in filters:
+        if options and path.rpartition('_')[2] in names:
+            if path == BASELINE:
+                cached = module('filters.common')._get_baseline_filename
+            elif path in PATTERNS:
+                cached = getattr(module('filters.regex'), PATTERNS[path])
+            else:
+                continue
+            if not cached.cache_info().currsize:
+                return True
+    return False
+
+
+def warm_up(filters: tuple, *names: str) -> None:
+    """These filters read their settings on their first call and keep them, even if the settings then change.
+    The library has called them in its own way, so let them do that."""
     for path, _ in filters:
-        if path in PATTERNS:
-            if not getattr(regex, PATTERNS[path]).cache_info().currsize:
-                getattr(regex, path.rpartition('.')[2])('')
-        elif path == BASELINE and not common._get_baseline_filename.cache_info().currsize:
-            common.is_baseline_file('')
+        if path in PATTERNS and path.rpartition('_')[2] in names and is_cold(((path, True),), *names):
+            try:
+                getattr(module('filters.regex'), path.rpartition('.')[2])('')
+            except re.error:
+                # The settings changed since the filter was read.
+                pass
 
 
 def plan(plugins: tuple, filters: tuple):
@@ -365,8 +441,7 @@ def replace_scan(scan) -> None:
                 if plugins is None:
                     yield from upstream(filename)
                 return
-            functions = scan.get_filters()
-            paths = [path_of(f) for f in functions]
+            functions, paths = load_filters()
             entries = read_plugins(plugins)
             filters = read_filters([p for p in paths if not (allowlisted and p == ALLOWLIST)])
             scanner = plan(entries, filters)
@@ -374,6 +449,9 @@ def replace_scan(scan) -> None:
                 from . import _mixed
                 COUNTS['mixed'] += 1
                 yield from _mixed.scan_file(filename, entries, functions, paths, allowlisted)
+                return
+            if is_cold(filters, 'file') and scan._is_filtered_out(['filename'], filename=filename):
+                COUNTS['native'] += 1
                 return
             from . import _native
             answer = json.loads(scanner.run(
@@ -388,7 +466,7 @@ def replace_scan(scan) -> None:
             yield from upstream(filename)
             return
         COUNTS['native'] += 1
-        warm_up(filters)
+        warm_up(filters, 'line')
         if found is None:
             return
         if found == 1:
@@ -397,8 +475,15 @@ def replace_scan(scan) -> None:
         if allowlisted:
             scan.get_settings().disable_filters(ALLOWLIST)
             scan.get_filters.cache_clear()
+            if found:
+                scan.get_filters()
+        if found:
+            warm_up(filters, 'secret')
         for line_number, kind, value in found:
             yield scan.PotentialSecret(type=kind, filename=filename, secret=value, line_number=line_number)
+            # Upstream goes on with the next line now, which loads these if the caller has cleared the caches.
+            scan.get_filters()
+            scan.get_plugins()
 
     @wraps(from_line)
     def scan_line(line):
@@ -427,7 +512,7 @@ def replace_scan(scan) -> None:
         COUNTS['native'] += 1
         if reached:
             scan.get_filters()
-            warm_up(filters)
+            warm_up(filters, 'secret')
         for kind, value in found:
             yield scan.PotentialSecret(type=kind, filename='adhoc-string-scan', secret=value, line_number=0)
 
@@ -442,9 +527,14 @@ def replace_scan(scan) -> None:
             entries = read_plugins(plugins)
             if None in entries:
                 raise Unsure('custom code in scan_diff')
-            functions = scan.get_filters()
-            if None in map(path_of, functions):
+            try:
+                _, paths = load_filters()
+            except Exception:
+                # Upstream reads the diff first, and may fail there.
+                raise Unsure('settings')
+            if None in paths:
                 raise Unsure('custom code in scan_diff')
+            read_filters(paths)
             scanner = NATIVE.scanner(entries, ())
         except Unsure as error:
             give_up(str(error))
@@ -476,14 +566,18 @@ def replace_collection(collection) -> None:
                 raise Unsure('something was replaced')
             if num_processors and (type(num_processors) is not int or num_processors < 1):
                 raise Unsure('num_processors')
-            names = list(filenames)
-            if self.root != '':
-                names = [os.path.join(self.root, filename) for filename in filenames]
-            check_names(names)
             settings = module('settings')
+            # Upstream's first step. What it raises, it raises here.
+            config = settings.get_settings().json()
             if not settings.get_plugins():
                 raise Unsure('no plugins')
-            config = settings.get_settings().json()
+            names = list(filenames)
+            if self.root != '':
+                try:
+                    names = [os.path.join(self.root, filename) for filename in filenames]
+                except (TypeError, ValueError):
+                    raise Unsure('file name')
+            check_names(names)
             entries = read_plugins(settings.get_plugins())
             filters = read_child_filters(config)
             scanner = plan(entries, filters)
