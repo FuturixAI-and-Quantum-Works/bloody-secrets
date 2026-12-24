@@ -165,7 +165,11 @@ def build_musl(out: Path) -> str:
         script = WORK / 'atomics.ld'
         script.write_text('SECTIONS { .old_cpu : { __aarch64_have_lse_atomics = .; BYTE(0) } } INSERT AFTER .data;\n')
         found = subprocess.run([CC, '--print-libgcc-file-name'], check=True, capture_output=True, text=True).stdout
-        helpers = [found.strip(), f'-Wl,-T,{script}']
+        atomics = WORK / 'atomics.a'
+        shutil.copy(found.strip(), atomics)
+        # The part that asks.
+        run('ar', 'd', atomics, 'lse-init.o')
+        helpers = [f'-Wl,-T,{script}', atomics]
     run(
         CC, f'--target={target}', '-nostdlib', '-shared', '-o', out / 'libbloody.so', musl / 'crti.o',
         '-Wl,--whole-archive', archive, '-Wl,--no-whole-archive', *helpers, f'-L{WORK}', f'-l:{libc}', musl / 'crtn.o',
