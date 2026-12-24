@@ -10,45 +10,47 @@ pub fn main() -> u8
 needs {
     std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio,
 } fails { std.sys.IoError } {
-    let args = std.os.args()
-    let plugins: Vec<str> = []
-    let filters: Vec<str> = []
-    let files: Vec<str> = []
-    let string: Option<str> = .None
-    let how: detect_secrets.python.How = .Together
-    let cores: u64 = 0
-    let i: u64 = 0
-    while i < args.len() {
-        let word = args[i].clone()
-        i += 1
-        if word == "scan" || word == "-n" { continue }
-        if word == "--only-allowlisted" { how = .Allowlisted; continue }
-        if !word.starts_with("-") { files.push(word); continue }
-        if i == args.len() { return usage() }
-        let value = args[i].clone()
-        i += 1
-        if word == "-c" { cores = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => return usage() } }
-        else if word == "-p" { plugins.push(value) }
-        else if word == "-f" { filters.push(if value.contains("::") && !value.starts_with("file://") { "file://$value" } else { value }) }
-        else if word == "--string" { string = .Some(value) }
-        else { return usage() }
-    }
-    let argv: Vec<str> = ["detect-secrets"]
-    for a in args { argv.push(a.clone()) }
-    provide { std.tasks.PoolTasks, detect_secrets.engine.Offline } {
-        try {
-            let python = detect_secrets.python.start(argv, false, cores)?
-            defer python.close()
-            std.sys.Stdio.write_out(scan(python, plugins, filters, files, string, how)?)?
-            0
-        } catch {
-            detect_secrets.python.Error.Crash { message } => fatal(message, 1),
-            detect_secrets.python.Error.Rejected { message } => fatal("error: $message", 1),
-            detect_secrets.python.Error.Unsupported { message } => fatal(message, 70),
-            detect_secrets.python.Error.Exit { status } => status,
-            detect_secrets.detect.Error { message } => fatal(message, 70),
-            detect_secrets.filters.Error { message } => fatal(message, 70),
-            _ => ?
+    provide { detect_secrets.maclog.MathSys } {
+        let args = std.os.args()
+        let plugins: Vec<str> = []
+        let filters: Vec<str> = []
+        let files: Vec<str> = []
+        let string: Option<str> = .None
+        let how: detect_secrets.python.How = .Together
+        let cores: u64 = 0
+        let i: u64 = 0
+        while i < args.len() {
+            let word = args[i].clone()
+            i += 1
+            if word == "scan" || word == "-n" { continue }
+            if word == "--only-allowlisted" { how = .Allowlisted; continue }
+            if !word.starts_with("-") { files.push(word); continue }
+            if i == args.len() { return usage() }
+            let value = args[i].clone()
+            i += 1
+            if word == "-c" { cores = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => return usage() } }
+            else if word == "-p" { plugins.push(value) }
+            else if word == "-f" { filters.push(if value.contains("::") && !value.starts_with("file://") { "file://$value" } else { value }) }
+            else if word == "--string" { string = .Some(value) }
+            else { return usage() }
+        }
+        let argv: Vec<str> = ["detect-secrets"]
+        for a in args { argv.push(a.clone()) }
+        provide { std.tasks.PoolTasks, detect_secrets.engine.Offline } {
+            try {
+                let python = detect_secrets.python.start(argv, false, cores)?
+                defer python.close()
+                std.sys.Stdio.write_out(scan(python, plugins, filters, files, string, how)?)?
+                0
+            } catch {
+                detect_secrets.python.Error.Crash { message } => fatal(message, 1),
+                detect_secrets.python.Error.Rejected { message } => fatal("error: $message", 1),
+                detect_secrets.python.Error.Unsupported { message } => fatal(message, 70),
+                detect_secrets.python.Error.Exit { status } => status,
+                detect_secrets.detect.Error { message } => fatal(message, 70),
+                detect_secrets.filters.Error { message } => fatal(message, 70),
+                _ => ?
+            }
         }
     }
 }
@@ -67,7 +69,7 @@ fn scan(
     python: detect_secrets.python.Session, plugins: Vec<str>, filters: Vec<str>, files: Vec<str>, string: Option<str>,
     how: detect_secrets.python.How,
 ) -> str
-needs { detect_secrets.engine.Checking, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.tasks.Tasks }
+needs { detect_secrets.maclog.MathSys, detect_secrets.engine.Checking, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.tasks.Tasks }
 fails { detect_secrets.detect.Error, detect_secrets.filters.Error, detect_secrets.python.Error } {
     let settings = detect_secrets.state.default_settings(.Plain)
     let _ = detect_secrets.state.remove_entry(mut settings.filters, detect_secrets.state.FILTER_VERIFICATION)

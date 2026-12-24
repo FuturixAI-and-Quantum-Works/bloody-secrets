@@ -3,13 +3,15 @@ namespace detect_secrets.filters_probe
 
 /// Args: MODE FILE. See each mode for its input; strings are hex so that they can hold anything.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    try { run()? } catch {
-        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("filters-probe: cannot read or write $path"); 1 }
-        std.Malformed { .. } => { std.sys.Stdio.eprintln("filters-probe: input is not valid UTF-8 or hex"); 1 }
+    provide { detect_secrets.maclog.MathSys } {
+        try { run()? } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("filters-probe: cannot read or write $path"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("filters-probe: input is not valid UTF-8 or hex"); 1 }
+        }
     }
 }
 
-fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+fn run() -> u8 needs { detect_secrets.maclog.MathSys, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     if args.len() != 2 {
         std.sys.Stdio.eprintln("usage: filters-probe regex|pcre|filters|scores|lower FILE")
@@ -107,7 +109,7 @@ fn number(digits: str) -> u64 { std.num.parse_u64(digits) ?? 0 }
 /// last of `words` and `models` is the current one. Output: `ok` and the invalid filters, or
 /// `error MESSAGE`. Queries, all with hex text: `F name`, `L name line previous`,
 /// `S name plugin lo hi line previous`, `A name line previous`. Output: `0`, `1` or `stopped WHY`.
-fn run_filters(input: str, mut out: std.bytes.Bytes) fails { std.Malformed } {
+fn run_filters(input: str, mut out: std.bytes.Bytes) needs { detect_secrets.maclog.MathSys } fails { std.Malformed } {
     let current: Option<detect_secrets.filters.Filters> = .None
     let work: Option<detect_secrets.filters.Work> = .None
     for line in input.lines() {
@@ -163,7 +165,7 @@ fn run_filters(input: str, mut out: std.bytes.Bytes) fails { std.Malformed } {
     }
 }
 
-fn configure(json: str) -> detect_secrets.filters.Filters fails { detect_secrets.filters.Error } {
+fn configure(json: str) -> detect_secrets.filters.Filters needs { detect_secrets.maclog.MathSys } fails { detect_secrets.filters.Error } {
     let root = std.json.decode_value_bytes(json, 64) catch {
         std.json.Bad { .. } => { fail detect_secrets.filters.Error { message: "probe: bad JSON" } }
     }
@@ -237,7 +239,7 @@ fn convert(v: std.json.Value) -> detect_secrets.pyjson.Value {
 
 /// Input: `M<TAB>config` lines as above, each followed by hex texts that `str.lower` was applied
 /// to. Output: `ok` or `error`, then the bits of each score.
-fn run_scores(input: str, mut out: std.bytes.Bytes) fails { std.Malformed } {
+fn run_scores(input: str, mut out: std.bytes.Bytes) needs { detect_secrets.maclog.MathSys } fails { std.Malformed } {
     let filters: Option<detect_secrets.filters.Filters> = .None
     for line in input.lines() {
         if line.starts_with("M\t") {

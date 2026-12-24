@@ -20,22 +20,24 @@ namespace detect_secrets.engine_probe
 ///   text) or `string` (FILE is the string).
 /// - `time CORES` times the stages of a scan of the working directory.
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let args = std.os.args()
-    provide { std.tasks.PoolTasks, detect_secrets.engine.Offline } {
-        try {
-            if args.len() >= 4 && args[0] == "list" { list(args)?; return 0 }
-            if args.len() == 2 && args[0] == "index" { return index(args[1])? }
-            if args.len() == 2 && args[0] == "lines" { lines(args[1])?; return 0 }
-            if args.len() == 2 && args[0] == "paths" { paths(args[1])?; return 0 }
-            if args.len() >= 4 && args[0] == "scan" { return scan(args)? }
-            if args.len() == 2 && args[0] == "time" { return time(std.num.parse_u64(args[1])?)? }
-        } catch {
-            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("engine-probe: $path"); return 1 }
-            std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("engine-probe: bad number or text"); return 2 }
+    provide { detect_secrets.maclog.MathSys } {
+        let args = std.os.args()
+        provide { std.tasks.PoolTasks, detect_secrets.engine.Offline } {
+            try {
+                if args.len() >= 4 && args[0] == "list" { list(args)?; return 0 }
+                if args.len() == 2 && args[0] == "index" { return index(args[1])? }
+                if args.len() == 2 && args[0] == "lines" { lines(args[1])?; return 0 }
+                if args.len() == 2 && args[0] == "paths" { paths(args[1])?; return 0 }
+                if args.len() >= 4 && args[0] == "scan" { return scan(args)? }
+                if args.len() == 2 && args[0] == "time" { return time(std.num.parse_u64(args[1])?)? }
+            } catch {
+                std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("engine-probe: $path"); return 1 }
+                std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("engine-probe: bad number or text"); return 2 }
+            }
         }
+        std.sys.Stdio.eprintln("usage: engine-probe list|lines|paths|time ...")
+        2
     }
-    std.sys.Stdio.eprintln("usage: engine-probe list|lines|paths|time ...")
-    2
 }
 
 fn index(dir: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
@@ -59,7 +61,7 @@ fails { std.sys.IoError, std.Malformed, std.Overflow } {
     std.sys.Stdio.write_out(out)?
 }
 
-fn scan(args: Vec<str>) -> u8 needs { detect_secrets.engine.Checking, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+fn scan(args: Vec<str>) -> u8 needs { detect_secrets.maclog.MathSys, detect_secrets.engine.Checking, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let settings = detect_secrets.state.default_settings(.Plain)
     let words = std.text.split_views(args[1], "+")
@@ -183,7 +185,7 @@ fn paths(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError,
 }
 
 fn time(cores: u64) -> u8
-needs { detect_secrets.engine.Checking, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+needs { detect_secrets.maclog.MathSys, detect_secrets.engine.Checking, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 fails { std.sys.IoError } {
     let t0 = std.perf.now_ns()
     let files = detect_secrets.engine.list_files_with(["."], false, "", cores)?

@@ -64,10 +64,6 @@ always with Python 3.12.3. Linux arm64 has no differences of its own. On macOS:
 - **Python starts worker processes afresh**, where Linux copies the main process. So with several files, `-v` says
   nothing about them, the gibberish model is merged only once, with other scores than on Linux, and files with
   custom code are loaded again in every worker. The port does the same.
-- **Apple's `log` isn't glibc's.** For some numbers it gives the next `f64`, and the port has glibc's everywhere, as
-  the code that scans may not call the C library. So an entropy or gibberish score can differ in its last bits. That
-  changes an answer only if a score is that close to a limit. Entropies of exactly 3.0 and 4.5, the default limits,
-  come from logarithms of powers of two, and the gate checks that those are equal.
 - **The port always asks git** for the files of a repository, because `src/engine/git_find.blood` knows the rules
   of git on Linux only.
 
@@ -129,7 +125,10 @@ Each of these was measured, not guessed.
   the signature. Hashes in baselines depend on this.
 - `172.16x` and `172.2xx` addresses count as private, although they aren't.
 - Long s and the Kelvin sign match `s` and `k` in rules that ignore case.
-- Entropy needs glibc's exact `log`. Blood's `ln` can differ in the last bit, so `src/detect` has its own.
+- Entropy needs the exact `log` that Python calls: the last bit decides whether a string passes whose entropy is
+  exactly the limit, such as a hex string of 24 characters with counts of 9, 3, 3 and nine times 1. On Linux that is
+  glibc's, which `src/detect` computes itself, as Blood's `ln` can differ in the last bit. On macOS it is the
+  system's, the only C function that the code that scans may call: `src/maclog.blood`.
 - `int()` refuses more than 4,300 digits, which affects hex entropy and numbers in JWTs.
 - A JWT whose JSON nests 9,988 levels crashes the original.
 
@@ -140,7 +139,8 @@ Each of these was measured, not guessed.
   several files. `tools/gibberish_rounds.py` checks every flow.
   For what custom plugins find, `gibberish/` in `tools/python_gate.py` has a secret whose score tells the
   number of merges.
-- Gibberish scores need Python 3.12's corrected `sum` and glibc's exact `log`.
+- Gibberish scores need Python 3.12's corrected `sum` and the same `log` as entropy. The tables of the
+  built-in model have glibc's logarithms, so on macOS the port computes them from the model's counts instead.
 - An empty word list crashes the original the first time the filter runs.
 - With IGNORECASE, a class such as `[𐐀x]` doesn't match `𐐀` itself, and `(?a:\W)` at the start of a
   pattern can't match a letter outside ASCII. `\B` never matches an empty string.

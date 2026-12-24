@@ -54,7 +54,7 @@ fn Desk.new(scanner: detect_secrets.engine.Scanner, inputs: detect_secrets.filte
 /// Sends an operation, answers questions until its reply comes, and returns that. `.None` if the other
 /// side is gone.
 fn Desk.serve(mut d: Desk, link: Link, message: std.bytes.Bytes) -> Option<detect_secrets.pyjson.Value>
-needs { detect_secrets.engine.Checking, std.os.Libc, std.sys.Fs } {
+needs { detect_secrets.maclog.MathSys, detect_secrets.engine.Checking, std.os.Libc, std.sys.Fs } {
     try {
         link.send(message, "")?
         while true {
@@ -99,7 +99,7 @@ priv fn send_raise(link: Link, kind: str, message: str) needs { std.os.Libc } fa
 }
 
 /// The first lines `_get_lines_from_file` yields, with what the port knows about them.
-priv fn Desk.answer_lines(mut d: Desk, link: Link) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+priv fn Desk.answer_lines(mut d: Desk, link: Link) needs { detect_secrets.maclog.MathSys, std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
     let .Some(data) = detect_secrets.engine.read_file(d.ask.file, false) else { return send_kind(link, "missing")? }
     if !detect_secrets.engine.decode_in_place(mut data) { return send_kind(link, "binary")? }
     let text = data.view_of()
@@ -123,7 +123,7 @@ priv fn Desk.answer_lines(mut d: Desk, link: Link) needs { std.os.Libc, std.sys.
 }
 
 /// The lines of the second attempt, for a file of no known type in which nothing was found.
-priv fn Desk.answer_eager(mut d: Desk, link: Link) needs { std.os.Libc } fails { std.os.Errno } {
+priv fn Desk.answer_eager(mut d: Desk, link: Link) needs { detect_secrets.maclog.MathSys, std.os.Libc } fails { std.os.Errno } {
     if !(detect_secrets.detect.file_type(d.ask.file) is .Other) { return send_kind(link, "none")? }
     d.made.clear()
     if !detect_secrets.transform.ini.transform(d.raw.file_text(), true, mut d.made) || d.made.len() == 0 {
@@ -132,7 +132,7 @@ priv fn Desk.answer_eager(mut d: Desk, link: Link) needs { std.os.Libc } fails {
     d.send_lines(link, true)?
 }
 
-priv fn Desk.send_lines(mut d: Desk, link: Link, made: bool) needs { std.os.Libc } fails { std.os.Errno } {
+priv fn Desk.send_lines(mut d: Desk, link: Link, made: bool) needs { detect_secrets.maclog.MathSys, std.os.Libc } fails { std.os.Errno } {
     if made { d.made.rstrip() }
     let m = std.bytes.Bytes.new()
     m.push_str("{\"kind\": \"lines\"")
@@ -159,7 +159,7 @@ priv fn Desk.send_lines(mut d: Desk, link: Link, made: bool) needs { std.os.Libc
 }
 
 /// Adds the built-in plugins' findings and the lines to skip. False if anything went wrong.
-priv fn Desk.push_search(mut d: Desk, made: bool, mut out: std.bytes.Bytes) -> bool {
+priv fn Desk.push_search(mut d: Desk, made: bool, mut out: std.bytes.Bytes) -> bool needs { detect_secrets.maclog.MathSys } {
     let kind = detect_secrets.detect.file_type(d.ask.file)
     if made { search(d.scanner, d.ask, kind, d.made, mut d.detect, mut d.filters, mut d.hits, mut out) }
     else { search(d.scanner, d.ask, kind, d.raw, mut d.detect, mut d.filters, mut d.hits, mut out) }
@@ -169,7 +169,7 @@ priv fn search(
     scanner: detect_secrets.engine.Scanner, ask: Ask, kind: detect_secrets.model.FileType,
     lines: detect_secrets.model.Lines, mut detect: detect_secrets.detect.Work,
     mut filters: detect_secrets.filters.Work, mut hits: Vec<detect_secrets.model.Hit>, mut out: std.bytes.Bytes,
-) -> bool {
+) -> bool needs { detect_secrets.maclog.MathSys } {
     if scanner.filters.needs_every_line() { return false }
     hits.clear()
     scanner.detectors.scan(lines, kind, mut detect, mut hits)
@@ -231,7 +231,7 @@ priv fn line_before(lines: detect_secrets.model.Lines, at: u64, allowlisted: boo
 }
 
 /// Whether the word list or gibberish filter, whose files only the port reads, ignores `secret`.
-priv fn Desk.answer_filter(mut d: Desk, link: Link, path: str, secret: str) needs { std.os.Libc } fails { std.os.Errno } {
+priv fn Desk.answer_filter(mut d: Desk, link: Link, path: str, secret: str) needs { detect_secrets.maclog.MathSys, std.os.Libc } fails { std.os.Errno } {
     let at = d.solo.find_index({ s => s.path == path })
     if at.is_none() {
         let settings = detect_secrets.model.Settings { profile: d.scanner.settings.profile }

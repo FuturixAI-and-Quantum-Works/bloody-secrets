@@ -31,7 +31,7 @@ fn crash(message: str) -> Stop { .Crash(message.clone()) }
 /// Nothing is ever sent over the network. The original may verify a secret while it looks for it, but
 /// never uses the answer. `argv` is what custom filters find in `sys.argv`.
 pub fn run(files: Vec<str>, flags: Flags, profile: detect_secrets.model.Profile, argv: Vec<str>)
-needs {
+needs { detect_secrets.maclog.MathSys,
     std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.tasks.Tasks,
 } fails { Stop, std.sys.IoError } {
     let screen = new_screen()
@@ -50,7 +50,7 @@ needs {
 
 /// `handle_audit_action`.
 fn choose(files: Vec<str>, flags: Flags, profile: detect_secrets.model.Profile, mut loader: Loader, mut screen: Screen)
-needs {
+needs { detect_secrets.maclog.MathSys,
     std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.tasks.Tasks,
 } fails { Stop, std.sys.IoError } {
     if flags.diff && !flags.stats && !flags.report { return compare(files[0], files[1], profile, mut loader, mut screen)? }
@@ -101,7 +101,7 @@ const NO_LINES: str = "ERROR: No line numbers found in baseline! Line numbers ar
 fn label(
     filename: str, move secrets: detect_secrets.state.Collection, settings: detect_secrets.model.Settings,
     mut screen: Screen,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+) needs { detect_secrets.maclog.MathSys, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
     trim(mut secrets)
     let items = items_of(secrets)
     items.retain({ i => i.secret.is_secret.is_none() })

@@ -47,12 +47,13 @@ priv fn add_count(mut row: Row, next: str, count: i64) {
 }
 
 /// Merges `models` in order, as repeated calls of `initialize` do. `.None` is the built-in model.
-priv fn load_model(models: Vec<Option<Vec<u8>>>) -> Model fails { Error } {
+priv fn load_model(models: Vec<Option<Vec<u8>>>) -> Model needs { detect_secrets.maclog.MathSys } fails { Error } {
     let built_in = true
     for m in models {
         if m.is_some() { built_in = false }
     }
-    if built_in && models.len() >= 1 && models.len() <= 3 {
+    // The tables have glibc's logarithms.
+    if built_in && !std.os.macos() && models.len() >= 1 && models.len() <= 3 {
         return Model { ready: models.len(), charset: [], scores: [], broken: .None }
     }
     let rows: Vec<Row> = []
@@ -114,7 +115,7 @@ priv fn merge(text: [u8], mut rows: Vec<Row>, mut charset: Vec<u32>) fails { Err
 }
 
 /// `Model.normalize`.
-priv fn normalise(rows: Vec<Row>, move charset: Vec<u32>) -> Model fails { Error } {
+priv fn normalise(rows: Vec<Row>, move charset: Vec<u32>) -> Model needs { detect_secrets.maclog.MathSys } fails { Error } {
     charset.sort_unstable()
     charset.dedup()
     let n = charset.len()
@@ -234,7 +235,8 @@ priv fn score(model: Model, lowered: [u8]) -> Option<f64> {
 /// `log` of glibc 2.39 on a CPU with FMA, for normal positive `x`. Blood's own `ln` can differ in
 /// the last bit. The order of operations is the compiled library's.
 @overflow(wrap)
-priv fn log(x: f64) -> f64 {
+priv fn log(x: f64) -> f64 needs { detect_secrets.maclog.MathSys } {
+    if std.os.macos() { return detect_secrets.maclog.MathSys.log(x) }
     let ix = x.to_bits()
     if ix == 0x3ff0000000000000 { return 0.0 }
     if ix - 0x3fee000000000000 < 0x3090000000000 {

@@ -1,25 +1,27 @@
 namespace detect_secrets.engine
 
 test "a scan without network never passes a secret off as unverified" {
-    let settings = detect_secrets.state.default_settings(.Plain)
-    let detectors = detect_secrets.detect.Detectors.new(settings)?
-    let filters = detect_secrets.filters.Filters.new(settings, detect_secrets.filters.Inputs {})?
-    let s = Scanner { settings, detectors, filters }
-    s.asks = s.settings.plugins.map({ p => p.name == "TelegramBotTokenDetector" })
-    let work = Work.new(s)
-    let out: Vec<detect_secrets.model.Secret> = []
-    s.scan_bytes("a.txt", "nothing here\n", mut work, mut out)?
-    assert out.is_empty()
-    let token: str = "110201543:"
-    for _ in 0..8 { token.push("Aa0_") }
-    token.push("xyz")
-    assert (try s.scan_bytes("a.txt", token, mut work, mut out)) is .Err(_)
-    s.asks = []
-    s.scan_bytes("a.txt", token, mut work, mut out)?
-    assert out.len() == 1
+    provide { detect_secrets.maclog.MathSys } {
+        let settings = detect_secrets.state.default_settings(.Plain)
+        let detectors = detect_secrets.detect.Detectors.new(settings)?
+        let filters = detect_secrets.filters.Filters.new(settings, detect_secrets.filters.Inputs {})?
+        let s = Scanner { settings, detectors, filters }
+        s.asks = s.settings.plugins.map({ p => p.name == "TelegramBotTokenDetector" })
+        let work = Work.new(s)
+        let out: Vec<detect_secrets.model.Secret> = []
+        s.scan_bytes("a.txt", "nothing here\n", mut work, mut out)?
+        assert out.is_empty()
+        let token: str = "110201543:"
+        for _ in 0..8 { token.push("Aa0_") }
+        token.push("xyz")
+        assert (try s.scan_bytes("a.txt", token, mut work, mut out)) is .Err(_)
+        s.asks = []
+        s.scan_bytes("a.txt", token, mut work, mut out)?
+        assert out.len() == 1
+    }
 }
 
-fn scanner(exclude: str) -> Scanner fails { detect_secrets.detect.Error, detect_secrets.filters.Error } {
+fn scanner(exclude: str) -> Scanner needs { detect_secrets.maclog.MathSys } fails { detect_secrets.detect.Error, detect_secrets.filters.Error } {
     let settings = detect_secrets.state.default_settings(.Plain)
     detect_secrets.state.set_patterns(mut settings, exclude, ["("])
     Scanner {
@@ -30,7 +32,7 @@ fn scanner(exclude: str) -> Scanner fails { detect_secrets.detect.Error, detect_
 }
 
 /// The number of secrets, or `.None` if the scan failed.
-fn count(s: Scanner, text: str, mut work: Work) -> Option<u64> {
+fn count(s: Scanner, text: str, mut work: Work) -> Option<u64> needs { detect_secrets.maclog.MathSys } {
     let out: Vec<detect_secrets.model.Secret> = []
     try { s.scan_bytes("a.txt", text, mut work, mut out)? } catch {
         ScanError.Crash { .. } | ScanError.Unsupported { .. } => return .None
@@ -39,17 +41,21 @@ fn count(s: Scanner, text: str, mut work: Work) -> Option<u64> {
 }
 
 test "a failed file leaves nothing behind for the next one" {
-    let s = scanner(detect_secrets.state.FILTER_EXCLUDE_SECRET)?
-    let work = Work.new(s)
-    assert count(s, "password = 'hunter2hunter'\n", mut work) is .None
-    assert count(s, "nothing\n", mut work) == .Some(0)
-    assert count(s, "password = 'hunter2hunter'\n", mut work) is .None
+    provide { detect_secrets.maclog.MathSys } {
+        let s = scanner(detect_secrets.state.FILTER_EXCLUDE_SECRET)?
+        let work = Work.new(s)
+        assert count(s, "password = 'hunter2hunter'\n", mut work) is .None
+        assert count(s, "nothing\n", mut work) == .Some(0)
+        assert count(s, "password = 'hunter2hunter'\n", mut work) is .None
+    }
 }
 
 test "a broken line pattern fails only where a line is reached" {
-    let s = scanner(detect_secrets.state.FILTER_EXCLUDE_LINE)?
-    let work = Work.new(s)
-    assert count(s, "", mut work) == .Some(0)
-    assert count(s, "a = 1 # pragma: allowlist secret\n", mut work) == .Some(0)
-    assert count(s, "nothing\n", mut work) is .None
+    provide { detect_secrets.maclog.MathSys } {
+        let s = scanner(detect_secrets.state.FILTER_EXCLUDE_LINE)?
+        let work = Work.new(s)
+        assert count(s, "", mut work) == .Some(0)
+        assert count(s, "a = 1 # pragma: allowlist secret\n", mut work) == .Some(0)
+        assert count(s, "nothing\n", mut work) is .None
+    }
 }

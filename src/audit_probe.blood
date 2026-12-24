@@ -7,47 +7,49 @@ pub fn main() -> u8
 needs {
     std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio,
 } {
-    let args = std.os.args()
-    if args[0] == "ratio" || args[0] == "lower" {
-        try { parts(args)? } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } | std.Overflow { .. } => {
-                std.sys.Stdio.eprintln("audit-probe: bad input")
-                return 2
+    provide { detect_secrets.maclog.MathSys } {
+        let args = std.os.args()
+        if args[0] == "ratio" || args[0] == "lower" {
+            try { parts(args)? } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } | std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("audit-probe: bad input")
+                    return 2
+                }
+            }
+            return 0
+        }
+        let flags = detect_secrets.audit.Flags {}
+        let files: Vec<str> = []
+        for i in 1..args.len() {
+            match args[i] {
+                "--diff" => flags.diff = true,
+                "--stats" => flags.stats = true,
+                "--json" => flags.json = true,
+                "--report" => flags.report = true,
+                "--only-real" => flags.only_real = true,
+                "--only-false" => flags.only_false = true,
+                _ => files.push(args[i].clone()),
             }
         }
-        return 0
-    }
-    let flags = detect_secrets.audit.Flags {}
-    let files: Vec<str> = []
-    for i in 1..args.len() {
-        match args[i] {
-            "--diff" => flags.diff = true,
-            "--stats" => flags.stats = true,
-            "--json" => flags.json = true,
-            "--report" => flags.report = true,
-            "--only-real" => flags.only_real = true,
-            "--only-false" => flags.only_false = true,
-            _ => files.push(args[i].clone()),
-        }
-    }
-    try {
-        provide { std.tasks.PoolTasks } {
-            detect_secrets.audit.run(files, flags, if args[0] == "extras" { .Extras } else { .Plain }, ["detect-secrets"])?
-        }
-        0
-    } catch {
-        detect_secrets.audit.Stop.Crash { message } => {
-            std.sys.Stdio.eprintln("crash: $message")
-            1
-        }
-        detect_secrets.audit.Stop.NotPorted { message } => {
-            std.sys.Stdio.eprintln("not ported: $message")
-            detect_secrets.cli.NOT_PORTED
-        }
-        detect_secrets.audit.Stop.Exit { status } => status,
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("crash: OSError: cannot use $path")
-            1
+        try {
+            provide { std.tasks.PoolTasks } {
+                detect_secrets.audit.run(files, flags, if args[0] == "extras" { .Extras } else { .Plain }, ["detect-secrets"])?
+            }
+            0
+        } catch {
+            detect_secrets.audit.Stop.Crash { message } => {
+                std.sys.Stdio.eprintln("crash: $message")
+                1
+            }
+            detect_secrets.audit.Stop.NotPorted { message } => {
+                std.sys.Stdio.eprintln("not ported: $message")
+                detect_secrets.cli.NOT_PORTED
+            }
+            detect_secrets.audit.Stop.Exit { status } => status,
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("crash: OSError: cannot use $path")
+                1
+            }
         }
     }
 }

@@ -10,7 +10,7 @@ struct Change {
 
 /// `compare_baselines`.
 fn compare(old_name: str, new_name: str, profile: detect_secrets.model.Profile, mut loader: Loader, mut screen: Screen)
-needs {
+needs { detect_secrets.maclog.MathSys,
     std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.tasks.Tasks,
 } fails { Stop, std.sys.IoError } {
     if old_name == new_name { return std.sys.Stdio.eprintln("This is the same file!") }

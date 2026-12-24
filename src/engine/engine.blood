@@ -71,7 +71,7 @@ priv fn unsupported(file: str, message: str) -> ScanError {
 /// It fails if `s.asks` calls for verification. To verify, call `scan_owned` with a `Checking` layer.
 pub fn Scanner.scan_bytes(
     s: Scanner, name: str, data: [u8], mut work: Work, mut out: Vec<detect_secrets.model.Secret>,
-) fails { ScanError } {
+) needs { detect_secrets.maclog.MathSys } fails { ScanError } {
     let owned = std.bytes.Bytes.with_capacity(data.len())
     owned.push_bytes(data)
     provide { Offline } { s.scan_owned(name, move owned, mut work, mut out)? }
@@ -80,7 +80,7 @@ pub fn Scanner.scan_bytes(
 /// `scan_bytes` for a caller that can give its buffer away, which saves a copy.
 pub fn Scanner.scan_owned(
     s: Scanner, name: str, move data: std.bytes.Bytes, mut work: Work, mut out: Vec<detect_secrets.model.Secret>,
-) needs { Checking } fails { ScanError } {
+) needs { detect_secrets.maclog.MathSys, Checking } fails { ScanError } {
     try { s.scan_text(name, move data, mut work, mut out)? } catch {
         FileEnds {} => s.log_end(name, mut work)
         _ => ?
@@ -94,7 +94,7 @@ priv fn Scanner.log_end(s: Scanner, name: str, mut work: Work) {
 
 priv fn Scanner.scan_text(
     s: Scanner, name: str, move data: std.bytes.Bytes, mut work: Work, mut out: Vec<detect_secrets.model.Secret>,
-) needs { Checking } fails { ScanError, FileEnds } {
+) needs { detect_secrets.maclog.MathSys, Checking } fails { ScanError, FileEnds } {
     if !decode_in_place(mut data) {
         work.raw.return_buffer(move data)
         return
@@ -133,7 +133,7 @@ priv fn first_transform(
 priv fn Scanner.scan_made(
     s: Scanner, name: str, kind: detect_secrets.model.FileType, mut work: Work,
     mut out: Vec<detect_secrets.model.Secret>,
-) -> bool needs { Checking } fails { ScanError, FileEnds } {
+) -> bool needs { detect_secrets.maclog.MathSys, Checking } fails { ScanError, FileEnds } {
     work.made.rstrip()
     s.scan_lines(name, kind, mut work.made, false, mut work.detect, mut work.filters, mut work.hits, mut work.log, mut work.stale, mut work.asking, mut out)?
 }
@@ -152,7 +152,7 @@ priv fn Scanner.scan_lines(
     mut detect: detect_secrets.detect.Work, mut filters: detect_secrets.filters.Work,
     mut hits: Vec<detect_secrets.model.Hit>, mut log: str, mut stale: bool, mut asking: detect_secrets.verify.Work,
     mut out: Vec<detect_secrets.model.Secret>,
-) -> bool needs { Checking } fails { ScanError, FileEnds } {
+) -> bool needs { detect_secrets.maclog.MathSys, Checking } fails { ScanError, FileEnds } {
     let count = out.len()
     let fine = s.log.is_none() && !s.filters.needs_every_line()
         && s.scan_quickly(name, kind, mut lines, allowlisted, mut detect, mut filters, mut hits, mut out)
@@ -187,7 +187,7 @@ priv fn Scanner.scan_quickly(
     s: Scanner, name: str, kind: detect_secrets.model.FileType, mut lines: detect_secrets.model.Lines, allowlisted: bool,
     mut detect: detect_secrets.detect.Work, mut filters: detect_secrets.filters.Work,
     mut hits: Vec<detect_secrets.model.Hit>, mut out: Vec<detect_secrets.model.Secret>,
-) -> bool {
+) -> bool needs { detect_secrets.maclog.MathSys } {
     hits.clear()
     s.detectors.scan(lines, kind, mut detect, mut hits)
     if detect.trouble().is_some() { return false }
@@ -230,7 +230,7 @@ priv fn Scanner.replay(
     s: Scanner, name: str, kind: detect_secrets.model.FileType, lines: detect_secrets.model.Lines, visit: Vec<u64>,
     allowlisted: bool, mut log: str, mut stale: bool, mut asking: detect_secrets.verify.Work,
     mut out: Vec<detect_secrets.model.Secret>,
-) needs { Checking } fails { ScanError, FileEnds } {
+) needs { detect_secrets.maclog.MathSys, Checking } fails { ScanError, FileEnds } {
     let every = s.filters.needs_every_line()
     let detect = detect_secrets.detect.Work.new(s.detectors)
     let filters = detect_secrets.filters.Work.new(s.filters)
@@ -285,7 +285,7 @@ priv fn Scanner.replay(
 /// Fails if `plugin` has trouble with `line`.
 priv fn Scanner.check_plugin(
     s: Scanner, name: str, plugin: u32, line: [u8], kind: detect_secrets.model.FileType,
-) fails { ScanError } {
+) needs { detect_secrets.maclog.MathSys } fails { ScanError } {
     let detect = detect_secrets.detect.Work.new(s.detectors)
     let unused: Vec<detect_secrets.model.Hit> = []
     // The eager search differs only for plugins that never have trouble.
@@ -423,7 +423,7 @@ pub const ADHOC_NAME: str = "adhoc-string-scan"
 ///
 /// The original runs no filter on the line itself here. One that ignores lines still applies to each
 /// secret if it also wants the context, as `is_line_allowlisted` does.
-pub fn Scanner.scan_line(s: Scanner, line: str, mut work: Work) -> Answered needs { Checking } fails { ScanError } {
+pub fn Scanner.scan_line(s: Scanner, line: str, mut work: Work) -> Answered needs { detect_secrets.maclog.MathSys, Checking } fails { ScanError } {
     let bytes: [u8] = line
     // New, so that no earlier trouble counts.
     let detect = detect_secrets.detect.Work.new(s.detectors)
@@ -475,7 +475,7 @@ pub fn Scanner.scan_line(s: Scanner, line: str, mut work: Work) -> Answered need
 /// when it reaches its first readable file, and its output then no longer lists it.
 pub fn Scanner.scan_allowlisted_bytes(
     s: Scanner, name: str, move data: std.bytes.Bytes, mut work: Work, mut out: Vec<detect_secrets.model.Secret>,
-) -> bool needs { Checking } fails { ScanError } {
+) -> bool needs { detect_secrets.maclog.MathSys, Checking } fails { ScanError } {
     if !decode_in_place(mut data) {
         work.raw.return_buffer(move data)
         return false
@@ -491,7 +491,7 @@ pub fn Scanner.scan_allowlisted_bytes(
 
 priv fn Scanner.scan_allowlisted_text(
     s: Scanner, name: str, mut work: Work, mut out: Vec<detect_secrets.model.Secret>,
-) needs { Checking } fails { ScanError, FileEnds } {
+) needs { detect_secrets.maclog.MathSys, Checking } fails { ScanError, FileEnds } {
     let kind = detect_secrets.detect.file_type(name)
     if first_transform(name, work.raw.file_text(), kind, mut work.made)? {
         work.made.rstrip()

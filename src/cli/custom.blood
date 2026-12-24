@@ -37,7 +37,7 @@ pub fn Prepared.end(p: Prepared) needs { std.os.Libc, std.sys.ProcSys } {
 priv fn scan_custom(
     python: detect_secrets.python.Session, p: Prepared, settings: detect_secrets.model.Settings,
     inputs: detect_secrets.filters.Inputs, job: Job,
-) -> Found needs {
+) -> Found needs { detect_secrets.maclog.MathSys,
     std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks,
 } fails { Stop } {
     let how: detect_secrets.python.How = match job.how {
@@ -66,7 +66,7 @@ needs { std.os.Libc, std.sys.ProcSys } fails { Stop } {
 
 /// `scan_string` with custom code.
 priv fn string_custom(python: detect_secrets.python.Session, p: Prepared, line: str) -> str
-needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { Stop } {
+needs { detect_secrets.maclog.MathSys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { Stop } {
     let scanner = scanner_for(detect_secrets.python.without_custom(p.settings), p.inputs)?
     let text = provide { detect_secrets.engine.Network(detect_secrets.verify.Verifier.new(p.settings)) } {
         try { python.scan_string(p.settings, scanner, p.inputs, line)? } catch { e => fail python_failure(e) }
