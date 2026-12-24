@@ -90,6 +90,8 @@ priv fn scan_failure(error: detect_secrets.engine.ScanError) -> Stop {
 
 priv fn scanner_for(settings: detect_secrets.model.Settings, inputs: detect_secrets.filters.Inputs)
 -> detect_secrets.engine.Scanner fails { Stop } {
+    // The engine would leave these out without a word. Only Python can run them.
+    if detect_secrets.python.needed(settings) { fail .NotPorted("internal: a scan without its custom plugins and filters") }
     detect_secrets.engine.Scanner {
         settings: settings.clone(),
         detectors: detectors_for(settings)?,
