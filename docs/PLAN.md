@@ -145,4 +145,9 @@ upstream's own package as text in `src/python/sources.blood`. After editing `src
 
 - `package.blood` has no `entry` on purpose. With one, `blood check` passes but `blood build` refuses
   every other `main` with `unsupported generics`.
+- On a Mac, run `blood test --release`. Without `--release`, Blood 0.0.19 refuses to compile 17 of the 88 tests, all
+  through `names_of` in `src/detect/detect.blood`, which returns a pair of views: `[lower] rejected emit: call at
+  block 1 inst 1 of function row 253 passes arguments unlike its callee's parameters (...detect.secret_type ->
+  ...detect.names_of): result 733 expected 2666 (dev)`. The same code compiles and passes on both kinds of Linux,
+  and with `--release` on a Mac, so we take it for a bug of the compiler.
 - Blood is pre-alpha with no backward compatibility, so the compiler is pinned to 0.0.19.
