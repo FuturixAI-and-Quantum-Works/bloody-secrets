@@ -9,6 +9,7 @@ import io
 import os
 import re
 import sys
+import warnings
 from enum import Enum
 from importlib.machinery import BYTECODE_SUFFIXES
 from importlib.machinery import FileFinder
@@ -18,7 +19,8 @@ from importlib.machinery import SourcelessFileLoader
 from itertools import chain
 from types import ModuleType
 
-PACKAGE = 'detect_secrets'
+# What pip leaves for the original package.
+OTHER = 'detect_secrets-1.5.0.dist-info'
 FOLDERS = (
     '', 'core', 'core/plugins', 'core/upgrades', 'core/usage', 'plugins', 'filters', 'filters/gibberish', 'transformers',
     'util', 'audit',
@@ -145,6 +147,11 @@ def install(roots: list) -> None:
     if os.environ.get('BLOODY_SECRETS_PYTHON'):
         return
     for root in roots:
+        if os.path.exists(os.path.join(os.path.dirname(root), OTHER)):
+            warnings.warn(
+                'bloody-secrets and detect-secrets are both installed, and share their files. To remove one, '
+                'uninstall both and install the other again.', RuntimeWarning, stacklevel=3,
+            )
         for folder in FOLDERS:
             path = os.path.join(root, *folder.split('/')) if folder else root
             sys.path_importer_cache[path] = FileFinder(

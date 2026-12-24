@@ -181,7 +181,7 @@ pub fn configure_from_baseline(
             let file_name = required(old, "file_name")?
             let min_length = required(old, "min_length")?
             let file_hash = required(old, "file_hash")?
-            if s.profile is .Plain { fail crash("ModuleNotFoundError: No module named 'ahocorasick'") }
+            if !s.profile.has_word_list() { fail crash("ModuleNotFoundError: No module named 'ahocorasick'") }
             match file_name {
                 .Text(_) => {}
                 .Int(_) | .Bool(_) => fail .Unsupported("a word list given as a file descriptor"),
@@ -202,7 +202,7 @@ pub fn configure_from_baseline(
             let old = s.filters[i].options.clone()
             let options: Vec<detect_secrets.pyjson.Pair> = []
             options.push(detect_secrets.pyjson.Pair { key: "limit", value: required(old, "limit")? })
-            if s.profile is .Plain { fail crash("ModuleNotFoundError: No module named 'gibberish_detector'") }
+            if !s.profile.has_gibberish() { fail crash("ModuleNotFoundError: No module named 'gibberish_detector'") }
             let model = detect_secrets.pyjson.pop_key(mut old, "model") ?? .Null
             if model.truthy() {
                 match model {

@@ -472,7 +472,7 @@ priv fn read_words(
 ) -> Words fails { Error } {
     let words = Words { automaton: .None, list: [], broken: .None }
     let named = option_of(entry, "file_name").is_some()
-    if profile == .Plain {
+    if !profile.has_word_list() {
         let why = "ModuleNotFoundError: No module named 'ahocorasick'"
         if named { fail Error { message: move why } }
         words.broken = .Some(move why)
@@ -528,7 +528,7 @@ priv fn add_words(text: [u8], shortest: f64, mut words: Words, mut seen: Set<str
 priv fn read_model(
     entry: detect_secrets.model.Entry, profile: detect_secrets.model.Profile, inputs: Inputs,
 ) -> Model needs { detect_secrets.maclog.MathSys } fails { Error } {
-    if profile == .Plain {
+    if !profile.has_gibberish() {
         let why = "ModuleNotFoundError: No module named 'gibberish_detector'"
         if option_of(entry, "limit").is_some() { fail Error { message: move why } }
         return Model { ready: 0, charset: [], scores: [], broken: .Some(move why) }

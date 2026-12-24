@@ -1,6 +1,7 @@
 """Calls the native library, `src/api`."""
 import ctypes
 import os
+import platform
 import sys
 
 from . import NativeError
@@ -11,14 +12,32 @@ NAME = 'libbloody.dylib' if sys.platform == 'darwin' else 'libbloody.so'
 # Most answers fit. The buffer is kept with its session.
 SIZE = 1 << 16
 ALLOWLISTED = 1
+# What the library uses on x86-64 (`x86-64-v3`), as Linux calls it. Processors have all of it since about 2013.
+CPU_NEEDS = {'avx2', 'bmi1', 'bmi2', 'f16c', 'fma', 'abm', 'movbe'}
 
 
 class Refused(Exception):
     """The library leaves this to upstream's code."""
 
 
+def check_cpu() -> None:
+    """An instruction that the processor doesn't have would end the whole program.
+
+    :raises: OSError
+    """
+    if sys.platform != 'linux' or platform.machine() != 'x86_64':
+        return
+    # The first processor's entry is at the start.
+    with open('/proc/cpuinfo', 'rb', buffering=0) as f:
+        text = f.read(1 << 13).decode('ascii', 'replace')
+    flags = set(text.partition('\nflags')[2].partition('\n')[0].split())
+    if CPU_NEEDS - flags:
+        raise OSError(f'the processor lacks {", ".join(sorted(CPU_NEEDS - flags))}')
+
+
 def load(path: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), NAME)):
     """:raises: OSError"""
+    check_cpu()
     library = ctypes.CDLL(path)
     handle, text, size, out = ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p
     for name, result, arguments in (

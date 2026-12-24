@@ -198,10 +198,9 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, 
     if p.options.exclude_secrets.len() > 0 {
         detect_secrets.state.set_patterns(mut p.settings, detect_secrets.state.FILTER_EXCLUDE_SECRET, p.options.exclude_secrets)
     }
-    if p.settings.profile == .Extras {
-        if p.options.word_list is .Some(file) { use_word_list(mut p, file.clone(), "3")? }
-        use_gibberish(mut p)?
-    }
+    // Without the extra there is no such option.
+    if p.options.word_list is .Some(file) { use_word_list(mut p, file.clone(), "3")? }
+    if p.settings.profile.has_gibberish() { use_gibberish(mut p)? }
     if p.options.no_verify {
         let _ = detect_secrets.state.remove_entry(mut p.settings.filters, detect_secrets.state.FILTER_VERIFICATION)
     } else {

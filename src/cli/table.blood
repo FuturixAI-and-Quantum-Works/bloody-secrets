@@ -181,7 +181,8 @@ priv const GROUPS: [(Group, str, str); 7] = [
 /// Whether `a` belongs to `parser` under `profile`.
 priv fn has(a: Arg, parser: Parser, profile: detect_secrets.model.Profile) -> bool {
     let bit = match parser { .Main => MAIN, .Scan => SCAN, .Audit => AUDIT, .Hook => HOOK }
-    a.parsers & bit != 0 && (!a.extra || profile == .Extras)
+    if a.parsers & bit == 0 { return false }
+    !a.extra || (if a.long == "--word-list" { profile.has_word_list() } else { profile.has_gibberish() })
 }
 
 priv fn description(parser: Parser) -> str {
