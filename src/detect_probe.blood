@@ -66,7 +66,7 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.
                 d.scan(lines, kind, mut work, mut hits)
                 if mode == "adopt" {
                     let whole = detect_secrets.model.Lines.new()
-                    whole.adopt_whole(lines.file_text().to_owned())
+                    whole.adopt_whole(std.bytes.Bytes.from_vec(lines.file_text().to_vec()))
                     let again: Vec<detect_secrets.model.Hit> = []
                     d.scan(whole, kind, mut work, mut again)
                     if again != hits { out.push_str("a file that isn't split into lines gives other hits\n") }

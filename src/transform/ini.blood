@@ -47,9 +47,8 @@ priv struct Rest {
 }
 
 /// Appends the transformed lines to `out`. Returns false where the original raises
-/// `ParsingError`, leaving `out` empty. `add_header` is the eager variant.
-pub fn transform(text: str, add_header: bool, mut out: detect_secrets.model.Lines) -> bool {
-    let b: [u8] = text
+/// `ParsingError`, leaving `out` empty. `b` is valid UTF-8. `add_header` is the eager variant.
+pub fn transform(b: [u8], add_header: bool, mut out: detect_secrets.model.Lines) -> bool {
     let entries = Entries { all: [], slots: [], defaults: [], headers: 0 }
     if parse(b, add_header, mut entries) && (add_header || entries.headers > 0) && emit(entries, b, add_header, mut out) {
         return true

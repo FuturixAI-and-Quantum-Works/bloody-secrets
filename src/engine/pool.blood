@@ -205,26 +205,35 @@ priv fn Scanner.one_file(
     s: Scanner, path: str, regular_only: bool, allowlisted: bool, reached: std.sync.Atomic<bool>, mut work: Work,
     mut secrets: Vec<detect_secrets.model.Secret>,
 ) needs { Checking, std.sys.Fs } fails { ScanError } {
-    let data: Option<std.bytes.Bytes> = .None
-    if !s.skips_file(path, regular_only, mut work)? { data = read_file(path, regular_only) }
+    let data = work.raw.take_buffer()
+    let is_read = !s.skips_file(path, regular_only, mut work)? && read_into(path, regular_only, mut data)
     if s.log is .Some(log) {
         work.stale = false
-        if data.is_some() { work.log.push("[scan]\tINFO\tChecking file: ${path}\n") } else {
+        if is_read { work.log.push("[scan]\tINFO\tChecking file: ${path}\n") } else {
             log_unread(log, path, mut work.log)
         }
     }
-    if move data is .Some(bytes) {
-        if !allowlisted {
-            s.scan_owned(path, move bytes, mut work, mut secrets)?
-        } else if s.scan_allowlisted_bytes(path, move bytes, mut work, mut secrets)? {
-            reached.store(true, .Relaxed)
-        }
+    if !is_read {
+        work.raw.return_buffer(move data)
+    } else if !allowlisted {
+        s.scan_owned(path, move data, mut work, mut secrets)?
+    } else if s.scan_allowlisted_bytes(path, move data, mut work, mut secrets)? {
+        reached.store(true, .Relaxed)
     }
 }
 
 /// The bytes of the file at `path`, or `.None` if it can't be read. With `regular_only`, a pipe or a
 /// device counts as unreadable.
 pub fn read_file(path: str, regular_only: bool) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    if read_into(path, regular_only, mut data) { .Some(data) } else { .None }
+}
+
+/// Room for most source files, so a worker's buffer rarely has to grow.
+priv const FIRST_BUFFER: u64 = 1 << 16
+
+/// `read_file` into `data`, which must be empty. False if the file can't be read.
+priv fn read_into(path: str, regular_only: bool, mut data: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
     // Opening a pipe nobody writes to would hang, unless asked not to wait.
     let how: std.sys.OpenHow = if regular_only { .ReadNonBlock } else { .Read }
     try {
@@ -232,14 +241,16 @@ pub fn read_file(path: str, regular_only: bool) -> Option<std.bytes.Bytes> needs
         defer std.sys.Fs.close_quiet(move fd)
         let about = std.sys.Fs.stat_fd(fd)?
         let regular = about.kind is .File
-        if regular_only && !regular { return .None }
+        if regular_only && !regular { return false }
         // Room for one more byte than needed, so a file that grew shows.
-        let data = std.bytes.Bytes.with_capacity(about.len + 1)
+        data.reserve(std.num.max(about.len + 1, FIRST_BUFFER))
         while true {
-            let got = std.sys.Fs.read_some_max(fd, mut data, 1 << 30)?
+            if data.len() == data.cap() { data.reserve(FIRST_BUFFER) }
+            // Asking for more than there is room for would move the buffer first.
+            let got = std.sys.Fs.read_some_max(fd, mut data, data.cap() - data.len())?
             // One read is enough for a regular file, unless its size is unknown, as in `/proc`.
             if got == 0 || (regular && about.len > 0 && data.len() == about.len) { break }
         }
-        .Some(data)
-    } catch { std.sys.IoError { .. } => .None }
+        true
+    } catch { std.sys.IoError { .. } => false }
 }

@@ -1,7 +1,13 @@
 /// `open(filename).read()`: strict UTF-8 and universal newlines. No byte-order mark is removed.
 namespace detect_secrets.engine
 
-/// The text Python would read from `data`, or `.None` if it isn't valid UTF-8.
+/// Turns `data` into the text Python would read from it. False if it isn't valid UTF-8.
+pub fn decode_in_place(mut data: std.bytes.Bytes) -> bool {
+    translate_newlines(mut data)
+    std.bytes.is_valid_utf8(data.view_of())
+}
+
+/// `decode_in_place` as a `str`, or `.None` if it isn't valid UTF-8.
 pub fn decode(move data: std.bytes.Bytes) -> Option<str> {
     translate_newlines(mut data)
     try { .Some(data.into_str()?) } catch { std.Malformed { .. } => .None }

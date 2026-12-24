@@ -95,10 +95,13 @@ priv fn Scanner.log_end(s: Scanner, name: str, mut work: Work) {
 priv fn Scanner.scan_text(
     s: Scanner, name: str, move data: std.bytes.Bytes, mut work: Work, mut out: Vec<detect_secrets.model.Secret>,
 ) needs { Checking } fails { ScanError, FileEnds } {
-    let .Some(text) = decode(move data) else { return }
+    if !decode_in_place(mut data) {
+        work.raw.return_buffer(move data)
+        return
+    }
     let kind = detect_secrets.detect.file_type(name)
-    let made = first_transform(name, text, kind, mut work.made)?
-    work.raw.adopt_whole(move text)
+    work.raw.adopt_whole(move data)
+    let made = first_transform(name, work.raw.file_text(), kind, mut work.made)?
     let found = if made { s.scan_made(name, kind, mut work, mut out)? } else {
         s.scan_lines(name, kind, mut work.raw, false, mut work.detect, mut work.filters, mut work.hits, mut work.log, mut work.stale, mut work.asking, mut out)?
     }
@@ -112,7 +115,7 @@ priv fn Scanner.scan_text(
 /// `get_transformed_file` without the eager transformers. False means "use the file's own lines",
 /// which also covers a transformer that succeeds with nothing.
 priv fn first_transform(
-    name: str, text: str, kind: detect_secrets.model.FileType, mut made: detect_secrets.model.Lines,
+    name: str, text: [u8], kind: detect_secrets.model.FileType, mut made: detect_secrets.model.Lines,
 ) -> bool fails { ScanError } {
     made.clear()
     if detect_secrets.transform.ini.transform(text, false, mut made) { return made.len() > 0 }
@@ -473,9 +476,13 @@ pub fn Scanner.scan_line(s: Scanner, line: str, mut work: Work) -> Answered need
 pub fn Scanner.scan_allowlisted_bytes(
     s: Scanner, name: str, move data: std.bytes.Bytes, mut work: Work, mut out: Vec<detect_secrets.model.Secret>,
 ) -> bool needs { Checking } fails { ScanError } {
-    let .Some(text) = decode(move data) else { return false }
+    if !decode_in_place(mut data) {
+        work.raw.return_buffer(move data)
+        return false
+    }
     work.stale = true
-    try { s.scan_allowlisted_text(name, move text, mut work, mut out)? } catch {
+    work.raw.adopt_whole(move data)
+    try { s.scan_allowlisted_text(name, mut work, mut out)? } catch {
         FileEnds {} => s.log_end(name, mut work)
         _ => ?
     }
@@ -483,15 +490,15 @@ pub fn Scanner.scan_allowlisted_bytes(
 }
 
 priv fn Scanner.scan_allowlisted_text(
-    s: Scanner, name: str, move text: str, mut work: Work, mut out: Vec<detect_secrets.model.Secret>,
+    s: Scanner, name: str, mut work: Work, mut out: Vec<detect_secrets.model.Secret>,
 ) needs { Checking } fails { ScanError, FileEnds } {
     let kind = detect_secrets.detect.file_type(name)
-    if first_transform(name, text, kind, mut work.made)? {
+    if first_transform(name, work.raw.file_text(), kind, mut work.made)? {
         work.made.rstrip()
         let _ = s.scan_lines(name, kind, mut work.made, true, mut work.detect, mut work.filters, mut work.hits, mut work.log, mut work.stale, mut work.asking, mut out)?
         return
     }
-    work.raw.adopt(move text)
+    work.raw.split()
     if work.raw.len() == 0 { fail crash(name, EMPTY_FILE) }
     let _ = s.scan_lines(name, kind, mut work.raw, true, mut work.detect, mut work.filters, mut work.hits, mut work.log, mut work.stale, mut work.asking, mut out)?
 }

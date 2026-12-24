@@ -42,7 +42,7 @@ test "a whole file finds the line around any place" {
     let lines = Lines.new()
     let whole = Lines.new()
     lines.adopt(text.clone())
-    whole.adopt_whole(text.clone())
+    whole.adopt_whole(std.bytes.Bytes.from_vec(std.bytes.of_str(text)))
     assert !whole.is_split()
     for offset in 0..text.len() {
         let line = lines.line_at(offset, 0)

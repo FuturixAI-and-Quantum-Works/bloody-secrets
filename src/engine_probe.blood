@@ -157,7 +157,7 @@ fn lines(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError 
             out.push_u32_le(0xffff_ffff)
             continue
         }
-        lines.adopt(move text)
+        lines.adopt(text)
         out.push_u32_le(lines.len().to_u32())
         for i in 0..lines.len() {
             record(mut out, lines.line(i))
@@ -232,7 +232,7 @@ fn each(files: Vec<str>, workers: u64, stage: u64) -> u64 needs { std.sys.Fs, st
             if stage == 0 { sum += data.len(); continue }
             let .Some(text) = detect_secrets.engine.decode(move data) else { continue }
             if stage == 1 { sum += text.len(); continue }
-            lines.adopt(move text)
+            lines.adopt(text)
             sum += lines.len()
         }
         sum

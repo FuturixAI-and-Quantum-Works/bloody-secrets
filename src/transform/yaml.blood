@@ -25,17 +25,16 @@ pub enum Outcome {
 /// Appends the transformed lines to `out`. Returns false where the original raises
 /// `ParsingError`, leaving `out` empty. Traps where the original crashes or hangs; `parse_file`
 /// reports those instead.
-pub fn transform(text: str, mut out: detect_secrets.model.Lines) -> bool {
+pub fn transform(text: [u8], mut out: detect_secrets.model.Lines) -> bool {
     let outcome = parse_file(text, mut out)
     if outcome is .Refused { return false }
     assert outcome is .Lines(_)
     true
 }
 
-/// Appends the transformed lines to `out`, and nothing unless the outcome is `Lines`. `text` has had
-/// universal newlines applied.
-pub fn parse_file(text: str, mut out: detect_secrets.model.Lines) -> Outcome {
-    let src: [u8] = text
+/// Appends the transformed lines to `out`, and nothing unless the outcome is `Lines`. `src` is valid
+/// UTF-8 and has had universal newlines applied.
+pub fn parse_file(src: [u8], mut out: detect_secrets.model.Lines) -> Outcome {
     // Offsets are 32 bits wide.
     assert src.len() < 1 << 31
     let printable = check_printable(src)
