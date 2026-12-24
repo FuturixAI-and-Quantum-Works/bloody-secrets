@@ -45,7 +45,7 @@ PACKAGES = {
     },
 }
 PROGRAMS = {'detect-secrets': 'detect_secrets.installed.main', 'detect-secrets-hook': 'detect_secrets.installed_hook.main'}
-EXPORTS = '{ global: bloody_*; blood_last_trap_code; blood_last_trap_msg; local: *; };\n'
+EXPORTS = '{ global: bloody_*; blood_last_trap_code; blood_last_trap_msg; blood_thread_leave; local: *; };\n'
 # Runs before anything else of the package. Apache 2.0 wants the change to be marked.
 FIRST_LINES = '''\
 # Changed by bloody-secrets: these lines were added. They load the native scanner.

@@ -103,6 +103,15 @@ def check_memory(calls: int, folder: str) -> None:
             (lines, calls), (files, calls // 10), (settings, calls // 100),
             (scan_files_with_our_threads, calls // 100), (scan_file_in_short_lived_threads, calls // 10),
         ) if grows(work, max(count, 3000))]
+    def without_our_guest(count: int) -> None:
+        scan_file_in_short_lived_threads(count)
+
+    # Not a failure: this shows what `_native.Guest` is for. The library alone loses memory on macOS.
+    enter, _native.enter = _native.enter, lambda library: None
+    with default_settings():
+        loses = grows(without_our_guest, 3000)
+    _native.enter = enter
+    print(f'threads that end without telling the library {"lose" if loses else "do not lose"} memory here')
     if growing:
         raise AssertionError(f'memory grows: {growing}')
     assert grows(leak, 3000), 'this check misses a leak of 1 KB for each call'
@@ -176,6 +185,32 @@ def check_threads(folder: str) -> None:
     print('threads: fine')
 
 
+def check_start(folder: str) -> None:
+    """Threads that all scan first, half of them with upstream's code, must not make each other's modules look odd."""
+    code = """
+import sys, threading, bloody_secrets
+from detect_secrets import SecretsCollection
+from detect_secrets.core.scan import scan_file, scan_line
+from detect_secrets.settings import default_settings
+gate = threading.Barrier(8)
+def work(i):
+    gate.wait()
+    list(scan_file(sys.argv[1] if i % 2 else type('Name', (str,), {})(sys.argv[1])))
+with default_settings():
+    list(scan_file(sys.argv[1]))
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(8)]
+    for thread in threads: thread.start()
+    for thread in threads: thread.join()
+    before = bloody_secrets.status()['native']
+    list(scan_file(sys.argv[1]))
+    sys.exit(bloody_secrets.status()['native'] - before != 1)
+"""
+    name = os.path.join(folder, '1.py')
+    slow = sum(subprocess.run([sys.executable, '-c', code, name]).returncode for _ in range(60))
+    assert not slow, f'{slow} of 60 programs stayed at the speed of the original'
+    print('first scans in threads: fine')
+
+
 def check_trap() -> None:
     """A null pointer with a length makes the library trap."""
     from bloody_secrets import _scan
@@ -220,6 +255,7 @@ def main() -> None:
                 f.write(f"x = 1\npassword = 'hunter{i}xQz'\n" * (i % 5 + 1))
         # First, as memory that other work has given back could take up what a leak needs.
         check_memory(args.calls, folder)
+        check_start(folder)
         check_trap()
         check_threads(folder)
         check_fork(folder)

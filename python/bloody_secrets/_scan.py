@@ -419,7 +419,8 @@ def read_filter(path: str):
             for pattern in patterns:
                 # Python keeps what it compiled.
                 re.compile(pattern)
-        except re.error:
+        except Exception:
+            # Not only `re.error`: a number can be too large, or the brackets too deep.
             raise Unsure('settings')
         return path, (('pattern', Texts(patterns)),)
     if path == BASELINE:
@@ -903,9 +904,12 @@ def replace_collection(collection) -> None:
 
 
 def will_raise(root, filenames: tuple, most) -> bool:
-    """Whether upstream's code can't read one of these files, whatever custom code says about it."""
+    """Whether upstream's code can't read one of these files, whatever custom code says about it, or raises an error
+    because of the settings."""
     try:
         check()
+        if settings_raise():
+            return True
         names = [name for name in (os.path.join(root, name) for name in filenames) if os.path.isfile(name)]
         check_names(names)
         # Any plugin will do, as this is about how files are read.
@@ -913,6 +917,33 @@ def will_raise(root, filenames: tuple, most) -> bool:
     except (Unsure, TypeError, ValueError):
         return False
     return any(cannot_be_read(names[index]) for index, found in answers if found == 2)
+
+
+def settings_raise() -> bool:
+    """Whether the processes that upstream starts can't make a plugin or use a pattern of the settings. If they can't
+    load a word list or a model, they never get to a file."""
+    settings = module('settings').get_settings()
+    classes = {name: kind for kind, name in (NATIVE.classes or {}).items()}
+    for name, options in settings.plugins.items():
+        if name in classes:
+            try:
+                classes[name](**options)
+            except Exception:
+                return True
+    forked = multiprocessing.get_start_method() == 'fork'
+    for path in PATTERNS.keys() & settings.filters.keys():
+        # What this process has compiled is there in one that is forked.
+        if forked and getattr(module('filters.regex'), PATTERNS[path]).cache_info().currsize:
+            continue
+        try:
+            for pattern in settings.filters[path]['pattern']:
+                re.compile(pattern)
+        except TypeError:
+            # Upstream then goes on without the filter.
+            pass
+        except Exception:
+            return True
+    return False
 
 
 def cannot_be_read(name: str) -> bool:
@@ -965,10 +996,12 @@ def read_child_filters(config: dict) -> tuple:
         elif path in PATTERNS or path == BASELINE:
             if forked:
                 found.append(read_filter(path))
-            elif path == BASELINE:
+            elif path == BASELINE and type(options.get('filename')) is str:
                 found.append((path, (('filename', options['filename']),)))
-            else:
+            elif path in PATTERNS and type(options.get('pattern')) is list:
                 found.append((path, (('pattern', Texts(options['pattern'])),)))
+            else:
+                raise Unsure('settings')
         elif path == WORD_LIST or path == GIBBERISH:
             if set(options) - {'path', 'min_length', 'file_name', 'file_hash', 'limit', 'model'}:
                 raise Unsure('settings')

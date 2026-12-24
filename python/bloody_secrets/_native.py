@@ -23,6 +23,28 @@ STACK = 512 << 10
 THREAD = threading.local()
 
 
+class Guest:
+    """What a thread has of the library. Python drops it in the thread, right before that ends.
+
+    The library gives a thread's memory back when it ends, too. But it finds that through a variable of the thread, and
+    macOS may have dropped those by then. Then 32 KB would be lost for each thread.
+    """
+
+    def __init__(self, library) -> None:
+        self.leave = library.blood_thread_leave
+
+    def __del__(self) -> None:
+        self.leave()
+
+
+def enter(library) -> None:
+    """To be called in each thread before it uses the library."""
+    try:
+        THREAD.guest
+    except AttributeError:
+        THREAD.guest = Guest(library)
+
+
 def has_stack() -> bool:
     """Whether this thread has enough stack for the library. Programs can make threads with only 32 KB."""
     try:
@@ -87,6 +109,7 @@ def load(path: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), NA
         ('bloody_rest', ctypes.c_int64, [handle, out, size]),
         ('blood_last_trap_code', ctypes.c_int32, []),
         ('blood_last_trap_msg', text, []),
+        ('blood_thread_leave', None, []),
     ):
         function = getattr(library, name)
         function.restype = result
@@ -102,6 +125,7 @@ class Session:
     def __init__(self, library, config: bytes) -> None:
         self.library = library
         self.handle = 0
+        enter(library)
         # After a trap, or anything else that must not happen, the handle is of no more use.
         self.failed = False
         self.handle = library.bloody_open(config, len(config))
@@ -121,6 +145,7 @@ class Session:
 
     def ask(self, function, *arguments) -> bytes:
         """:raises: Refused"""
+        enter(self.library)
         size = function(self.handle, *arguments, self.buffer, SIZE)
         if 0 < size <= SIZE:
             return ctypes.string_at(self.buffer, size)
