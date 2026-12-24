@@ -22,6 +22,7 @@ from pathlib import Path
 
 from refenv import build
 from refenv import CACHE
+from refenv import MAC
 from refenv import REF
 from refenv import check_reference
 
@@ -121,7 +122,8 @@ def make_tree(rng: random.Random, base: Path) -> None:
         fill(rng, closed)
         git(top, 'add', 'closed')
         closed.chmod(rng.choice([0, 0o100, 0o400]))
-    if rng.random() < 0.1:
+    # File systems of a Mac only take names in UTF-8.
+    if rng.random() < 0.1 and not MAC:
         Path(os.fsdecode(os.fsencode(top) + b'/bad\xff')).write_text('x')
         if rng.random() < 0.5:
             git(top, 'add', '.')
@@ -425,7 +427,12 @@ def check_damage(probe: Path, count: int, rng: random.Random) -> bool:
         counts['read' if got.returncode == 0 else 'left to git'] += 1
         counts['git refuses'] += want.returncode != 0
         answer = os.fsencode(top) + b'\0' + (want.stdout if got.returncode == 0 else b'')
-        if got.returncode not in (0, 4) or got.stdout != answer or got.returncode == 0 and want.returncode:
+        if MAC:
+            # There, git is always asked.
+            wrong = got.returncode != 3 or got.stdout
+        else:
+            wrong = got.returncode not in (0, 4) or got.stdout != answer or got.returncode == 0 and want.returncode
+        if wrong:
             bad += 1
             if bad <= 5:
                 print(f'FAIL {data.hex()}: engine {got.returncode} {got.stdout}, git {want.returncode} {want.stdout} {want.stderr}')

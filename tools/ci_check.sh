@@ -12,7 +12,8 @@ step() { # step COMMAND...: runs it in a fold of its own, with its time.
 }
 
 step blood check
-step blood test
+# Without `--release`, Blood 0.0.19 refuses to compile 17 of the tests for macOS.
+if [ "$(uname)" = Darwin ]; then step blood test --release; else step blood test; fi
 step tools/libc_gate.py
 step tools/gen_python.py --check
 step .venv-extras/bin/python tools/regex_gate.py

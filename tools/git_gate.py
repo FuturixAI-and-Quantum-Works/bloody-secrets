@@ -475,6 +475,8 @@ def check_ordinary(probe, usual: str) -> bool:
     ]
     bad = 0
     for name, top, config, expected in cases:
+        # `git_find.blood` only knows git on Linux.
+        expected = expected and sys.platform == 'linux'
         (home / '.gitconfig').write_text(config)
         cwd = top
         if name.startswith('a directory'):
