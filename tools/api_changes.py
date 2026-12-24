@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Changes the settings in the middle of a scan, in every way listed here: `PYTHON tools/api_changes.py > out`.
+"""Changes the settings in the middle of a scan, in every way listed here, with an installed bloody-secrets and with
+the original: `.venv-extras/bin/python tools/api_changes.py --ours PYTHON [--seeds 0 1 ...]`.
 
-Two changes are made one after the other, together or a secret apart, after each of the first secrets of a scan. Run it
-with the original and with an installed bloody-secrets. Both must print the same. `tools/api_gate.py --settings` tries
-more kinds of programs, but only at random.
+Two changes are made one after the other, together or a secret apart, after each of the first secrets of a scan.
+Upstream's order of the secrets in a line depends on how Python hashes text, so this is done for several hash seeds.
+`tools/api_gate.py --settings` tries more kinds of programs, but only at random.
 """
+import argparse
 import os
 import re
+import subprocess
+import sys
 import tempfile
 from itertools import product
 
@@ -81,7 +85,49 @@ def added() -> str:
     return ''.join(f'+{line}\n' for line in LINES)
 
 
-def main() -> None:
+# With 1, 11, 20 and 29, hashes collide so that a set changes its order when it is copied.
+SEEDS = [0, 1, 11, 20, 29]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--ours', help='a Python with bloody-secrets')
+    parser.add_argument('--seeds', type=int, nargs='+', default=SEEDS)
+    parser.add_argument('--print', action='store_true', help='only print what the scans of this Python find')
+    args = parser.parse_args()
+    if args.print:
+        scan_all()
+        return 0
+    if not args.ours:
+        parser.error('--ours is missing')
+    wrong = 0
+    for seed in args.seeds:
+        texts = []
+        for python in sys.executable, args.ours:
+            done = subprocess.run(
+                [python, os.path.abspath(__file__), '--print'], env={**os.environ, 'PYTHONHASHSEED': str(seed)},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            if done.returncode:
+                print(f'{python} failed: {done.stderr[-3000:]}')
+                return 1
+            # What a program would see besides the results: what was logged.
+            texts.append((done.stdout.splitlines(), done.stderr.splitlines()))
+        (theirs, their_log), (ours, our_log) = texts
+        if 'bloody_secrets: False' not in theirs[0] or 'bloody_secrets: True' not in ours[0]:
+            print(f'not the original against bloody-secrets: {theirs[0]}, {ours[0]}')
+            return 1
+        pairs = [(a, b) for a, b in zip(theirs[1:], ours[1:]) if a != b]
+        for a, b in pairs[:5]:
+            print(f'WRONG\n  original {a[:600]}\n  ours     {b[:600]}')
+        bad = len(pairs) + abs(len(theirs) - len(ours)) + (their_log != our_log)
+        print(f'hash seed {seed}: {len(theirs) - 1} scans, {bad} wrong{", another log" * (their_log != our_log)}', flush=True)
+        wrong += bad
+    return 1 if wrong else 0
+
+
+def scan_all() -> None:
+    print('bloody_secrets:', 'bloody_secrets' in sys.modules)
     config = {
         'plugins_used': [
             {'name': name, **({'limit': 3} if name.endswith('String') else {})} for name in NAMES
@@ -126,4 +172,4 @@ def main() -> None:
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

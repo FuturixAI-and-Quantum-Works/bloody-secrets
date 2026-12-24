@@ -74,12 +74,14 @@ class Direct(Bridge):
             for lines in self.lines_of(filename):
                 given += 1
                 yield lines
+            return
         except _native.Refused:
             _scan.REASONS['file'] += 1
-            for index, lines in enumerate(self.scan._get_lines_from_file(filename)):
-                if index >= given:
-                    self.answer = None
-                    yield lines
+        # Not above, as errors in upstream's code would then have ours as their context.
+        for index, lines in enumerate(self.scan._get_lines_from_file(filename)):
+            if index >= given:
+                self.answer = None
+                yield lines
 
 
 def scan_file(filename: str, entries: tuple, functions: list, paths: list, allowlisted: bool):
@@ -146,6 +148,8 @@ def scan_lines(lines: list, filename: str, scanner):
         found = scanner.run(scanner.library.bloody_hits, name, len(name), text, len(text))
     except (_scan.Unsure, _native.Refused, UnicodeEncodeError):
         _scan.REASONS['lines'] += 1
+        found = None
+    if found is None:
         yield from scan._process_line_based_plugins(lines, filename=filename)
         return
     hits = {}

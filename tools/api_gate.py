@@ -534,9 +534,9 @@ def command(python: list, folder: str, env: dict) -> list:
     return [sys.executable, str(ROOT / 'tools/verify_jail.py'), '1', *python, str(ROOT / 'tools/api_run.py'), str(SAMPLES), folder]
 
 
-def run(python: list, cases: list, number: int) -> list:
+def run(python: list, cases: list, number: int, part: str = '') -> list:
     """The results of `cases`, of which the first has this number."""
-    folder = f'/tmp/api-gate-{os.getpid()}-{number}'
+    folder = f'/tmp/api-gate-{os.getpid()}-{number}{part}'
     env = {**ENVIRONMENTS[number // BATCH % len(ENVIRONMENTS)], 'PYTHONHASHSEED': str(number // BATCH)}
     text = ''.join(json.dumps(case) + '\n' for case in cases)
     done = subprocess.run(
@@ -545,9 +545,10 @@ def run(python: list, cases: list, number: int) -> list:
     )
     lines = done.stdout.decode().splitlines()
     if len(lines) != 2 * len(cases):
-        # Other threads are running, which `sys.exit` wouldn't end.
-        print(f'{python} failed: {done.stderr.decode()[-3000:]}', flush=True)
-        os._exit(1)
+        if len(cases) > 1:
+            # The others can still be compared.
+            return [run(python, [case], number, f'-{index}')[0] for index, case in enumerate(cases)]
+        return [(['WORKER', done.stderr.decode()[-3000:]], None)]
     return [(json.loads(lines[i]), json.loads(lines[i + 1])) for i in range(0, len(lines), 2)]
 
 

@@ -158,9 +158,17 @@ def build_musl(out: Path) -> str:
     # Under this name, Alpine and Python's tools know it.
     libc = f'libc.musl-{CPU}.so.1'
     (WORK / libc).symlink_to(musl / 'libc.so')
+    helpers = []
+    if CPU == 'aarch64':
+        # Atomic operations for any CPU. Those for newer ones ask glibc which CPU it is, under a name that musl only
+        # has since 1.2.6. So they are told that it is an old one.
+        script = WORK / 'atomics.ld'
+        script.write_text('SECTIONS { .old_cpu : { __aarch64_have_lse_atomics = .; BYTE(0) } } INSERT AFTER .data;\n')
+        found = subprocess.run([CC, '--print-libgcc-file-name'], check=True, capture_output=True, text=True).stdout
+        helpers = [found.strip(), f'-Wl,-T,{script}']
     run(
         CC, f'--target={target}', '-nostdlib', '-shared', '-o', out / 'libbloody.so', musl / 'crti.o',
-        '-Wl,--whole-archive', archive, '-Wl,--no-whole-archive', f'-L{WORK}', f'-l:{libc}', musl / 'crtn.o',
+        '-Wl,--whole-archive', archive, '-Wl,--no-whole-archive', *helpers, f'-L{WORK}', f'-l:{libc}', musl / 'crtn.o',
         '-Wl,--gc-sections,--build-id=none,-z,relro,-z,now,-z,noexecstack,--no-undefined,-s,-soname,libbloody.so',
         f'-Wl,--version-script={exports}',
     )

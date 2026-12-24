@@ -8383,13 +8383,18 @@ class Bridge:
                         yield from self.go_on(index, position)
                         return
                     continue
-                # A set, as in `BasePlugin.analyze_line`, for the same order.
-                secrets = iter({
-                    scan.PotentialSecret(
+                if len(found[name]) == 1:
+                    value, = found[name]
+                    secrets = iter([scan.PotentialSecret(
                         type=plugin.secret_type, filename=filename, secret=value, line_number=number,
-                    )
-                    for value in found[name]
-                })
+                    )])
+                else:
+                    # Upstream puts them into sets, one after the other, whose order also depends on those it drops.
+                    secrets = iter([
+                        secret for secret in scan.call_function_with_arguments(
+                            plugin.analyze_line, filename=filename, line=line, line_number=number, context=context,
+                        ) if secret.secret_value in found[name]
+                    ])
                 for secret in secrets:
                     known = {
                         'filename': filename, 'secret': secret.secret_value, 'plugin': plugin, 'line': line,
