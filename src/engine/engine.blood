@@ -358,12 +358,17 @@ priv fn check_filters(name: str, filters: detect_secrets.filters.Work) fails { S
 /// The failure behind a reason given by the detectors or the filters. Where the original raises an
 /// exception, the reason starts with its class and a colon. Any other reason is a limit of this port.
 priv fn failure(name: str, why: str) -> ScanError {
+    if names_exception(why) { crash(name, why) } else { unsupported(name, why) }
+}
+
+/// Whether `why` starts with the class of the exception that the original raises.
+pub fn names_exception(why: str) -> bool {
     let end = std.bytes.find(why, 0, why.len(), ": ")
     let class: [u8] = why[0..end]
     for c in class {
-        if !(std.text.is_ascii_alpha(c) || c == '.') { return unsupported(name, why) }
+        if !(std.text.is_ascii_alpha(c) || c == '.') { return false }
     }
-    if end == 0 || end == why.len() { unsupported(name, why) } else { crash(name, why) }
+    end != 0 && end != why.len()
 }
 
 /// Adds the secret behind `hit` unless a filter ignores it. False if the secret isn't valid text.
