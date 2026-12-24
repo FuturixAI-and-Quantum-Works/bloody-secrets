@@ -94,12 +94,23 @@ INVALID = '$REF scan -n clean.py > b.json; ' + EDIT % (
 NO_FILTERS = '$REF scan -n clean.py > b.json; ' + EDIT % "b['filters_used'] = []"
 
 
+# `b.json` has the secrets of `a.py` and `sub/b.py`, and `c.json` has one of them and another.
+TWO = (*BASE, f"echo \"w = '{AWS2}'\" > sub/c.py", '$REF scan -n --all-files sub/b.py sub/c.py > c.json')
+IN = ("python3 - <<'E'\nimport json\nname, paths = '%s', %r\nb = json.load(open(name))\n"
+      "b['filters_used'] += [{'path': p} for p in paths]\njson.dump(b, open(name, 'w'), indent=2)\nE")
+IN_SECOND_NONE = "python3 - <<'E'\nimport json\nb = json.load(open('c.json'))\ndel b['filters_used']\njson.dump(b, open('c.json', 'w'))\nE"
+
+
 def scan(name: str, *args: str, setup=START, **kwargs) -> Case:
     return Case(f'scan/{name}', ('scan', *args), tree='empty', setup=setup, **kwargs)
 
 
 def audit(name: str, *args: str, **kwargs) -> Case:
     return Case(f'audit/{name}', ('audit', *args), tree='empty', **kwargs)
+
+
+def audit_with(name: str, before: tuple, *args: str, **kwargs) -> Case:
+    return Case(f'audit/{name}', (*before, 'audit', *args), tree='empty', **kwargs)
 
 
 def hook(name: str, *args: str, setup=BASE, **kwargs) -> Case:
@@ -245,7 +256,7 @@ CASES = [
         ('no-repository-allowlisted', ('-v', 'scan', '-n', '--only-allowlisted'), (*START, 'rm -rf .git'), ''),
         ('missing-root', ('-v', '-C', 'gone', 'scan', '-n', 'sub'), START, ''),
         # Python resolves the root by name, so this is the tree itself.
-        ('missing-root-part', ('-v', '-C', 'gone/..', 'scan', '-n', 'sub', 'a.py'), START, ''),
+        ('missing-root-part', ('-v', '-C', 'gone/..', 'scan', '-n', 'sub', 'a.py'), START, 'lines'),
         ('nothing-tracked', ('-v', 'scan', '-n'), ('git init -q .', 'echo > a.py'), ''),
         ('redundant-disable', ('-v', 'scan', '-n', '--disable-filter', 'nope', 'clean.py'), START, ''),
         ('list-plugins', ('-v', 'scan', '--list-all-plugins'), START, ''),
@@ -316,6 +327,41 @@ CASES = [
         audit(f'custom-stats/{name}', '--stats', 'b.json', setup=(*BASE, *setup)),
         audit(f'custom-label/{name}', 'b.json', setup=(*BASE, *setup), stdin='y\nn\n'),
     )
+] + [
+    # `--diff` loads the filters of both baselines around every secret it shows: those of the second one, and then
+    # those of the secret's own.
+    audit_with(f'diff-filters/{name}/{where}', verbose, '--diff', 'b.json', 'c.json', stdin='s\ns\nb\nq\n',
+          setup=(*TWO, *extra, *(IN % (file, paths) for file in where.split('+'))))
+    for name, paths, extra in (
+        ('no-dot', ['nothing'], ()),
+        ('known-module', ['detect_secrets.filters.heuristic.gone'], ()),
+        ('no-module', ['somewhere.drop'], ()),
+        ('only-dots', ['..x'], ()),
+        ('empty-module', ['.x'], ()),
+        ('empty', [''], ()),
+        ('url', ['http://x.y/z'], ()),
+        ('broken-url', ['http://[x'], ()),
+        ('no-file', ['file://nope.py::x'], ()),
+        ('no-function', ['file://filter.py'], ("echo 'def drop(secret): pass' > filter.py",)),
+        ('three-parts', ['file://filter.py::a::b'], ("echo 'def drop(secret): pass' > filter.py",)),
+        ('not-python', ['file://a.py.txt::x'], ('cp a.py a.py.txt',)),
+        ('folder', ['file://sub::x'], ()),
+        ('prints', ['file://filter.py::drop'], ("echo 'print(5)' > filter.py",)),
+        ('raises', ['file://filter.py::drop'], ("echo 'print(5); raise ValueError(1)' > filter.py",)),
+        ('exits', ['file://filter.py::drop'], ("echo 'import sys; sys.exit(9)' > filter.py",)),
+        ('syntax-error', ['file://filter.py::drop'], ("echo 'def' > filter.py",)),
+        ('order', ['file://z.py::x', 'file://B.py::x', 'file://a2.py::x'],
+         ("for f in z B a2; do echo \"print('$f')\" > $f.py; done",)),
+    ) for where, verbose in (('b.json', ()), ('c.json', ('-v',)), ('b.json+c.json', ()))
+] + [
+    audit('diff-filters/no-filters-in-second', '--diff', 'b.json', 'c.json', stdin='q\n',
+          setup=(*TWO, IN % ('b.json', ['nothing']), IN_SECOND_NONE)),
+    audit('diff-filters/nothing-to-show', '--diff', 'b.json', 'd.json', stdin='q\n',
+          setup=(*TWO, 'cp b.json d.json', IN % ('b.json', ['nothing']))),
+    audit('diff-filters/secret-not-found', '--diff', 'b.json', 'c.json', stdin='s\nq\n',
+          setup=(*TWO, IN % ('b.json', ['file://filter.py::x']), "echo 'print(5)' > filter.py", 'echo nothing > a.py')),
+    audit('diff-filters/only-other-side', '--diff', 'c.json', 'b.json', stdin='s\ns\ns\n',
+          setup=(*TWO, IN % ('c.json', ['file://filter.py::x']), "echo 'print(5)' > filter.py")),
 ]
 
 DECLARED = [

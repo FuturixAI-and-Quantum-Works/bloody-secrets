@@ -4,7 +4,9 @@ namespace detect_secrets.audit_probe
 /// Args: `plain` or `extras`, any flags of `audit`, then its files. Or `ratio N` for every ratio up to
 /// N, or `lower FILE` for each line in lowercase.
 pub fn main() -> u8
-needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+needs {
+    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio,
+} {
     let args = std.os.args()
     if args[0] == "ratio" || args[0] == "lower" {
         try { parts(args)? } catch {
@@ -29,7 +31,9 @@ needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
         }
     }
     try {
-        detect_secrets.audit.run(files, flags, if args[0] == "extras" { .Extras } else { .Plain })?
+        provide { std.tasks.PoolTasks } {
+            detect_secrets.audit.run(files, flags, if args[0] == "extras" { .Extras } else { .Plain }, ["detect-secrets"])?
+        }
         0
     } catch {
         detect_secrets.audit.Stop.Crash { message } => {
@@ -40,6 +44,7 @@ needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
             std.sys.Stdio.eprintln("not ported: $message")
             detect_secrets.cli.NOT_PORTED
         }
+        detect_secrets.audit.Stop.Exit { status } => status,
         std.sys.IoError { path, .. } => {
             std.sys.Stdio.eprintln("crash: OSError: cannot use $path")
             1

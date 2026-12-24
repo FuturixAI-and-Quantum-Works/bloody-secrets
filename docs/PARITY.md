@@ -190,6 +190,9 @@ Each of these was measured, not guessed.
   Skipping takes back a label given earlier in the same session.
 - `--diff` skips all consecutive secrets with the same hash, even across files. `--stats --diff`
   crashes.
+- `--diff` loads custom filters without running them, twice for every secret it shows: before the search those
+  of the second baseline, and after it those of the secret's own. A name without a dot, or a file that fails,
+  ends it there. The other modes never load filters.
 - Audit never loads custom plugins, so it crashes when it saves a baseline that names one.
 - The original may contact services while it looks for a secret again, and ignores the answer. The
   port never does.

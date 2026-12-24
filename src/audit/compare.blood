@@ -9,8 +9,10 @@ struct Change {
 }
 
 /// `compare_baselines`.
-fn compare(old_name: str, new_name: str, profile: detect_secrets.model.Profile, mut screen: Screen)
-needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+fn compare(old_name: str, new_name: str, profile: detect_secrets.model.Profile, mut loader: Loader, mut screen: Screen)
+needs {
+    std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.tasks.Tasks,
+} fails { Stop, std.sys.IoError } {
     if old_name == new_name { return std.sys.Stdio.eprintln("This is the same file!") }
     // Both baselines change the same global settings, but each secret is looked for with its own.
     let global = detect_secrets.state.default_settings(profile)
@@ -27,11 +29,21 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoErr
         let place = Place { index: at + 1, total: changes.len() }
         screen.clear()?
         if at == 0 { new_plugins(global).check_all()? }
-        let found = if change.added {
-            find_raw(mut file, mut new.plugins, change.secret)?
+        // `transient_settings` swaps the global settings, which are the second baseline's, for those of the
+        // secret's baseline, and back again. Each time it loads the filters that it drops.
+        loader.load(global)?
+        // They have been through `Settings.json()` now.
+        if at == 0 { sort_filters(mut global) }
+        let looked = if change.added {
+            try find_raw(mut file, mut new.plugins, change.secret)
         } else {
-            find_raw(mut file, mut old.plugins, change.secret)?
+            try find_raw(mut file, mut old.plugins, change.secret)
         }
+        // Also after a failure, and then an error here replaces it.
+        if !(looked is .Err(.NotPorted { .. })) {
+            loader.load(if change.added { new.plugins.settings } else { old.plugins.settings })?
+        }
+        let found = looked?
         let missing: Option<u64> = .Some(change.secret.line_number)
         if found.len() > 0 {
             let word = if change.added { screen.paint("ADDED", LIGHT_GREEN) } else { screen.paint("REMOVED", RED) }
@@ -47,6 +59,48 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoErr
     }
 }
 
+/// Loads custom filters, although an audit never runs them: an error in one still ends the program.
+struct Loader {
+    argv: Vec<str>,
+    python: Option<detect_secrets.python.Session>,
+}
+
+/// `cache_bust()` with these settings.
+fn Loader.load(mut l: Loader, settings: detect_secrets.model.Settings)
+needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks } fails { Stop } {
+    // Loading the original's own filters shows nothing.
+    if !settings.filters.any({ f => !detect_secrets.python.is_known(f.name) }) { return }
+    try {
+        if l.python.is_none() { l.python = .Some(detect_secrets.python.start(l.argv, false, 1)?) }
+        if l.python is .Some(python) { python.forget(settings)? }
+    } catch {
+        detect_secrets.python.Error.Crash { message } | detect_secrets.python.Error.Rejected { message } => fail .Crash(message.clone()),
+        detect_secrets.python.Error.Unsupported { message } => fail .NotPorted(message.clone()),
+        detect_secrets.python.Error.Exit { status } => fail .Exit(status),
+    }
+}
+
+fn Loader.close(l: Loader) needs { std.os.Libc, std.sys.ProcSys } {
+    if l.python is .Some(python) { python.close() }
+}
+
+/// The order in which `Settings.json()` lists filters. `DEFAULT_FILTERS` aren't in the list, and stay first.
+fn sort_filters(mut settings: detect_secrets.model.Settings) {
+    let first = detect_secrets.state.DEFAULT_FILTERS
+    settings.filters.sort_by { (a: detect_secrets.model.Entry, b: detect_secrets.model.Entry) -> Ordering =>
+        let x = first.find_index({ name => name == a.name }).is_some()
+        let y = first.find_index({ name => name == b.name }).is_some()
+        if x || y { return if x && y { .Equal } else if x { .Less } else { .Greater } }
+        detect_secrets.pystr.cmp(lower_text(a.name), lower_text(b.name))
+    }
+}
+
+fn lower_text(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in lower(characters(name)) { let _ = out.push_scalar(c) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 struct Side {
     secrets: detect_secrets.state.Collection,
     plugins: Plugins,
@@ -59,7 +113,10 @@ fn load_side(path: str, mut global: detect_secrets.model.Settings) -> Side needs
         let .Some(config) = value.get("plugins_used") else { fail crash("KeyError: 'plugins_used'") }
         let own = detect_secrets.state.empty_settings(global.profile)
         let secrets = load_value(value, path, mut global)?
-        try { detect_secrets.state.configure_plugins(mut own, config)? } catch { e => fail refusal(e)? }
+        try {
+            detect_secrets.state.configure_plugins(mut own, config)?
+            if value.get("filters_used") is .Some(filters) { detect_secrets.state.configure_filters(mut own, filters)? }
+        } catch { e => fail refusal(e)? }
         Side { secrets, plugins: new_plugins(own) }
     } catch {
         NotABaseline { .. } => fail crash("KeyError: '$path' is not a valid baseline")

@@ -690,6 +690,9 @@ def worker(number: int, args: argparse.Namespace, queue, stop, folder: str) -> N
         rng = random.Random(seed)
         try:
             case = Maker(rng, material, args.profile or rng.choice(('plain', 'extras'))).case()
+            if args.only and not any(s[0] == 'run' and args.only in ' '.join(s[2]) for s in case['steps']):
+                n += args.jobs
+                continue
             report = one(box, case, seed, count, shrunk, args)
         except Exception:
             report = {'seed': seed, 'signature': 'fuzz.py failed', 'failure': traceback.format_exc()}
@@ -829,6 +832,7 @@ def main() -> int:
     parser.add_argument('--check', type=int, default=50, help='check one in N cases against the real program')
     parser.add_argument('--upstream', action='store_true')
     parser.add_argument('--replay', metavar='FILE')
+    parser.add_argument('--only', metavar='TEXT', help='only cases with a command that contains this, such as --only=--diff')
     parser.add_argument('--no-build', action='store_true')
     args = parser.parse_args()
     if not args.minutes and args.cases is None:

@@ -20,7 +20,9 @@ needs {
         if program == .Hook {
             hook_command(prepared)?
         } else if prepared.options.action == "audit" {
-            audit(prepared.options, profile)?
+            let argv: Vec<str> = [prog(program)]
+            for a in args { argv.push(a.clone()) }
+            audit(prepared.options, profile, argv)?
         } else {
             scan_command(prepared)?
         }
