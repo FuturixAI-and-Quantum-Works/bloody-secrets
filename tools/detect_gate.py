@@ -27,6 +27,7 @@ from refenv import BUILD
 from refenv import build
 from refenv import CACHE
 from refenv import check_reference
+from refenv import MAC
 from refenv import REF
 
 import requests
@@ -465,14 +466,22 @@ def check_kinds(folder, lines):
 
 
 def check_log(largest):
-    out = []
+    """The port has glibc's `log`. That of a Mac may give the next number, but not where a power of two is the
+    share of a character: only from those comes an entropy of exactly 3.0 or 4.5, the default limits."""
+    got = map(int, probe('log', largest).split())
+    near = 0
+    wrong = math.log(2) != 0.6931471805599453  # `LN2` in the port.
     for n in range(1, largest + 1):
-        total = 0
         for k in range(1, n + 1):
-            total = (total * 31 + struct.unpack('<Q', struct.pack('<d', math.log(k / n)))[0]) & (2**64 - 1)
-        out.append(total)
-    ok = list(map(int, probe('log', largest).split())) == out
-    print(f'{"ok  " if ok else "FAIL"} log(k / n) bit for bit for every n up to {largest}')
+            off = abs(next(got) - struct.unpack('<Q', struct.pack('<d', math.log(k / n)))[0])
+            exact = math.frexp(k / n)[0] == 0.5
+            if MAC and off == 1 and not exact:
+                near += 1
+            else:
+                wrong += off != 0
+    ok = not wrong and next(got, None) is None
+    note = f', {near} of {largest * (largest + 1) // 2} off by the last bit' if MAC else ''
+    print(f'{"ok  " if ok else "FAIL"} log(k / n) bit for bit for every n up to {largest}, {wrong} wrong{note}')
     return ok
 
 
