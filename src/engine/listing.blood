@@ -5,12 +5,25 @@
 /// so only links need resolving. The answers are the same.
 namespace detect_secrets.engine
 
-/// A directory still to be listed.
-priv struct Dir {
+/// A directory the walk starts from.
+priv struct Start {
     /// How to open it.
     open: str,
     /// Its `realpath`.
     real: str,
+}
+
+/// A directory still to be listed: `rel` below the start with index `start`, or that start if `rel` is empty.
+/// No link leads there, so `rel` leads from either path of the start to that of the directory.
+priv struct Dir {
+    start: u32,
+    rel: str,
+}
+
+/// One worker's reusable memory: both paths of the directory it lists.
+priv struct Paths {
+    open: str = "",
+    real: str = "",
 }
 
 /// What one worker found.
@@ -51,12 +64,12 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     let place = Place { checked: cwd == base, all_files, cwd, base }
     // A root that is part of a loop of links stays unresolved.
     let solid = root.is_empty() || detect_secrets.pypath.kind_of(place.base).is_some()
-    let dirs: Vec<Dir> = []
+    let starts: Vec<Start> = []
     let listed: Vec<str> = []
     for path in paths {
         let kind = detect_secrets.pypath.kind_of(path)
         if kind is .Some(.Dir) {
-            dirs.push(Dir { open: path.clone(), real: detect_secrets.pypath.realpath(place.cwd, path)? })
+            starts.push(Start { open: path.clone(), real: detect_secrets.pypath.realpath(place.cwd, path)? })
         } else if kind is .Some(.File) {
             // The original checks the path from the working directory, then joins it to the root.
             let real = if solid { detect_secrets.pypath.realpath_from(place.base, path)? } else {
@@ -66,13 +79,13 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
         }
     }
     // Without a directory among the paths, git is never asked.
-    if dirs.len() == 0 { return listed }
+    if starts.len() == 0 { return listed }
     let covers = false
-    for d in dirs { if d.real == place.base { covers = true } }
+    for d in starts { if d.real == place.base { covers = true } }
 
     let workers = worker_count(cores)
     let git_dir = if root.is_empty() { "" } else { place.base.clone() }
-    let (found, answer) = walk(place, move dirs, git_dir, workers)?
+    let (found, answer) = walk(place, starts, git_dir, workers)?
     for name in move found.files { listed.push(name) }
     if all_files { return reachable(place, move listed) }
     let .Some(tracked) = answer else { return [] }
@@ -108,8 +121,8 @@ priv fn Place.relative(p: Place, real: str) -> Option<str> needs { std.sys.Fs } 
     .Some(name.to_owned())
 }
 
-/// Lists every directory below `dirs`, and asks git for the tracked files at the same time.
-priv fn walk(place: Place, move dirs: Vec<Dir>, git_dir: str, workers: u64)
+/// Lists every directory below `starts`, and asks git for the tracked files at the same time.
+priv fn walk(place: Place, starts: Vec<Start>, git_dir: str, workers: u64)
     -> (Found, Option<(str, detect_secrets.git.Tracked)>)
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     // While git runs, the walk is free.
@@ -117,10 +130,12 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     // In an ordinary repository git isn't needed at all.
     let known: Option<str> = if ask { detect_secrets.git.find_top(place.base) } else { .None }
     let guess = ask && known is .None && has_git_dir(place.base)
-    let left = std.sync.Atomic.new<u64>(dirs.len())
+    let left = std.sync.Atomic.new<u64>(starts.len())
     let waiting = std.sync.Atomic.new<u64>(0)
     let stop = std.sync.Atomic.new<bool>(false)
     let queue = std.sync.Channel.unbounded<Vec<Dir>>()
+    let dirs: Vec<Dir> = []
+    for i in 0..starts.len() { dirs.push(Dir { start: i.to_u32(), rel: "" }) }
     let _ = queue.send(move dirs)
     // Git runs in processes of its own, so the tasks that wait for it come on top of the workers.
     // So does the one that reads the index, which takes less time than one that waits.
@@ -129,7 +144,7 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
         let found = Found {}
         let git: Result<GitPart, std.sys.IoError> = .Ok(.Nothing)
         if i >= jobs {
-            walk_worker(place, queue, left, waiting, stop, mut found)
+            walk_worker(place, starts, queue, left, waiting, stop, mut found)
         } else if known is .Some(top) {
             git = try { GitPart.Names(tracked_files(top, true)?) }
         } else if i == 1 {
@@ -189,22 +204,26 @@ priv fn has_git_dir(dir: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn walk_worker(
-    place: Place, queue: std.sync.Channel<Vec<Dir>>, left: std.sync.Atomic<u64>,
+    place: Place, starts: Vec<Start>, queue: std.sync.Channel<Vec<Dir>>, left: std.sync.Atomic<u64>,
     waiting: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>, mut found: Found,
 ) needs { std.sys.Fs } {
     let todo: Vec<Dir> = []
+    let paths = Paths {}
     while !stop.load(.Relaxed) {
         if todo.len() == 0 {
             waiting.fetch_add(1, .Relaxed)
             let more = try queue.recv()
             waiting.fetch_sub(1, .Relaxed)
             let .Ok(batch) = more else { return }
-            todo = batch
+            // The first sizes keep both lists from growing in small steps, with all workers at once.
+            todo.reserve(64)
+            if found.files.is_empty() { found.files.reserve(256) }
+            for dir in move batch { todo.push(dir) }
             continue
         }
         let dir = todo.pop() ?? { return }
         let before = todo.len()
-        list_dir(place, dir, mut todo, mut found)
+        list_dir(place, starts, dir, mut paths, mut todo, mut found)
         let new = todo.len() - before
         // Count the children before giving up the parent, so the count can't reach 0 early.
         if new > 0 { left.fetch_add(new, .AcqRel) }
@@ -213,16 +232,29 @@ priv fn walk_worker(
             return
         }
         if todo.len() > 1 && waiting.load(.Relaxed) > queue.len() {
-            let half: Vec<Dir> = []
+            let half: Vec<Dir> = Vec.with_capacity(todo.len() / 2)
             for _ in 0..todo.len() / 2 { half.push(todo.pop() ?? { break }) }
             let _ = queue.send(move half)
         }
     }
 }
 
+/// Makes `out` the path of `rel` below `start`.
+priv fn below(start: str, rel: str, mut out: str) {
+    out.clear()
+    out.push(start)
+    if rel.is_empty() { return }
+    if !start.ends_with("/") { out.push("/") }
+    out.push(rel)
+}
+
 /// One step of `os.walk`: adds the files of `dir` to `found` and its directories to `todo`.
-priv fn list_dir(place: Place, dir: Dir, mut todo: Vec<Dir>, mut found: Found) needs { std.sys.Fs } {
-    let listing = try { std.sys.Fs.list_lossless(dir.open)? } catch {
+priv fn list_dir(
+    place: Place, starts: Vec<Start>, dir: Dir, mut paths: Paths, mut todo: Vec<Dir>, mut found: Found,
+) needs { std.sys.Fs } {
+    below(starts[dir.start].open, dir.rel, mut paths.open)
+    below(starts[dir.start].real, dir.rel, mut paths.real)
+    let listing = try { std.sys.Fs.list_lossless(paths.open)? } catch {
         std.sys.IoError { .. } => {
             // `os.walk` skips a directory it can't read.
             found.partial = true
@@ -231,31 +263,28 @@ priv fn list_dir(place: Place, dir: Dir, mut todo: Vec<Dir>, mut found: Found) n
     }
     if place.all_files && listing.invalid.len() > 0 {
         // Python carries such names as lone surrogates. A `str` here can't hold them.
-        found.error = .Some(std.sys.io(.Invalid, "${dir.open}: a file name is not valid UTF-8"))
+        found.error = .Some(std.sys.io(.Invalid, "${paths.open}: a file name is not valid UTF-8"))
     }
-    let cut = detect_secrets.pypath.cut_at(dir.real, place.base)
-    let inside = dir.real == place.base || dir.real.len() > place.base.len()
-        && dir.real.starts_with(place.base) && dir.real.byte(place.base.len()) == '/'
-    let prefix: view str = dir.real[cut..dir.real.len()]
+    let cut = detect_secrets.pypath.cut_at(paths.real, place.base)
+    let inside = paths.real == place.base || paths.real.len() > place.base.len()
+        && paths.real.starts_with(place.base) && paths.real.byte(place.base.len()) == '/'
+    let prefix: view str = paths.real[cut..paths.real.len()]
     for e in listing.entries {
         match e.kind {
             .File if inside => { found.files.push(detect_secrets.pypath.join(prefix, e.name)) }
             .Dir => {
-                todo.push(Dir {
-                    open: detect_secrets.pypath.join(dir.open, e.name),
-                    real: detect_secrets.pypath.join(dir.real, e.name),
-                })
+                todo.push(Dir { start: dir.start, rel: detect_secrets.pypath.join(dir.rel, e.name) })
             }
             _ => {
-                let path = detect_secrets.pypath.join(dir.open, e.name)
+                let path = detect_secrets.pypath.join(paths.open, e.name)
                 let link = e.kind is .Symlink
-                if link { found.links.push(detect_secrets.pypath.join(dir.real, e.name)) }
+                if link { found.links.push(detect_secrets.pypath.join(paths.real, e.name)) }
                 if link && (detect_secrets.pypath.kind_of(path) is .Some(.Dir)) { continue }
                 let real = if link {
-                    try { detect_secrets.pypath.realpath_known(place.cwd, dir.real, e.name, path)? } catch {
+                    try { detect_secrets.pypath.realpath_known(place.cwd, paths.real, e.name, path)? } catch {
                         bad => { found.error = .Some(bad); return }
                     }
-                } else { detect_secrets.pypath.join(dir.real, e.name) }
+                } else { detect_secrets.pypath.join(paths.real, e.name) }
                 if place.relative(real) is .Some(name) { found.files.push(name) }
             }
         }

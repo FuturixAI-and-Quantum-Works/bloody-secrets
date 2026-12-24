@@ -133,6 +133,9 @@ pub fn Lines.return_buffer(mut lines: Lines, move buffer: std.bytes.Bytes) {
     lines.file.clear()
 }
 
+/// Room for the lines of most source files.
+priv const FIRST_LINES: u64 = 1024
+
 /// Finishes `adopt_whole`. Does nothing if the lines are known.
 @overflow(wrap)
 pub fn Lines.split(mut lines: Lines) {
@@ -142,6 +145,7 @@ pub fn Lines.split(mut lines: Lines) {
     let n = text.len()
     let lo: u64 = 0
     let at: u64 = 0
+    if lines.at.cap() == 0 { lines.at.reserve(FIRST_LINES) }
     let newline = std.simd.u8x32.splat('\n')
     while at + 64 <= n {
         let a = std.simd.u8x32.load_slice(text, at) == newline
