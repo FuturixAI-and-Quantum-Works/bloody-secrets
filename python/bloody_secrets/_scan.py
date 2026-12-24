@@ -672,7 +672,12 @@ def replace_scan(scan) -> None:
                     if secret.type not in kinds:
                         kinds.add(secret.type)
                         owe(paths, filename, kinds)
-                    yield secret
+                    try:
+                        yield secret
+                    except OSError:
+                        # Thrown in by the program. See below.
+                        say(name, logging.WARNING, f'Unable to open file: {filename}')
+                        return
                 return
             if is_cold(filters, 'file') and scan._is_filtered_out(['filename'], filename=filename):
                 COUNTS['native'] += 1
@@ -714,7 +719,12 @@ def replace_scan(scan) -> None:
         if not found:
             return
         from . import _live
-        yield from _live.hand_out(filename, found, _live.FileLines(filename, allowlisted))
+        try:
+            yield from _live.hand_out(filename, found, _live.FileLines(filename, allowlisted))
+        except OSError:
+            # From custom code that the program has added since the scan began, or thrown in by the program. Upstream
+            # takes it for an error of the file.
+            say(name, logging.WARNING, f'Unable to open file: {filename}')
 
     @wraps(from_line)
     def scan_line(line):
