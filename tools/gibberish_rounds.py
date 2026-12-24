@@ -13,6 +13,7 @@ import tempfile
 from pathlib import Path
 
 from refenv import check_reference
+from refenv import MAC
 
 # `(command, models in the order they are merged)`. B is the built-in model, C and D are custom.
 FLOWS = [
@@ -51,8 +52,8 @@ FLOWS = [
 ]
 
 
-def child(log, which, argv):
-    """Run the original, noting what the model is made of whenever the filter uses it."""
+def watch(log):
+    """Notes what the model is made of whenever the filter of the original uses it."""
     from gibberish_detector import detector
     from gibberish_detector.model import Model
     from detect_secrets.filters import gibberish
@@ -74,6 +75,11 @@ def child(log, which, argv):
         real_init(self, model, threshold)
 
     gibberish.initialize, Model.update, detector.Detector.__init__ = initialize, update, init
+
+
+def child(log, which, argv):
+    os.environ['ROUNDS_LOG'] = log
+    watch(log)
     if which == 'hook':
         from detect_secrets.pre_commit_hook import main as run
     else:
@@ -118,6 +124,9 @@ def main():
         plain['filters_used'] = [f for f in plain['filters_used'] if 'gibberish' not in f['path']]
         saved['base-none'] = json.dumps(plain)
         for command, expected in FLOWS:
+            if MAC and ' a.py b.py' in command and command.startswith('main') and '--only' not in command:
+                # Worker processes start afresh there.
+                expected = expected[-1:]
             for name, text in saved.items():
                 (root / name).write_text(text)
             result, merged = run(command)
@@ -130,6 +139,9 @@ def main():
     return 1 if wrong else 0
 
 
+if __name__ == '__mp_main__':
+    # A worker process on a Mac, which knows nothing of `child`.
+    watch(os.environ['ROUNDS_LOG'])
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--child']:
         log, which, argv = sys.argv[2], sys.argv[3], sys.argv[4:]

@@ -41,17 +41,22 @@ needs {
     let settings = p.settings.clone()
     let inputs = p.inputs.clone()
     if job.how == .Together && job.files.len() != 1 {
-        // The original's worker processes configure themselves, which merges the model once more.
+        // The original's worker processes configure themselves, which merges the model once more. On a Mac,
+        // Python starts them afresh: they know nothing of earlier merges.
         settings = detect_secrets.state.worker_settings(p.settings)
         let n = inputs.gibberish_models.len()
-        if n > 0 && detect_secrets.state.find_entry(settings.filters, detect_secrets.state.FILTER_GIBBERISH).is_some() {
+        if std.os.macos() {
+            if n > 1 { inputs.gibberish_models = [inputs.gibberish_models[n - 1].clone()] }
+        } else if n > 0 && detect_secrets.state.find_entry(settings.filters, detect_secrets.state.FILTER_GIBBERISH).is_some() {
             inputs.gibberish_models.push(inputs.gibberish_models[n - 1].clone())
         }
     }
     if job.how == .Allowlisted { let _ = detect_secrets.state.remove_entry(mut settings.filters, ALLOWLIST) }
     if p.python is .Some(python) { return scan_custom(python, p, settings, inputs, job)? }
     let scanner = scanner_for(settings, inputs)?
-    scanner.log = log_for(p.options.verbose, settings, inputs)?
+    // Nor do they know of `-v` there.
+    let quiet = std.os.macos() && job.how == .Together && job.files.len() != 1
+    scanner.log = log_for(if quiet { 0 } else { p.options.verbose }, settings, inputs)?
     let verifier = detect_secrets.verify.Verifier.new(settings)
     scanner.asks = verifier.asks(settings.plugins)
     provide { detect_secrets.engine.Network(verifier) } { look(scanner, job)? }
