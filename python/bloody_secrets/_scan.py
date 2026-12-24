@@ -543,6 +543,7 @@ def replace_scan(scan) -> None:
             entries = read_plugins(plugins)
             if None in entries:
                 raise Unsure('custom code in scan_diff')
+            cold = not scan.get_filters.cache_info().currsize
             try:
                 _, paths = load_filters()
             except Exception:
@@ -552,6 +553,9 @@ def replace_scan(scan) -> None:
                 raise Unsure('custom code in scan_diff')
             read_filters(paths)
             scanner = NATIVE.scanner(entries, ())
+            if cold:
+                # Upstream loads the filters once it has read the diff, if that works and there is a file in it.
+                scan.get_filters.cache_clear()
         except Unsure as error:
             give_up(str(error))
             yield from from_diff(diff)
@@ -595,6 +599,7 @@ def replace_collection(collection) -> None:
                     raise Unsure('file name')
             check_names(names)
             entries = read_plugins(settings.get_plugins())
+            check_child_plugins(entries)
             filters = read_child_filters(config)
             scanner = plan(entries, filters)
             if scanner is None:
@@ -630,6 +635,21 @@ def replace_collection(collection) -> None:
                         self[os.path.relpath(secret.filename, self.root)].add(secret)
 
     kind.scan_files = scan_files
+
+
+def check_child_plugins(entries: tuple) -> None:
+    """The processes that upstream starts make their plugins from the settings. Those of this process can be others,
+    if a program has changed the list, one of them, or the settings since.
+
+    :raises: Unsure
+    """
+    make = module('core.plugins').initialize.from_plugin_classname
+    try:
+        fresh = [make(name) for name in module('settings').get_settings().plugins]
+    except Exception:
+        raise Unsure('settings')
+    if tuple(map(read_plugin, fresh)) != entries:
+        raise Unsure('settings')
 
 
 def read_child_filters(config: dict) -> tuple:
