@@ -13,6 +13,14 @@ CACHE = ROOT / '.cache'
 BUILD = ROOT / 'build'
 BLOOD = Path(os.environ.get('BLOOD', Path.home() / '.blood/bin/blood'))
 HELD = []
+MAC = sys.platform == 'darwin'
+# Where programs under test find `git`, `python3` and the shell's tools. A Mac's own `sed` and the like
+# take other options, and its `python3` is an old one, so `tools/ci_setup.sh` collects better ones.
+PATH = f'{CACHE}/bin:/usr/bin:/bin' if MAC else '/usr/bin:/bin'
+# The Python that runs custom plugins for the port.
+SYSTEM_PYTHON = f'{CACHE}/bin/python3' if MAC else '/usr/bin/python3'
+# The C compiler that links programs.
+LINKER = 'clang' if MAC else 'clang-19'
 
 
 def lock_cache() -> None:
@@ -50,7 +58,7 @@ def check_reference() -> None:
 def build(entry: str, name: str) -> Path:
     out = BUILD / name
     out.parent.mkdir(parents=True, exist_ok=True)
-    env = {'BLOOD_CC': 'clang-19', **os.environ}
+    env = {'BLOOD_CC': LINKER, **os.environ}
     # `tools/release.sh` sets it, so that every gate can test what a release holds.
     target = ['--target', env['DS_TARGET']] if env.get('DS_TARGET') else []
     subprocess.run(
@@ -58,6 +66,13 @@ def build(entry: str, name: str) -> Path:
         cwd=ROOT, env=env, check=True, stdout=subprocess.DEVNULL,
     )
     return out
+
+
+def in_group(group: int) -> list:
+    """The numbers and names of the running processes of a process group, on a system without `/proc`."""
+    rows = subprocess.run(['ps', '-axo', 'pid=,pgid=,stat=,comm='], capture_output=True, text=True, check=True).stdout.splitlines()
+    parts = [row.split(None, 3) for row in rows]
+    return [(pid, Path(name).name) for pid, owner, state, name in parts if int(owner) == group and state[0] != 'Z']
 
 
 def reference_bin(profile: str, name: str) -> Path:

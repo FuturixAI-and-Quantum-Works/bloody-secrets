@@ -56,6 +56,7 @@ from refenv import CACHE
 from refenv import REF
 from refenv import check_reference
 from refenv import reference_bin
+from refenv import SYSTEM_PYTHON
 
 HOME = CACHE / 'fuzz'
 SAMPLES = ROOT / 'tools/python_samples'
@@ -143,7 +144,7 @@ class Box:
         self.samples, self.trace = folder / 'samples', folder / 'trace'
         shutil.copytree(SAMPLES, self.samples, ignore=shutil.ignore_patterns('__pycache__'))
         # Without third-party packages, so the port can't lean on any.
-        (folder / 'python').write_text('#!/bin/sh\nexec /usr/bin/python3 -S "$@"\n')
+        (folder / 'python').write_text(f'#!/bin/sh\nexec {SYSTEM_PYTHON} -S "$@"\n')
         (folder / 'python').chmod(0o755)
 
     def environment(self) -> dict:

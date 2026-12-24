@@ -7,8 +7,13 @@ REF="${DS_REF:-../detect-secrets}"
 REF_SHA=5e141933554a0b74e7341841f318be21e895339c
 DJANGO_SHA=373cb3037fe4e67adbac9ac43340391e859aa957
 
-command -v clang-19 >/dev/null || { echo "install clang-19 first: sudo apt-get install clang-19 lld-19" >&2; exit 1; }
-command -v hyperfine >/dev/null || { echo "install hyperfine first: sudo apt-get install hyperfine" >&2; exit 1; }
+if [ "$(uname)" = Darwin ]; then
+    [ -x .cache/bin/python3 ] || { echo "run tools/ci_setup.sh first: it fetches Python 3.12.3 and GNU sed" >&2; exit 1; }
+    PATH="$PWD/.cache/bin:$PATH"
+else
+    command -v clang-19 >/dev/null || { echo "install clang-19 first: sudo apt-get install clang-19 lld-19" >&2; exit 1; }
+fi
+command -v hyperfine >/dev/null || { echo "install hyperfine first: with apt-get or brew" >&2; exit 1; }
 [ -x "$HOME/.blood/bin/blood" ] || { echo "install Blood 0.0.19 first: https://github.com/anomalyco/blood#get-started" >&2; exit 1; }
 
 if [ ! -d "$REF" ]; then

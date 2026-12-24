@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from refenv import BLOOD
 from refenv import CACHE
 from refenv import check_reference
+from refenv import LINKER
 from refenv import ROOT
 
 ALLOWLIST = 'detect_secrets.filters.allowlist.is_line_allowlisted'
@@ -43,7 +44,7 @@ def build_with_fakes() -> Path:
     target = ['--target', os.environ['DS_TARGET']] if os.environ.get('DS_TARGET') else []
     subprocess.run(
         [str(BLOOD), 'build', *target, 'detect_secrets.engine_probe.main', '-o', str(top / 'probe')],
-        cwd=top, env={'BLOOD_CC': 'clang-19', **os.environ}, check=True, stdout=subprocess.DEVNULL,
+        cwd=top, env={'BLOOD_CC': LINKER, **os.environ}, check=True, stdout=subprocess.DEVNULL,
     )
     return top / 'probe'
 
