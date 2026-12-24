@@ -68,13 +68,18 @@ def check_memory(calls: int, folder: str) -> None:
     for work, count in (lines, calls), (files, calls // 10), (settings, calls // 100), (folders, calls // 1000):
         with default_settings():
             work(count // 5)
-            before = resident()
-            start = time.perf_counter()
-            work(count)
-            took = time.perf_counter() - start
-            grown = resident() - before
-        print(f'{work.__name__}: {count} calls, {took / count * 1e6:.0f} us each, memory {before} KB {grown:+} KB')
-        assert grown < 1500, 'memory grows'
+            # Memory that isn't given back grows each time. A new high alone can be chance.
+            for _ in range(5):
+                before = resident()
+                start = time.perf_counter()
+                work(count)
+                took = time.perf_counter() - start
+                grown = resident() - before
+                print(f'{work.__name__}: {count} calls, {took / count * 1e6:.0f} us each, memory {before} KB {grown:+} KB')
+                if grown < 1500:
+                    break
+            else:
+                raise AssertionError('memory grows')
 
 
 def in_child(folder: str, queue) -> None:

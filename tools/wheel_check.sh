@@ -24,14 +24,7 @@ step "$venv/bin/pip" install -q -r build/wheel-packages.txt build/wheelhouse/*.w
 step "$venv/bin/python" tools/wheel_try.py
 step tools/api_suite.py --python "$venv/bin/python" --original "$theirs"
 step "$venv/bin/python" tools/api_host.py --calls 50000
-changes() { # Every pair of changes to the settings during a scan.
-    PYTHONHASHSEED=0 $theirs tools/api_changes.py > build/changes-theirs.txt 2> build/changes.log || { tail build/changes.log; return 1; }
-    PYTHONHASHSEED=0 "$venv/bin/python" tools/api_changes.py > build/changes-ours.txt 2> build/changes.log || { tail build/changes.log; return 1; }
-    wc -l build/changes-theirs.txt
-    diff build/changes-theirs.txt build/changes-ours.txt | cut -c1-500 | head -20
-    cmp build/changes-theirs.txt build/changes-ours.txt
-}
-step changes
+step $theirs tools/api_changes.py --ours "$venv/bin/python"
 # It keeps the programs from the network.
 if python3 tools/verify_jail.py --test; then
     jobs=$(getconf _NPROCESSORS_ONLN)

@@ -57,6 +57,20 @@ SAID = io.StringIO()
 
 # What a program sees
 
+def behind(error) -> list:
+    """What a traceback shows above this error: the errors that led to it, also in another process."""
+    found = []
+    while len(found) < 9:
+        text = getattr(error.__cause__, 'tb', None)
+        if text:
+            found.append(re.findall(r'^(?:[\w.]*Error|[\w.]*Exception|[\w.]*\bUnsure|[\w.]*\bRefused)\b|^(?:During|The above).*', text, re.M))
+        error = error.__cause__ or error.__context__
+        if error is None:
+            break
+        found.append(type(error).__name__)
+    return found
+
+
 def plain(value):
     """Something JSON can hold, which is equal only for equal results in the same order."""
     if isinstance(value, PotentialSecret):
@@ -77,7 +91,7 @@ def plain(value):
             items.append(plain(error))
         return ['generator', in_order(items)]
     if isinstance(value, BaseException):
-        return ['error', type(value).__name__, str(value)]
+        return ['error', type(value).__name__, str(value), *behind(value)]
     if isinstance(value, dict):
         return ['dict', [[repr(key), plain(item)] for key, item in value.items()]]
     if isinstance(value, (set, frozenset)):
@@ -247,7 +261,10 @@ def main() -> None:
     status = getattr(sys.modules.get('bloody_secrets'), 'status', None)
     package = os.path.dirname(detect_secrets.__file__)
     out = os.dup(1)
-    for index, line in enumerate(sys.stdin):
+    # All of it first, as a program may read a file named 0.
+    cases = sys.stdin.read().splitlines()
+    os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+    for index, line in enumerate(cases):
         case = json.loads(line)
         read, write = os.pipe()
         child = os.fork()

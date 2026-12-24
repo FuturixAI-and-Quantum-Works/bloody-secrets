@@ -106,20 +106,54 @@ def catch_up() -> None:
         return
     if 'files' in OWED:
         module('transformers').get_transformers()
+    if 'yaml' in OWED:
         module('transformers.yaml')._yaml_comment_regex()
     heuristic, allowlist = module('filters.heuristic'), module('filters.allowlist')
-    heuristic._get_uuid_regex()
-    heuristic._get_id_detector_regex()
-    heuristic._get_indirect_reference_regex()
-    heuristic._get_swagger_regex()
-    for comment in allowlist._get_comment_tuples():
-        for nextline in (False, True):
-            allowlist.get_allowlist_regexes(comment_tuple=comment, nextline=nextline)
+    for path, name in LAZY.items():
+        if path in OWED:
+            getattr(heuristic, name)()
+    comments = allowlist._get_comment_tuples()
+    for owed, some in ('any comment', comments), ('yaml comment', comments[:1]):
+        for comment in some if owed in OWED else ():
+            for nextline in (False, True):
+                allowlist.get_allowlist_regexes(comment_tuple=comment, nextline=nextline)
     OWED.clear()
 
 
-# What the library has scanned without upstream's code: 'files' or 'lines'.
+# What upstream's code would have loaded by now, had the library not done its work: 'files' for what reads them, 'yaml'
+# for its part about YAML, paths of filters, and the comments that an allowlisted line can have.
 OWED = set()
+
+# The filters that load a pattern when they are first called.
+LAZY = {
+    f'detect_secrets.filters.heuristic.{name}': pattern for name, pattern in (
+        ('is_potential_uuid', '_get_uuid_regex'),
+        ('is_likely_id_string', '_get_id_detector_regex'),
+        ('is_indirect_reference', '_get_indirect_reference_regex'),
+        ('is_swagger_file', '_get_swagger_regex'),
+    )
+}
+# These look at secrets, and the second only at those of plugins that are not just a list of patterns.
+UUID, ID, LINE, FILE = LAZY
+OTHER_KINDS = {'Base64 High Entropy String', 'Hex High Entropy String', 'Secret Keyword'}
+
+
+def owe(paths, filename: str, kinds: set) -> None:
+    """Notes what upstream would have loaded for a scan with these filters that found these kinds of secrets.
+
+    Secrets that a filter dropped are not known here, so it can be a little less than upstream has loaded."""
+    is_yaml = os.path.splitext(filename)[1] == '.yaml'
+    if filename:
+        OWED.add('files')
+        if filename.endswith(('.yaml', '.yml', '.eyaml')):
+            OWED.add('yaml')
+        OWED.update({FILE, LINE}.intersection(paths))
+    if kinds:
+        OWED.update({UUID}.intersection(paths))
+        if kinds & OTHER_KINDS:
+            OWED.update({ID}.intersection(paths))
+    if (filename or kinds) and ALLOWLIST in paths:
+        OWED.add('yaml comment' if is_yaml else 'any comment')
 
 
 class Native:
@@ -584,7 +618,7 @@ def replace_scan(scan) -> None:
         yield from scan_one(allowlisted, filename, True)
 
     def scan_one(upstream, filename, allowlisted: bool):
-        name = upstream.__name__
+        name, why = upstream.__name__, None
         try:
             check()
             check_names([filename])
@@ -601,8 +635,13 @@ def replace_scan(scan) -> None:
             if scanner is None:
                 from . import _mixed
                 COUNTS['mixed'] += 1
-                OWED.add('files')
-                yield from _mixed.scan_file(filename, entries, functions, paths, allowlisted)
+                kinds = set()
+                owe(paths, filename, kinds)
+                for secret in _mixed.scan_file(filename, entries, functions, paths, allowlisted):
+                    if secret.type not in kinds:
+                        kinds.add(secret.type)
+                        owe(paths, filename, kinds)
+                    yield secret
                 return
             if is_cold(filters, 'file') and scan._is_filtered_out(['filename'], filename=filename):
                 COUNTS['native'] += 1
@@ -623,13 +662,16 @@ def replace_scan(scan) -> None:
                 warm_secrets(entries, filters, bool(found), ask)
                 warm_lines(filters, filename, allowlisted)
         except Unsure as error:
-            give_up(str(error))
+            why = str(error)
+        # Not above, as errors in upstream's code would then have `Unsure` as their context.
+        if why is not None:
+            give_up(why)
             yield from upstream(filename)
             return
         COUNTS['native'] += 1
         if found is None:
             return
-        OWED.add('files')
+        owe(paths, filename, {kind for _, kind, _ in found} if type(found) is list else set())
         if found == 1:
             say(name, logging.WARNING, f'Unable to open file: {filename}')
             return
@@ -645,6 +687,7 @@ def replace_scan(scan) -> None:
 
     @wraps(from_line)
     def scan_line(line):
+        why = None
         try:
             check()
             if type(line) is not str:
@@ -677,11 +720,13 @@ def replace_scan(scan) -> None:
             if reached:
                 warm_secrets(entries, filters, bool(found), lambda scanner: ask(scanner)[1])
         except Unsure as error:
-            give_up(str(error))
+            why = str(error)
+        if why is not None:
+            give_up(why)
             yield from from_line(line)
             return
         COUNTS['native'] += 1
-        OWED.add('lines')
+        owe(settings.filters, '', {kind for kind, _ in found})
         if reached:
             scan.get_filters()
         else:
@@ -694,19 +739,23 @@ def replace_scan(scan) -> None:
 
     @wraps(from_diff)
     def scan_diff(diff):
+        why = None
         try:
             check()
             plugins = get_plugins('scan_diff')
             if not plugins:
                 raise Unsure('no plugins')
         except Unsure as error:
-            give_up(str(error))
+            why = str(error)
+        if why is not None:
+            give_up(why)
             yield from from_diff(diff)
             return
         from . import _mixed
         # Upstream's code reads the diff. It loads the filters when it gets to the first file.
         counted = False
         for filename, lines in scan._get_lines_from_diff(diff):
+            why = None
             try:
                 # The caller may have changed the settings since the last file.
                 check()
@@ -715,8 +764,10 @@ def replace_scan(scan) -> None:
                     raise Unsure('settings')
                 scanner = diff_scanner()
             except Unsure as error:
+                why = str(error)
+            if why is not None:
                 if not counted:
-                    give_up(str(error))
+                    give_up(why)
                 yield from scan._process_line_based_plugins(lines, filename=filename)
             else:
                 COUNTS['mixed'] += not counted
@@ -747,6 +798,7 @@ def replace_collection(collection) -> None:
         if len(filenames) == 1:
             upstream(self, *filenames, num_processors=num_processors)
             return
+        why = None
         try:
             check()
             if multiprocessing.Pool != pool:
@@ -773,14 +825,22 @@ def replace_collection(collection) -> None:
                 # The child processes come back here with one file each.
                 raise Unsure('custom code in scan_files')
             answers = scan_all(scanner, names, num_processors or multiprocessing.cpu_count())
+            if any(cannot_be_read(names[index]) for index, found in answers if found == 2):
+                raise Unsure('file')
         except Unsure as error:
-            give_up(str(error))
+            why = str(error)
+        if why is not None:
+            give_up(why)
+            # An error in one process stops the others. How far they get until then, and so which secrets are kept,
+            # depends on the time each file takes. So that must be upstream's time.
+            raises = (
+                any(type(name) is not str or '\0' in name for name in filenames)
+                or will_raise(self.root, filenames, num_processors)
+            )
             catch_up()
-            # Such a name raises an error in one process. How far the others get until they are stopped depends on the
-            # time each file takes, and custom code can tell. So that must be upstream's time.
-            raises = any(type(name) is not str or '\0' in name for name in filenames)
+            from . import _pool
             with upstream_functions() if raises else nullcontext():
-                upstream(self, *filenames, num_processors=num_processors)
+                _pool.with_this_pool(upstream, collection)(self, *filenames, num_processors=num_processors)
             return
         COUNTS['native'] += 1
         rest = []
@@ -798,7 +858,8 @@ def replace_collection(collection) -> None:
             # As upstream does it, for the files that only its code can scan.
             REASONS['file'] += len(rest)
             catch_up()
-            with collection.mp.Pool(
+            from . import _pool
+            with _pool.make_pool(
                 processes=min(num_processors or multiprocessing.cpu_count(), len(rest)),
                 initializer=collection.configure_settings_from_baseline,
                 initargs=(config,),
@@ -808,6 +869,35 @@ def replace_collection(collection) -> None:
                         self[os.path.relpath(secret.filename, self.root)].add(secret)
 
     kind.scan_files = scan_files
+
+
+def will_raise(root, filenames: tuple, most) -> bool:
+    """Whether upstream's code can't read one of these files, whatever custom code says about it."""
+    try:
+        check()
+        names = [name for name in (os.path.join(root, name) for name in filenames) if os.path.isfile(name)]
+        check_names(names)
+        # Any plugin will do, as this is about how files are read.
+        answers = scan_all(NATIVE.scanner((('PrivateKeyDetector', ()),), ()), names, most or multiprocessing.cpu_count())
+    except (Unsure, TypeError, ValueError):
+        return False
+    return any(cannot_be_read(names[index]) for index, found in answers if found == 2)
+
+
+def cannot_be_read(name: str) -> bool:
+    """Whether upstream's code raises an error when it reads this file. The library is not sure about it."""
+    read = module('transformers').get_transformed_file
+    try:
+        with open(name) as f:
+            read(f)
+            f.seek(0)
+            read(f, use_eager_transformers=True)
+    except (OSError, UnicodeDecodeError):
+        # Upstream skips such a file.
+        pass
+    except Exception:
+        return True
+    return False
 
 
 def check_child_plugins(entries: tuple) -> None:

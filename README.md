@@ -140,7 +140,7 @@ tools/parity.py         # compare with the original
 | `tools/no_c_gate.py` | Check that nothing we ship is written in C |
 | `tools/bench.py` | Time both programs |
 | `tools/wheel.py` | Build the Python package for this machine |
-| `PYTHON tools/api_changes.py` | Print what every pair of settings changes does to a running scan, to compare two installs |
+| `tools/api_changes.py --ours PYTHON` | Compare what every pair of settings changes does to a running scan |
 | `tools/wheel_check.sh` | Build the Python package, install it and compare it with the original, as CI does |
 | `tools/api_suite.py --python PYTHON` | Run upstream's own tests against the installed wheel, as they are and without their log mock |
 | `.venv-extras/bin/python tools/api_gate.py --ours PYTHON` | Compare random Python programs |
