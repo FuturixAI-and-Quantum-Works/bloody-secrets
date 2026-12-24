@@ -8327,7 +8327,8 @@ class Bridge:
         prefilter = self.prefilter
         verifying = self.verifying()
         plugins = [(p, self.is_native(p)) for p in self.settings.get_plugins()]
-        custom = [entry for entry in plugins if not entry[1]]
+        plugins = [(position, *entry) for position, entry in enumerate(plugins)]
+        custom = [entry for entry in plugins if not entry[2]]
 
         def select(name):
             found = scan.get_filters_with_parameter(name)
@@ -8340,7 +8341,8 @@ class Bridge:
             # Then the original doesn't load the filters again.
             return
         line_filters, secret_filters, context_filters = select('line'), select('secret'), select('context')
-        for number, line in lines:
+        self.begin(lines, content, filename, not whole)
+        for index, (number, line) in enumerate(lines):
             found = hits.get(number)
             if number in skip or not (found or custom or line_filters):
                 continue
@@ -8353,30 +8355,42 @@ class Bridge:
                 known = {'filename': filename, 'line': line}
                 if whole:
                     known['context'] = context
-                if self.is_filtered_out(line_filters, known):
+                skipped = self.is_filtered_out(line_filters, known)
+                if self.has_changed(index):
+                    yield from self.go_on(index, None if skipped else -1)
+                    return
+                if skipped:
                     continue
-            for plugin, native in plugins if found else custom:
+            for position, plugin, native in plugins if found else custom:
                 name = type(plugin).__name__
                 if native and name not in found:
                     continue
                 if not native or name in verifying:
-                    for secret in scan._scan_line(
+                    secrets = scan._scan_line(
                         plugin=plugin, filename=filename, line=line, line_number=number, context=context,
-                    ):
+                    )
+                    for secret in secrets:
                         if whole and scan._is_filtered_out(
                             required_filter_parameters=['context'], filename=secret.filename,
                             secret=secret.secret_value, plugin=plugin, line=line, context=context,
                         ):
                             continue
                         yield secret
+                        if self.has_changed(index):
+                            yield from self.go_on(index, position, plugin, secrets)
+                            return
+                    if self.has_changed(index):
+                        yield from self.go_on(index, position)
+                        return
                     continue
                 # A set, as in `BasePlugin.analyze_line`, for the same order.
-                for secret in {
+                secrets = iter({
                     scan.PotentialSecret(
                         type=plugin.secret_type, filename=filename, secret=value, line_number=number,
                     )
                     for value in found[name]
-                }:
+                })
+                for secret in secrets:
                     known = {
                         'filename': filename, 'secret': secret.secret_value, 'plugin': plugin, 'line': line,
                     }
@@ -8385,6 +8399,21 @@ class Bridge:
                     if whole and self.is_filtered_out(context_filters, {**known, 'context': context}):
                         continue
                     yield secret
+                    if self.has_changed(index):
+                        yield from self.go_on(index, position, plugin, secrets, raw=True)
+                        return
+
+    # For the Python package, where the caller or custom code may change the settings during a scan. Upstream's code
+    # then does the rest of the lines. The commands have no caller.
+
+    def begin(self, lines, content, filename: str, allowlisted: bool) -> None:
+        pass
+
+    def has_changed(self, index: int) -> bool:
+        return False
+
+    def go_on(self, index: int, position, plugin=None, secrets=(), raw: bool = False):
+        raise NotImplementedError
 
     def is_filtered_out(self, filters, known) -> bool:
         for function in filters:

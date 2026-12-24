@@ -4,6 +4,9 @@
     .venv-extras/bin/python tools/api_gate.py --ours VENV/bin/python [--cases 2000] [--seed 0] [--jobs 8]
     .venv-extras/bin/python tools/api_gate.py --image python:3.8-slim --wheel dist/NAME.whl
 
+With `--settings`, the programs mostly change settings, plugins, filters and caches, between calls and while they go
+through the results of one, and then scan files known to hold secrets.
+
 Everything a program can see must be the same: results and their order, exceptions, log messages, what custom code
 was called with, and the settings and caches afterwards. `api_run.py` runs the programs. With `--image`, both
 packages are installed in that Docker image, to compare them on another Python.
@@ -352,6 +355,158 @@ class Program(Maker):
         )))
 
 
+CACHES = (
+    'cache_bust()', 'get_filters.cache_clear()', 'get_plugins.cache_clear()', 'get_settings.cache_clear()',
+    'filters.regex._get_file_exclusion_regex.cache_clear()', 'filters.regex._get_line_exclusion_regex.cache_clear()',
+    'filters.regex._get_secret_exclusion_regex.cache_clear()', 'filters.common._get_baseline_filename.cache_clear()',
+    'filters.wordlist.get_automaton.cache_clear()', 'filters.gibberish.get_model.cache_clear()',
+    'get_mapping_from_secret_type_to_class.cache_clear()', 'get_filters() and None', 'get_plugins() and None',
+)
+
+
+class SettingsProgram(Program):
+    """Changes the settings in every way there is, and looks at what each scan then finds."""
+
+    def make(self) -> dict:
+        case = super().make()
+        # So that a scan that misses something shows, whatever the random files hold.
+        lines = [self.secret() for _ in range(3)] + ["password = 'hunter2xQz9'", f"key = '{self.secret()}'"]
+        for name in self.known:
+            lines = self.rng.sample(lines, len(lines))
+            case['files'][name] = '\n'.join(part for x in lines for part in (*self.line(name[-3:]), x)) + '\n'
+        return case
+
+    def block(self, depth: int, count: int) -> None:
+        if not depth:
+            self.known = ['known.py', 'known.yaml', 'sub/known.txt', 'known.ini']
+            self.paths += self.known
+        super().block(depth, count)
+
+    def mock(self) -> str:
+        return 'default_settings()' if self.maybe(.8) else super().mock()
+
+    def statement(self) -> None:
+        kind = self.rng.randrange(100)
+        if kind < 45:
+            for _ in range(self.rng.choice((1, 1, 2, 3))):
+                self.change_settings()
+            self.look()
+        elif kind < 60:
+            self.look()
+        elif kind < 85:
+            self.steps()
+        elif kind < 90:
+            self.show('state()')
+        else:
+            super().statement()
+
+    def look(self) -> None:
+        """A scan of something with secrets in it."""
+        rng = self.rng
+        name, other = rng.sample(self.known, 2)
+        kind = rng.randrange(12)
+        if kind < 4:
+            self.show(f'scan_file({name!r})')
+        elif kind < 6:
+            self.show(f'scan_line({self.secret() + " password = " + repr(self.secret())!r})')
+        elif kind < 7:
+            self.show(f'scan_for_allowlisted_secrets_in_file({name!r})')
+        elif kind < 8:
+            self.show(f'scan_diff({self.diff()!r})')
+        elif kind < 11:
+            self.collections += 1
+            c = f'c{self.collections}'
+            self.say(f'{c} = SecretsCollection()')
+            # Two processes, or as many as there are.
+            self.show(f'{c}.scan_files({name!r}, {other!r}, num_processors={1 if self.stateful else 2})')
+            self.show(c)
+        elif self.stateful:
+            # What counts its calls would depend on which thread is first.
+            self.look()
+        else:
+            self.show(f"in_threads([lambda: scan_file({name!r}), lambda: scan_file({other!r}), lambda: scan_file({name!r})])")
+
+    def steps(self) -> None:
+        rng = self.rng
+        kind = rng.randrange(10)
+        what = (
+            f'scan_file({rng.choice(self.known)!r})' if kind < 5
+            else f'scan_for_allowlisted_secrets_in_file({rng.choice(self.known)!r})' if kind < 6
+            else f'scan_line({(self.secret() + " " + self.secret())!r})' if kind < 8 else f'scan_diff({self.diff()!r})'
+        )
+        self.say(f'found = {what}')
+        self.say('taken = []')
+        for _ in range(rng.randrange(1, 4)):
+            for _ in range(rng.choice((0, 1, 1, 2, 4))):
+                self.show('step(found, taken)')
+            for _ in range(rng.choice((1, 1, 2))):
+                self.change_settings()
+            if self.maybe(.2):
+                self.look()
+        self.show('(item for part in (taken, found) for item in part)')
+        if self.maybe(.5):
+            self.look()
+
+    def change_settings(self) -> None:
+        rng = self.rng
+        kind = rng.randrange(10)
+        if kind < 3:
+            super().change_settings()
+        elif kind < 5:
+            self.show(rng.choice(CACHES))
+        elif kind < 6:
+            # Without the caches, or with them.
+            self.show(f'get_settings().{rng.choice(("disable_plugins", "disable_filters"))}() and None')
+        else:
+            self.show(self.edit())
+
+    def edit(self) -> str:
+        """Changes a list or dictionary, or an object in one, in place."""
+        rng = self.rng
+        name = rng.choice(sorted(self.material.plugins))
+        limit = rng.choice((0, 1, 2.5, 3.0, 4.5, 8, 9))
+        config = rng.choice((self.plugins_used, self.filters_used))
+        path = FILTERS + rng.choice((
+            f'heuristic.{rng.choice(HEURISTICS)}', 'allowlist.is_line_allowlisted', 'common.is_invalid_file',
+        ))
+        what = rng.choice(('file', 'line', 'secret'))
+        regex = f'{FILTERS}regex.should_exclude_{what}'
+        pattern = self.pattern()
+        make = f"plugins_core.initialize.from_plugin_classname({name!r})"
+        entries = repr(config()).replace('{samples}', "' + SAMPLES + '")
+        return rng.choice((
+            f'get_settings().plugins.pop({name!r}, None)', f'get_settings().plugins.update({{{name!r}: {{}}}})',
+            'get_settings().plugins.clear()', 'get_settings().filters.clear()',
+            f"get_settings().plugins.update({{'Base64HighEntropyString': {{'limit': {limit}}}}})",
+            f"get_settings().plugins.get('HexHighEntropyString', {{}}).update(limit={limit})",
+            f'get_settings().filters.pop({path!r}, None)', f'get_settings().filters.update({{{path!r}: {{}}}})',
+            f"get_settings().filters.update({{{regex!r}: {{'pattern': [{pattern!r}]}}}})",
+            f"get_settings().filters.get({regex!r}, {{}}).get('pattern', []).append({pattern!r})",
+            f"get_settings().filters.get({regex!r}, {{}}).update(pattern=[{pattern!r}])",
+            f"get_settings().filters.get('{FILTERS}gibberish.should_exclude_secret', {{}}).update(limit={limit})",
+            f"get_settings().filters.update({{'{FILTERS}common.is_ignored_due_to_verification_policies': {{'min_level': 2}}}})",
+            f"get_settings().filters.pop('{FILTERS}common.is_ignored_due_to_verification_policies', None)",
+            f'get_plugins().append({make})', f'get_plugins().insert(0, {make})', f'get_plugins().__setitem__(slice(None), [{make}])',
+            'get_plugins().pop()', 'get_plugins().pop(0)', 'get_plugins().clear()', 'get_plugins().reverse()',
+            'get_filters().pop()', 'get_filters().pop(0)', 'get_filters().clear()', 'get_filters().reverse()',
+            'get_filters().append(filters.heuristic.is_sequential_string)',
+            'get_filters().insert(0, filters.heuristic.is_potential_uuid)',
+            f"[setattr(p, 'entropy_limit', {limit}) for p in get_plugins() if hasattr(p, 'entropy_limit')]",
+            "[setattr(p, 'charset', 'abc') for p in get_plugins() if hasattr(p, 'charset')]",
+            f"[setattr(p, 'keyword_exclude', {rng.choice(('None', '__import__(chr(114) + chr(101)).compile(chr(112))'))}) for p in get_plugins() if hasattr(p, 'keyword_exclude')]",
+            f"[setattr(p, 'denylist', [__import__('re').compile('pass')]) for p in get_plugins()[{rng.randrange(5)}:{rng.randrange(5, 9)}]]",
+            "[setattr(p, 'secret_type', 'Mine') for p in get_plugins()[:2]]",
+            f'get_settings().configure_plugins({entries if entries.startswith("[{") and "path" not in entries else "[]"}) and None',
+            f'get_settings().set({self.config()}) and None', f'configure_settings_from_baseline({self.config()}) and None',
+            f'transient_settings({self.config()}).__enter__() and None',
+            f"get_settings().disable_plugins({name!r}) and None", f'get_settings().disable_filters({path!r}) and None',
+            f'filters.gibberish.initialize(limit={limit})', f"filters.wordlist.initialize('words.txt', min_length={rng.choice((0, 4))}) and None",
+            f"filters.wordlist.get_automaton().add_word({self.secret().lower()!r}, 1)", "filters.wordlist.get_automaton().make_automaton()",
+            "filters.wordlist.get_automaton().clear()", "filters.gibberish.get_model().train('hunter two password')",
+            "setattr(filters.gibberish.get_model(), 'charset', '')",
+        ))
+
+
 # Running them
 
 ENVIRONMENTS = (
@@ -445,12 +600,13 @@ def main() -> int:
     parser.add_argument('--jobs', type=int, default=8)
     parser.add_argument('--only', type=int, help='show this case in full')
     parser.add_argument('--keep-going', action='store_true')
+    parser.add_argument('--settings', action='store_true')
     args = parser.parse_args()
     material = Material(REF, CACHE / 'corpus/django', CACHE / 'fuzz')
     theirs, ours = build_image(args.image, args.wheel) if args.image else ([sys.executable], [args.ours])
 
     def make(number: int) -> dict:
-        return Program(random.Random(number), material).make()
+        return (SettingsProgram if args.settings else Program)(random.Random(number), material).make()
 
     if args.only is not None:
         case = make(args.only)
@@ -474,12 +630,12 @@ def main() -> int:
             if all(result in seen for result in ours_seen):
                 return True
             seen.append(run(theirs, [case], number)[0][0])
-            # Once more, as the first may have been the odd one under the load of the other jobs.
-            if a[0] == 'DIED' and seen[-1][0] != 'DIED' or b[0] == 'DIED':
+            # Only ending late, under the load of the other jobs, is forgiven. Any other result must be the original's.
+            if b[0] == 'DIED':
                 ours_seen = [run(ours, [case], number)[0][0]]
         return False
 
-    lock, wrong, known, useless, unsteady, done = threading.Lock(), [], [], [], [], 0
+    lock, wrong, known, useless, unsteady, stuck, done = threading.Lock(), [], [], [], [], [], 0
     totals, reasons = collections.Counter(), collections.Counter()
     batches = iter(range(args.seed, args.seed + args.cases, BATCH))
 
@@ -497,7 +653,8 @@ def main() -> int:
                 if a != b and is_random(cases[index], a, b, start + index):
                     results[index] = (a, None), (a, None)
                     with lock:
-                        unsteady.append(start + index)
+                        # Upstream's `Pool` sometimes waits forever for a process that has failed.
+                        (stuck if 'DIED' in (a[0], b[0]) else unsteady).append(start + index)
             with lock:
                 for number, ((a, _), (b, counts)) in enumerate(results, start):
                     done += 1
@@ -525,7 +682,9 @@ def main() -> int:
     if known:
         print(f'only loaded a filter at another time: {known}')
     if unsteady:
-        print(f'the original has several results: {unsteady}')
+        print(f'the original has several results, and ours is one of them, in {len(unsteady)}: {unsteady}')
+    if stuck:
+        print(f'one of the two never ended the first time, and then both agreed, in {len(stuck)}: {stuck}')
     print(f'{done} programs, {len(wrong)} wrong; calls: {dict(totals)}; to Python because of: {dict(reasons)}')
     return 1 if wrong or not totals['native'] else 0
 

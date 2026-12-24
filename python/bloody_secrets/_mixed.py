@@ -8,6 +8,7 @@ import json
 import logging
 import struct
 
+from . import _live
 from . import _native
 from . import _scan
 from ._helper import Bridge
@@ -52,6 +53,17 @@ class Direct(Bridge):
     def connect_plugins(self) -> None:
         pass
 
+    def begin(self, lines, content, filename: str, allowlisted: bool) -> None:
+        self.live = _live.Live()
+        self.rest = _live.Rest(filename, lines, content, allowlisted)
+        self.has_changed = self.live.has_changed
+
+    def go_on(self, index: int, position, plugin=None, secrets=(), raw: bool = False):
+        if position is None:
+            return self.rest.go_through(index + 1)
+        plugins = self.scan.get_plugins() if position < 0 else self.live.list
+        return self.rest.go_on(index, plugins, position, plugin, secrets, raw)
+
     def own_filters(self):
         return self.native_filters
 
@@ -73,13 +85,21 @@ class Direct(Bridge):
 def scan_file(filename: str, entries: tuple, functions: list, paths: list, allowlisted: bool):
     """Upstream's `scan_file`, or `scan_for_allowlisted_secrets_in_file`, from its second step on."""
     scan = _scan.module('core.scan')
+    live = _live.Live()
     if scan._is_filtered_out(required_filter_parameters=['filename'], filename=filename):
         return
+    # A custom filter may have changed them.
+    changed = live.has_changed(0)
     # File names are done. The library needs to know only filters that look at lines and secrets.
     own = [(f, p) for f, p in zip(functions, paths) if p and 'filename' != ''.join(f.injectable_variables)]
     own = [(f, p) for f, p in own if not (allowlisted and p == _scan.ALLOWLIST)]
     try:
+        if changed:
+            raise _scan.Unsure('settings')
         filters = [_scan.read_filters([p])[0] for _, p in own]
+        if _scan.is_cold(tuple(f for f in filters if f), 'line', 'secret'):
+            # They are to read their settings when upstream would call them.
+            raise _scan.Unsure('settings')
         own = [(f, entry) for (f, _), entry in zip(own, filters) if entry]
         scanner = _scan.NATIVE.scanner(tuple(e for e in entries if e), tuple(entry for _, entry in own))
         session = scanner.take()
@@ -87,6 +107,8 @@ def scan_file(filename: str, entries: tuple, functions: list, paths: list, allow
         # The settings of a built-in filter are odd. Do without the library's opinion on lines.
         own = []
         try:
+            if changed:
+                raise _scan.Unsure('settings')
             scanner = _scan.NATIVE.scanner(tuple(e for e in entries if e), ())
             session = scanner.take()
         except (_scan.Unsure, _native.Refused):
@@ -111,11 +133,10 @@ def scan_file(filename: str, entries: tuple, functions: list, paths: list, allow
             scanner.free.append(session)
 
 
-def scan_lines(lines: list, filename: str, scanner, plugins: list):
+def scan_lines(lines: list, filename: str, scanner):
     """`_process_line_based_plugins`, for upstream's own plugins and filters. Skips lines without a candidate."""
     scan = _scan.module('core.scan')
-    content = [line for _, line in lines]
-    stripped = [line.rstrip() for line in content]
+    stripped = [line.rstrip() for _, line in lines]
     try:
         _scan.check_names([filename])
         text = '\n'.join(stripped).encode()
@@ -130,18 +151,21 @@ def scan_lines(lines: list, filename: str, scanner, plugins: list):
     hits = {}
     for index, plugin in json.loads(found):
         hits.setdefault(index, set()).add(plugin)
+    if not hits:
+        return
+    live, rest = _live.Live(), _live.rest_of(filename, lines)
     for index in sorted(hits):
-        line_number, line = lines[index][0], stripped[index]
-        context = scan.get_code_snippet(lines=content, line_number=line_number)
+        line_number, line = rest.lines[index]
+        context = rest.context(line_number)
         if scan._is_filtered_out(required_filter_parameters=['line'], filename=filename, line=line, context=context):
             continue
-        for number in sorted(hits[index]):
-            plugin = plugins[number]
+        for position in sorted(hits[index]):
+            plugin = live.plugins[position]
+            # Upstream's code, which looks at the filters again for each secret.
             for secret in scan._scan_line(
                 plugin=plugin, filename=filename, line=line, line_number=line_number, context=context,
             ):
-                if not scan._is_filtered_out(
-                    required_filter_parameters=['context'], filename=secret.filename, secret=secret.secret_value,
-                    plugin=plugin, line=line, context=context,
-                ):
-                    yield secret
+                yield from rest.keep(secret, plugin, line, context)
+            if live.has_changed(index):
+                yield from rest.go_on(index, live.list, position)
+                return
