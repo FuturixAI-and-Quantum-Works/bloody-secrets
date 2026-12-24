@@ -21,7 +21,7 @@ jobs:
       - name: Install the toolchain
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-19 lld-19 hyperfine python3.12 python3-venv
+          sudo apt-get install -y -qq clang-19 lld-19 hyperfine musl-dev python3.12 python3-venv
           curl -fsSL --proto '=https' -o "$RUNNER_TEMP/install.sh" \
             https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh
           sh "$RUNNER_TEMP/install.sh" --version 0.0.19
@@ -53,6 +53,7 @@ jobs:
             .venv-$profile/bin/python tools/verify_gate.py --programs --cases 300
             .venv-$profile/bin/python tools/verify_gate.py --programs --custom --cases 150
           done
+      - run: tools/wheel_check.sh
   platforms:
     strategy:
       fail-fast: false
@@ -73,3 +74,4 @@ jobs:
           restore-keys: reference-${{ matrix.os }}-py3.12.3-
       - run: tools/setup.sh
       - run: tools/ci_check.sh
+      - run: tools/wheel_check.sh

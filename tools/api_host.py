@@ -31,6 +31,10 @@ LINES = ['nothing to see here', "password = 'hunter2xQz9'", 'é = "' + 'x' * 300
 def resident() -> int:
     """The memory of this process, in KB."""
     gc.collect()
+    if sys.platform == 'darwin':
+        import resource
+        # The most it ever had, which grows just the same.
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
     with open('/proc/self/status') as f:
         return next(int(line.split()[1]) for line in f if line.startswith('VmRSS'))
 

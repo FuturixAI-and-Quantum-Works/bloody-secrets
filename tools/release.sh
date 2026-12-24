@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tools/release.sh: builds the programs of a release for this machine, compares them with the original,
-# and packs them into `dist`. Needs `tools/setup.sh` and, for the static programs, `musl-dev`.
+# and packs them into `dist`, with the Python package. Needs `tools/setup.sh` and, for the static programs, `musl-dev`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 toolchain="$HOME/.blood/toolchains/v$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)"
@@ -42,3 +42,7 @@ case "$(uname -sm)" in
         ;;
     *) echo "no release for $(uname -sm)" >&2; exit 1 ;;
 esac
+
+# The Python package. The programs in it are built once more, as they find out by themselves which extras are there.
+tools/wheel.py
+if [ "$(uname)" = Linux ]; then tools/wheel.py --musl; fi
