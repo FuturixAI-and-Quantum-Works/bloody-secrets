@@ -4,12 +4,15 @@ Started by `fuzz.py` with the reference's interpreter: fuzz_server.py READ_FD WR
 JSON it gets, it forks, and the child becomes the program: its own arguments, folder and standard
 streams, nothing cached yet. It answers with the exit status.
 
-One thing differs from the real program: scans use one worker process, so the log has an order and
-the machine isn't flooded. `fuzz.py` checks a sample, and every difference, with the real program.
+Two things differ from the real program. Scans use one worker process, so the log has an order and the
+machine isn't flooded. And after a successful scan the worker may finish: the real program kills it at
+the moment it would write out what custom code printed, so whether that appears is chance. `fuzz.py`
+checks a sample, and every difference, with the real program.
 """
 import importlib
 import json
 import multiprocessing as mp
+import multiprocessing.pool
 import os
 import pkgutil
 import signal
@@ -31,6 +34,16 @@ for name in ('ahocorasick', 'gibberish_detector.detector', 'gibberish_detector.s
     except ImportError:
         pass
 
+
+def leave_pool(pool, kind, error, trace) -> None:
+    """`Pool.__exit__`, which only terminates. After a failed scan that is still all it does."""
+    if kind is None:
+        pool.close()
+        pool.join()
+    pool.terminate()
+
+
+multiprocessing.pool.Pool.__exit__ = leave_pool
 real_pool = mp.Pool
 mp.cpu_count = lambda: 1
 mp.Pool = lambda processes=None, **kwargs: real_pool(processes=processes and min(processes, 1), **kwargs)
