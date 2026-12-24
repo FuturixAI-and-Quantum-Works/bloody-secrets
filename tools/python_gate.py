@@ -358,8 +358,10 @@ def compare(case: Case, profile: str, programs: Path, top: Path):
 
 
 def without_worker_ends(expected: str, got: str) -> str:
-    """Without what `atexit` functions of the original's workers printed. A Mac starts workers afresh, so they have such
-    functions, and whether one gets to run them before the pool kills it is chance. The program's own must be there."""
+    """Without what `atexit` functions of the original's workers printed. This is a difference between the port and the
+    original on a Mac, harmless, that this gate accepts: the port's workers never run such functions. The original's
+    often do, on some machines nearly always; it depends on how fast the pool kills them. The program's own output must
+    be there."""
     while expected.count('the end\n') > max(got.count('the end\n'), 1):
         expected = expected.replace('the end\n', '', 1)
     return expected
