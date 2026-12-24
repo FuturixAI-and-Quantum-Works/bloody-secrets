@@ -104,6 +104,8 @@ def files() -> dict:
         'quiet/b.txt': b'pass true\nsecret false\nkey password\n',
         'quiet/c.js': b'var password = "correct horse battery";\nvar x = "yes hippo";\n' * 5,
         'words.txt': b'hunter\nEXAMPLE\nhorse\n',
+        'gibberish/one.txt': b'hippoqzxjvk\n',
+        'gibberish/two.txt': b'hippoqzxjvk\n',
     }
 
 
@@ -309,9 +311,11 @@ def endings(profile: str, programs: Path, top: Path) -> int:
 
 
 class Case:
-    def __init__(self, name, args, hook=False, first=None, generated=None, ordered=True):
+    def __init__(self, name, args, hook=False, first=None, generated=None, ordered=True, hippo=None):
         self.name, self.args, self.hook, self.first = name, args, hook, first
         self.generated, self.ordered = generated or {}, ordered
+        # Whether the original reports a `Hippo` secret, where the case is worthless if that changes.
+        self.hippo = hippo
 
 
 def compare(case: Case, profile: str, programs: Path, top: Path):
@@ -355,6 +359,10 @@ def judge(case: Case, expected, got):
         return ('declared', '') if refused and 'waits' in got['stderr'] else ('WRONG', f'  the original hangs: {got}')
     if refused:
         return 'refused', f'  {got["stderr"]}'
+    if case.hippo is not None:
+        shown = expected['stdout'] + (expected['baseline'] or '')
+        if bool(re.search(r'"type": "Hippo"|Secret Type: Hippo|HippoDetector +: True', shown)) != case.hippo:
+            return 'WRONG', f'  the original {"does not find" if case.hippo else "finds"} the secret: {shown}'
     expected, got = dict(expected), dict(got)
     if case.args[0] == 'audit':
         # Audit never loads custom code. It names exceptions in its own words.
@@ -387,7 +395,7 @@ ONE = ('-c', '1')
 CALM_FILES = ('allowed.py', 'secrets.py', 'config.ini', 'config.yaml', 'plain.txt')
 
 
-def fixed() -> list:
+def fixed(profile: str) -> list:
     out = []
 
     def add(name, *args, **known):
@@ -492,6 +500,24 @@ def fixed() -> list:
         known = {'generated': {}}
         add(f'option/{label}/scan', 'scan', '-n', *option, 'plain.txt', **known)
         add(f'option/{label}/hook', '-n', *option, 'plain.txt', hook=True, **known)
+    if profile == 'extras':
+        # How often the original merges the gibberish model depends on how it runs. This secret, which only the
+        # custom plugin finds, scores 4.92266 after one merge, 4.92399 after two and 4.92443 after three. So
+        # each limit lets it through after some number of merges, and not after one less.
+        one, two = 'gibberish/one.txt', 'gibberish/two.txt'
+        for needed, limit in ((2, '4.9233'), (3, '4.9242')):
+            options = ('-n', *plugin('simple'), '--gibberish-limit', limit)
+            made = ('scan', *options, one)
+            known = ('-n', '--baseline', 'b.json', '--gibberish-limit', limit)
+            # A baseline adds a merge, and so does a scan of several files.
+            for label, first, given, merges in (('new', None, options, 1), ('update', made, known, 2)):
+                name = f'gibberish/{needed}-merges/{label}'
+                few, many = {'first': first, 'hippo': merges >= needed}, {'first': first, 'hippo': merges + 1 >= needed}
+                add(f'{name}/one-file', 'scan', *given, one, **few)
+                add(f'{name}/two-files', 'scan', *given, one, two, ordered=False, **many)
+                add(f'{name}/one-core', *ONE, 'scan', *given, one, two, **many)
+                add(f'{name}/string', 'scan', *given, '--string', 'hippoqzxjvk', **few)
+                add(f'{name}/hook', *given, one, two, hook=True, **few)
     return out
 
 
@@ -592,7 +618,7 @@ def main() -> int:
         for name, entry in parity.ENTRIES[args.profile].items():
             parity.build(entry, f'{args.profile}/{name}')
     programs = (args.programs or parity.BUILD).resolve()
-    cases = fixed() + [generated_case(n, args.seed, args.profile) for n in range(args.random)]
+    cases = fixed(args.profile) + [generated_case(n, args.seed, args.profile) for n in range(args.random)]
     cases = [case for case in cases if args.k in case.name and (not args.probe or fits_probe(case))]
     if args.quick:
         # A prime, so that every kind of case gets its turn.
