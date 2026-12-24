@@ -55,6 +55,14 @@ PLAIN = {
         'is_swagger_file',
     )),
 }
+# Filters that see a file or a line, before any that sees a secret.
+BEFORE_SECRETS = {
+    ALLOWLIST, INVALID_FILE, BASELINE,
+    *(f'detect_secrets.filters.regex.should_exclude_{name}' for name in ('file', 'line')),
+    *(f'detect_secrets.filters.heuristic.{name}' for name in (
+        'is_non_text_file', 'is_indirect_reference', 'is_lock_file', 'is_swagger_file',
+    )),
+}
 FILTERS = {*PLAIN, *PATTERNS, BASELINE, WORD_LIST, GIBBERISH}
 
 # The versions of Unicode that `RARE` in src/api/careful.blood covers: Python 3.8 to 3.15.
@@ -269,7 +277,7 @@ def is_loaded(settings) -> bool:
     functions = get_filters()
     if len(functions) != len(settings.filters):
         return False
-    return all(f.path == path and path_of(f) == path for f, path in zip(functions, settings.filters))
+    return all(getattr(f, 'path', None) == path and path_of(f) == path for f, path in zip(functions, settings.filters))
 
 
 def load_filters() -> tuple:
@@ -279,7 +287,7 @@ def load_filters() -> tuple:
     """
     settings = module('settings')
     functions = settings.get_filters()
-    if [f.path for f in functions] != list(settings.get_settings().filters):
+    if [getattr(f, 'path', None) for f in functions] != list(settings.get_settings().filters):
         # The settings have changed without `cache_clear`, and upstream notices only at some places. Or a filter
         # can't be loaded, which upstream logs each time it tries.
         raise Unsure('filters')
@@ -338,18 +346,40 @@ def read_words(get_automaton):
     return words_of(get_automaton())
 
 
+class Words:
+    """Tells whether anything has changed in a list of words, in no time however long it is."""
+
+    def __init__(self, automaton) -> None:
+        self.automaton = automaton
+        try:
+            # Fails after the first change.
+            self.iterator = automaton.iter('')
+        except AttributeError:
+            self.iterator = None
+
+    def are_in(self, automaton) -> bool:
+        if automaton is not self.automaton or self.iterator is None:
+            return False
+        try:
+            return next(self.iterator, None) is None
+        except ValueError:
+            return False
+
+
 def words_of(automaton):
     import ahocorasick
     if type(automaton) is not ahocorasick.Automaton or automaton.kind != ahocorasick.AHOCORASICK:
         raise Unsure('settings')
     last = NATIVE.words
-    if last and last[0] is automaton and last[1] == len(automaton):
-        return last[2]
+    if last and last[0].are_in(automaton):
+        return last[1]
+    # Before reading them.
+    version = Words(automaton)
     words = '\n'.join(automaton.keys())
     if any(w != w.lower().strip() or len(w.splitlines()) != 1 for w in words.split('\n')):
         raise Unsure('settings')
     found = WORD_LIST, (('file_name', '-'), ('min_length', 0), ('words', words))
-    NATIVE.words = automaton, len(automaton), found
+    NATIVE.words = version, found
     return found
 
 
@@ -360,14 +390,20 @@ def read_model(get_model, limit):
     return model_of(get_model(), limit)
 
 
+def version_of(model) -> tuple:
+    """What differs once a model has changed. Its functions that change counts also drop the third."""
+    state = vars(model)
+    return state.get('charset'), state.get('ngram_size'), id(state.get('_normalized_model'))
+
+
 def model_of(model, limit):
     if type(model).__module__ != 'gibberish_detector.model' or type(limit) not in (int, float) or not model.data:
         return None
-    # Counts are only changed by functions that also drop this.
-    fresh = model.normalize()
+    fresh, version = model.normalize(), version_of(model)
     last = NATIVE.model
-    if not last or last[0] is not fresh:
-        last = NATIVE.model = fresh, json.dumps(model.json())
+    if not last or last[0] != version:
+        # Keeps `fresh`, so that no other gets its id.
+        last = NATIVE.model = version, json.dumps(model.json()), fresh
     return GIBBERISH, (('limit', limit), ('model', last[1]))
 
 
@@ -386,24 +422,55 @@ def is_cold(filters: tuple, *names: str) -> bool:
     return False
 
 
-def warm_up(filters: tuple, *names: str) -> None:
-    """These filters read their settings on their first call and keep them, even if the settings then change.
-    The library has called them in its own way, so let them do that."""
-    for path, _ in filters:
-        if path in PATTERNS and path.rpartition('_')[2] in names and is_cold(((path, True),), *names):
-            try:
-                getattr(module('filters.regex'), path.rpartition('.')[2])('')
-            except re.error:
-                # The settings changed since the filter was read.
-                pass
+# These filters read their settings on their first call and keep them, even if the settings then change. The library has
+# called them in its own way, so they have to be called just when upstream's scan would have been the first to.
+
+
+def warm_lines(filters: tuple, filename: str, allowlisted: bool) -> None:
+    """Goes through a file as upstream does until its line filter is called."""
+    if not is_cold(filters, 'line'):
+        return
+    scan = module('core.scan')
+    if scan._is_filtered_out(required_filter_parameters=['filename'], filename=filename):
+        return
+    try:
+        lines = next(scan._get_lines_from_file(filename), ())
+    except OSError:
+        return
+    content = [line.rstrip() for line in lines]
+    for number, line in enumerate(content, 1):
+        known = {'filename': filename, 'line': line}
+        context = scan.get_code_snippet(content if allowlisted else lines, number)
+        if allowlisted:
+            if not scan.is_line_allowlisted(**known, context=context):
+                continue
+        else:
+            known['context'] = context
+        scan._is_filtered_out(required_filter_parameters=['line'], **known)
+        if not is_cold(filters, 'line'):
+            return
+
+
+def warm_secrets(entries: tuple, filters: tuple, has_found: bool, finds) -> None:
+    """`finds` says whether a scanner finds anything."""
+    if not is_cold(filters, 'secret'):
+        return
+    if not has_found:
+        # Did anything get as far as that filter?
+        at = next(i for i, (path, _) in enumerate(filters) if path in PATTERNS and path.endswith('_secret'))
+        first = tuple(f for i, f in enumerate(filters) if i < at or f[0] in BEFORE_SECRETS)
+        if not finds(NATIVE.scanner(entries, first)):
+            return
+    module('filters.regex').should_exclude_secret('')
 
 
 def plan(plugins: tuple, filters: tuple):
-    """A scanner that needs no help, or `None` if there is custom code or something to verify.
+    """A scanner that needs no help, or `None` if there is custom code, a plugin twice, or something to verify.
 
     :raises: Unsure
     """
-    if None in plugins or None in filters:
+    # Answers only name the type of a plugin, so there must be one of each.
+    if None in plugins or None in filters or len({name for name, _ in plugins}) < len(plugins):
         return None
     return NATIVE.scanner(plugins, filters)
 
@@ -482,19 +549,25 @@ def replace_scan(scan) -> None:
                 COUNTS['native'] += 1
                 return
             from . import _native
-            answer = json.loads(scanner.run(
-                NATIVE.library.bloody_files, filename.encode() + b'\0', len(filename.encode()) + 1,
-                _native.ALLOWLISTED if allowlisted else 0,
-            ))
-            found = answer[0][1] if answer else None
-            if found == 2:
-                raise Unsure('file')
+
+            def ask(scanner):
+                answer = json.loads(scanner.run(
+                    NATIVE.library.bloody_files, filename.encode() + b'\0', len(filename.encode()) + 1,
+                    _native.ALLOWLISTED if allowlisted else 0,
+                ))
+                if answer and answer[0][1] == 2:
+                    raise Unsure('file')
+                return answer[0][1] if answer else None
+
+            found = ask(scanner)
+            if found != 1:
+                warm_secrets(entries, filters, bool(found), ask)
+                warm_lines(filters, filename, allowlisted)
         except Unsure as error:
             give_up(str(error))
             yield from upstream(filename)
             return
         COUNTS['native'] += 1
-        warm_up(filters, 'line')
         if found is None:
             return
         if found == 1:
@@ -505,13 +578,10 @@ def replace_scan(scan) -> None:
             scan.get_filters.cache_clear()
             if found or has_allowlisted(scan, filename):
                 scan.get_filters()
-        if found:
-            warm_up(filters, 'secret')
-        for line_number, kind, value in found:
-            yield scan.PotentialSecret(type=kind, filename=filename, secret=value, line_number=line_number)
-            # Upstream goes on with the next line now, which loads these if the caller has cleared the caches.
-            scan.get_filters()
-            scan.get_plugins()
+        if not found:
+            return
+        from . import _live
+        yield from _live.hand_out(filename, found, _live.FileLines(filename, allowlisted))
 
     @wraps(from_line)
     def scan_line(line):
@@ -533,7 +603,13 @@ def replace_scan(scan) -> None:
             scanner = plan(entries, filters)
             if scanner is None:
                 raise Unsure('custom code in scan_line')
-            reached, found = json.loads(scanner.run(NATIVE.library.bloody_line, text, len(text)))
+
+            def ask(scanner):
+                return json.loads(scanner.run(NATIVE.library.bloody_line, text, len(text)))
+
+            reached, found = ask(scanner)
+            if reached:
+                warm_secrets(entries, filters, bool(found), lambda scanner: ask(scanner)[1])
         except Unsure as error:
             give_up(str(error))
             yield from from_line(line)
@@ -541,11 +617,13 @@ def replace_scan(scan) -> None:
         COUNTS['native'] += 1
         if reached:
             scan.get_filters()
-            warm_up(filters, 'secret')
         else:
             scan.get_filters.cache_clear()
-        for kind, value in found:
-            yield scan.PotentialSecret(type=kind, filename='adhoc-string-scan', secret=value, line_number=0)
+        if not found:
+            return
+        from . import _live
+        rest = _live.Rest('adhoc-string-scan', [(0, line)], [line], enable_eager_search=True)
+        yield from _live.hand_out(rest.filename, [(0, *item) for item in found], lambda *_: (rest, 0))
 
     @wraps(from_diff)
     def scan_diff(diff):
@@ -560,23 +638,24 @@ def replace_scan(scan) -> None:
             return
         from . import _mixed
         # Upstream's code reads the diff. It loads the filters when it gets to the first file.
-        scanner, decided = None, False
+        counted = False
         for filename, lines in scan._get_lines_from_diff(diff):
-            if not decided:
-                decided = True
-                try:
-                    scanner = diff_scanner(plugins)
-                    COUNTS['mixed'] += 1
-                except Unsure as error:
+            try:
+                # The caller may have changed the settings since the last file.
+                check()
+                scanner = diff_scanner()
+            except Unsure as error:
+                if not counted:
                     give_up(str(error))
-            if scanner is None:
                 yield from scan._process_line_based_plugins(lines, filename=filename)
             else:
-                yield from _mixed.scan_lines(lines, filename, scanner, plugins)
+                COUNTS['mixed'] += not counted
+                yield from _mixed.scan_lines(lines, filename, scanner)
+            counted = True
 
-    def diff_scanner(plugins: list):
+    def diff_scanner():
         """:raises: Unsure"""
-        entries = read_plugins(plugins)
+        entries = read_plugins(scan.get_plugins())
         _, paths = load_filters()
         if None in entries or None in paths:
             raise Unsure('custom code in scan_diff')
@@ -662,9 +741,10 @@ def check_child_plugins(entries: tuple) -> None:
 
     :raises: Unsure
     """
-    make = module('core.plugins').initialize.from_plugin_classname
+    # Not with upstream's own function, which would leave something in this process.
+    classes = {name: kind for kind, name in NATIVE.classes.items()}
     try:
-        fresh = [make(name) for name in module('settings').get_settings().plugins]
+        fresh = [classes[name](**options) for name, options in module('settings').get_settings().plugins.items()]
     except Exception:
         raise Unsure('settings')
     if tuple(map(read_plugin, fresh)) != entries:

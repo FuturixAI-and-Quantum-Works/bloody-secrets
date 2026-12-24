@@ -34,6 +34,7 @@ from detect_secrets.core import baseline
 from detect_secrets.core import scan
 from detect_secrets.core import secrets_collection
 from detect_secrets.core.log import log
+from detect_secrets.core import plugins as plugins_core
 from detect_secrets.core.plugins.util import get_mapping_from_secret_type_to_class
 from detect_secrets.core.potential_secret import PotentialSecret
 from detect_secrets.core.scan import scan_diff
@@ -174,14 +175,18 @@ def caches() -> dict:
             if CONSTANT_CACHES.search(f'{name}.{key}'):
                 continue
             if hasattr(value, 'cache_info') and value.__module__ == name:
-                found[f'{name}.{key}'] = value.cache_info().currsize
+                size = value.cache_info().currsize
+                # An empty one is the same as a module that has yet to be imported.
+                if size:
+                    found[f'{name}.{key}'] = size
     return found
 
 
 def state() -> list:
     """What is left behind for the next call."""
-    full = caches()
+    # First, as new settings are the same whoever is the first to ask for them.
     now = get_settings()
+    full = caches()
     return [
         full, plain(now.plugins), plain(now.filters), [[type(p).__name__, plain(vars(p))] for p in get_plugins()],
         [f.path for f in get_filters()], log.level, os.getcwd(),
@@ -253,7 +258,10 @@ def main() -> None:
             os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
             try:
                 place = f'{folder}/{index}'
-                text = json.dumps(run_case(case, samples, place)).replace(place, '{cwd}').replace(place.upper(), '{CWD}').replace(package, '{package}')
+                text = json.dumps(run_case(case, samples, place))
+                for name, value in (('{cwd}', place), ('{CWD}', place.upper()), ('{package}', package)):
+                    text = text.replace(value, name)
+                text = re.sub(r'(object \S+ at) 0x[0-9a-f]+', r'\1 0x', text)
             except BaseException:
                 text = json.dumps(['WORKER', traceback.format_exc()])
             counts = json.dumps(status() if status else None)
