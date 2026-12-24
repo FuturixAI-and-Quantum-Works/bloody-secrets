@@ -44,6 +44,7 @@ from refenv import BLOOD
 from refenv import CACHE
 from refenv import check_reference
 from refenv import LINKER
+from refenv import MAC
 from refenv import REF
 from refenv import reference_bin
 from refenv import ROOT
@@ -94,6 +95,9 @@ def build(detectors: str) -> Path:
 # Trees
 
 NAMES = ['a.py', 'b.yaml', 'c.txt', 'd', 'e.ini', 'sub/f.env', 'sub/g.yml', '\u00e9 \u65e5.txt', 'z\udce9.txt']
+if MAC:
+    # Its file systems only take names in UTF-8.
+    NAMES.pop()
 
 
 def fake_secret(rng) -> str:
