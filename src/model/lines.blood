@@ -14,7 +14,7 @@ priv struct LineAt {
 /// from a whole file by `adopt` stay where they are in `file`, each followed by its `\n`.
 pub struct Lines {
     priv text: std.bytes.Bytes,
-    priv file: str = "",
+    priv file: std.bytes.Bytes,
     priv adopted: bool = false,
     /// `file` was adopted but nobody has looked for its lines, so `at` is empty.
     priv whole: bool = false,
@@ -23,14 +23,14 @@ pub struct Lines {
 
 /// An empty set of lines.
 pub fn Lines.new() -> Lines {
-    Lines { text: std.bytes.Bytes.new(), at: [] }
+    Lines { text: std.bytes.Bytes.new(), file: std.bytes.Bytes.new(), at: [] }
 }
 
 /// Forgets every line and keeps the memory.
 pub fn Lines.clear(mut lines: Lines) {
     lines.text.clear()
     lines.at.clear()
-    lines.file = ""
+    lines.file.clear()
     lines.adopted = false
     lines.whole = false
 }
@@ -67,7 +67,7 @@ pub fn Lines.push(mut lines: Lines, line: [u8]) {
 /// added: nothing after `push`; after `adopt`, the `\n` and any whitespace `rstrip` would remove
 /// before it. So a match may cross from one line into the next, and must be checked with `line_at`.
 pub fn Lines.bytes(lines: Lines) -> [u8] {
-    if lines.adopted { return lines.file }
+    if lines.adopted { return lines.file.view_of() }
     lines.text.view_of()
 }
 
@@ -93,22 +93,44 @@ pub fn Lines.line_at(lines: Lines, offset: u64, from: u64) -> u64 {
     lo
 }
 
-/// The text of the adopted file, or `""`.
-pub fn Lines.file_text(lines: Lines) -> view str { lines.file }
+/// The text of the adopted file, or nothing.
+pub fn Lines.file_text(lines: Lines) -> [u8] { lines.file.view_of() }
 
 /// Replaces the lines with those of `file`, as Python's `readlines()` splits it, and applies
-/// `rstrip()` to each. `file` must have had its line endings turned into `\n`. Copies no text.
-pub fn Lines.adopt(mut lines: Lines, move file: str) {
-    lines.adopt_whole(move file)
+/// `rstrip()` to each. `file` must have had its line endings turned into `\n`.
+pub fn Lines.adopt(mut lines: Lines, file: [u8]) {
+    let copy = lines.take_buffer()
+    copy.push_bytes(file)
+    lines.adopt_whole(move copy)
     lines.split()
 }
 
-/// `adopt` without looking for the lines yet. Most files have nothing to find, and then never need it.
-pub fn Lines.adopt_whole(mut lines: Lines, move file: str) {
+/// `adopt` for a caller that can give its buffer away, without looking for the lines yet. Most files have
+/// nothing to find, and then never need it.
+pub fn Lines.adopt_whole(mut lines: Lines, move file: std.bytes.Bytes) {
     lines.clear()
     lines.adopted = true
     lines.whole = true
     lines.file = file
+}
+
+/// The largest buffer worth keeping for the next file. Each worker keeps one.
+priv const KEPT_BUFFER: u64 = 1 << 20
+
+/// Forgets every line and hands over the memory of the last adopted file, empty, to read the next one
+/// into. A new buffer for each file would cost more than scanning a small one.
+pub fn Lines.take_buffer(mut lines: Lines) -> std.bytes.Bytes {
+    lines.clear()
+    let buffer = std.mem.replace(mut lines.file, std.bytes.Bytes.new())
+    if buffer.cap() > KEPT_BUFFER { return std.bytes.Bytes.new() }
+    buffer
+}
+
+/// Takes back a buffer from `take_buffer` whose content turned out to be of no use.
+pub fn Lines.return_buffer(mut lines: Lines, move buffer: std.bytes.Bytes) {
+    lines.clear()
+    lines.file = buffer
+    lines.file.clear()
 }
 
 /// Finishes `adopt_whole`. Does nothing if the lines are known.
@@ -116,7 +138,7 @@ pub fn Lines.adopt_whole(mut lines: Lines, move file: str) {
 pub fn Lines.split(mut lines: Lines) {
     if !lines.whole { return }
     lines.whole = false
-    let text: [u8] = lines.file
+    let text = lines.file.view_of()
     let n = text.len()
     let lo: u64 = 0
     let at: u64 = 0
@@ -147,7 +169,7 @@ pub fn Lines.split(mut lines: Lines) {
 /// `from` is some place in that line or before it.
 @inline
 pub fn Lines.around(lines: Lines, offset: u64, from: u64) -> (u64, u64) {
-    let text: [u8] = lines.file
+    let text = lines.file.view_of()
     let lo = match std.bytes.rfind_byte(text[from..offset], '\n') {
         .Some(i) => from + i + 1,
         .None => match std.bytes.rfind_byte(text[0..from], '\n') { .Some(i) => i + 1, .None => 0 },

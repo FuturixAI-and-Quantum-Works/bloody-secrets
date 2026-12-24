@@ -55,7 +55,7 @@ pub fn Detectors.scan(
     assert d.unused == 0
     if !lines.is_split() {
         let own = detect_secrets.model.Lines.new()
-        own.adopt(lines.file_text().to_owned())
+        own.adopt(lines.file_text())
         d.scan(own, kind, mut work, mut hits)
         return
     }

@@ -101,7 +101,8 @@ priv fn send_raise(link: Link, kind: str, message: str) needs { std.os.Libc } fa
 /// The first lines `_get_lines_from_file` yields, with what the port knows about them.
 priv fn Desk.answer_lines(mut d: Desk, link: Link) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
     let .Some(data) = detect_secrets.engine.read_file(d.ask.file, false) else { return send_kind(link, "missing")? }
-    let .Some(text) = detect_secrets.engine.decode(move data) else { return send_kind(link, "binary")? }
+    if !detect_secrets.engine.decode_in_place(mut data) { return send_kind(link, "binary")? }
+    let text = data.view_of()
     d.made.clear()
     let made = false
     if detect_secrets.transform.ini.transform(text, false, mut d.made) {
@@ -116,7 +117,8 @@ priv fn Desk.answer_lines(mut d: Desk, link: Link) needs { std.os.Libc, std.sys.
             .Unsupported => return send_stop(link, false, "a YAML mapping sets __original_key__ to a value this port can't write")?,
         }
     }
-    d.raw.adopt(move text)
+    d.raw.adopt_whole(move data)
+    d.raw.split()
     d.send_lines(link, made)?
 }
 

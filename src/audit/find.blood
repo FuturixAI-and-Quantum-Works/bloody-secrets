@@ -115,7 +115,7 @@ fn OpenFile.fill_raw(mut f: OpenFile) needs { std.sys.Fs } fails { Stop } {
     if f.has_raw { return }
     f.read_text()?
     f.has_raw = true
-    if f.text is .Some(text) { f.raw.adopt(text.clone()) }
+    if f.text is .Some(text) { f.raw.adopt(text) }
 }
 
 /// `lines`: the transformed lines, or else the file's own.
