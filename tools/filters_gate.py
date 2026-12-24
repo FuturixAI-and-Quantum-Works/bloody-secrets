@@ -24,7 +24,6 @@ from refenv import BUILD
 from refenv import build
 from refenv import CACHE
 from refenv import check_reference
-from refenv import MAC
 from refenv import REF
 from regex_gate import EDGE_LINES
 
@@ -448,15 +447,6 @@ def compare_scores(rng, secrets, made):
     if len(actual) != len(expected):
         sys.exit(f'the probe gave {len(actual)} scores, not {len(expected)}')
     bad = [i for i in range(len(lines)) if actual[i] != expected[i]]
-    if MAC:
-        # Its `log` may give the next number where glibc's, which the port has, doesn't. See `docs/PARITY.md`.
-        def number(bits):
-            return struct.unpack('<d', struct.pack('<Q', int(bits)))[0]
-
-        near = [i for i in bad if 'ok' not in (actual[i], expected[i]) and abs(int(actual[i]) - int(expected[i])) <= 4
-                and (number(actual[i]) > 3.7) == (number(expected[i]) > 3.7)]
-        bad = sorted({*bad} - {*near})
-        print(f'gibberish scores off by the last bits, with the same answer at 3.7: {len(near)}')
     for i in bad[:5]:
         print(f'FAIL score {lines[i][:80]}: original {expected[i]}, blood {actual[i]}')
     print(f'gibberish scores: {len(lines) - len(models)} with {len(models)} models, {len(bad)} wrong')
