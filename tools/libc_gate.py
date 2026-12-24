@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that only the two files in `CALLERS` call the C library or start processes by themselves.
+"""Check that only the files in `CALLERS` call the C library or start processes by themselves.
 
 Elsewhere `std.os.Libc` and `std.sys.ProcSys` may only be handed on in `needs`, or provided by a test. The code that scans may
 not even do that, so it has no way to reach them.
@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parent.parent
 CALLERS = {
     # Who owns a file.
     'src/engine/git_stat.blood',
+    # Listing directories without new memory for each one.
+    'src/engine/read_dir.blood',
     # The Python that runs custom plugins and filters, and the pipes to it.
     'src/python/process.blood',
 }
@@ -30,7 +32,7 @@ def needing_libc() -> set:
     listing = Path.home() / f'.blood/toolchains/v{version}/share/skill/std.sig'
     names = set()
     for line in listing.read_text().splitlines():
-        found = re.match(r'fn (std\.[\w.]+)', line)
+        found = re.match(r'fn (std\.[\w.#]+)', line)
         if found and re.search(r'needs \{[^}]*\bstd\.(os\.Libc|sys\.ProcSys)\b', line):
             names.add(found[1])
     if 'std.os.lstat' not in names:
@@ -56,7 +58,7 @@ def problems(name: str, text: str, banned: set):
         yield 'uses Libc or ProcSys outside `needs`'
     if re.search(r'\bextern\s+service\b|@export|@c_fn', body):
         yield 'declares C functions'
-    for word in sorted(set(re.findall(r'\bstd\.[\w.]+', body)) & banned):
+    for word in sorted(set(re.findall(r'\bstd\.[\w.#]+', body)) & banned):
         yield f'calls {word}, which needs Libc or ProcSys'
     # The same functions, called on a value.
     methods = {word.rpartition('.')[2] for word in banned if re.match(r'std\.os\.\w*Fd\.', word)}
