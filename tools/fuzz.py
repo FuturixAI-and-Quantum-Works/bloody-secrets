@@ -207,6 +207,7 @@ class Box:
                     status = -signal.SIGALRM
         out, err = (self.text(side, Path(paths[key]).read_bytes()) for key in ('stdout', 'stderr'))
         crashed = parity.TRACEBACK.decode() in err
+        calls = self.text(side, self.trace.read_bytes())
         # In scans with several processes the order of the calls is chance.
         ordered = name == HOOK or ONE_CORE.search(' '.join(args)) or any(a.startswith('--string') for a in args)
         if not ordered:
@@ -214,15 +215,14 @@ class Box:
             lines = err.splitlines(keepends=True)
             err = ''.join(sorted({l for l in lines if INVALID in l}) + [l for l in lines if INVALID not in l])
         if name == MAIN:
-            # A filter that doesn't exist is run by Python, in several processes that mix their lines.
-            err = parity.unordered(err, 'lines' if not ordered and INVALID in err else 'files')
-        calls = self.text(side, self.trace.read_bytes())
+            # Python runs custom code, and a filter that doesn't exist, in several processes that mix their lines.
+            err = parity.unordered(err, 'lines' if not ordered and (calls or INVALID in err) else 'files')
         return {'status': status, 'stdout': out, 'stderr': parity.CRASH if crashed else err, 'files': self.snapshot(side),
                 'calls': calls if ordered else '', 'custom': bool(calls)}
 
     def text(self, side: str, data: bytes) -> str:
-        # The names of these depend on when the files were written.
-        data = re.sub(rb'sharedindex\.[0-9a-f]{40}', b'sharedindex.#', data)
+        # The names of these depend on when the files were written. With `-C`, the log can lack their first letters.
+        data = re.sub(rb'dex\.[0-9a-f]{40}', b'dex.#', data)
         return parity.TIMESTAMP.sub(NOW, as_text(data).replace(str(self.root(side)), '{cwd}').replace(str(self.samples), '{samples}'))
 
     def snapshot(self, side: str) -> dict:
@@ -655,6 +655,11 @@ def one(box: Box, case: dict, seed: str, count: Count, shrunk: collections.Count
         count.by['server']['agrees' if good else 'DIFFERS'] += 1
         if not good:
             return {'seed': seed, 'signature': 'server: ' + signature(expected, outcome), 'case': case, 'want': outcome, 'got': expected}
+    if verdict == 'timeout':
+        # Is it the case that takes this long, or was it chance?
+        again = [box.play(case)[0] for _ in range(3)]
+        return {'seed': seed, 'signature': f'the original timed out, the port ended with {got["status"]}; played again: {", ".join(again)}',
+                'case': case, 'want': want, 'got': got}
     if verdict not in ('WRONG',):
         return {}
     kind = signature(want, got)
