@@ -64,6 +64,10 @@ always with Python 3.12.3. Linux arm64 has no differences of its own. On macOS:
 - **Python starts worker processes afresh**, where Linux copies the main process. So with several files, `-v` says
   nothing about them, the gibberish model is merged only once, with other scores than on Linux, and files with
   custom code are loaded again in every worker. The port does the same.
+- **Apple's `log` isn't glibc's.** For some numbers it gives the next `f64`, and the port has glibc's everywhere, as
+  the code that scans may not call the C library. So an entropy or gibberish score can differ in its last bits. That
+  changes an answer only if a score is that close to a limit. Entropies of exactly 3.0 and 4.5, the default limits,
+  come from logarithms of powers of two, and the gate checks that those are equal.
 - **The port always asks git** for the files of a repository, because `src/engine/git_find.blood` knows the rules
   of git on Linux only.
 

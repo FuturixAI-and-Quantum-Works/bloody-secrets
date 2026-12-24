@@ -11,7 +11,7 @@ namespace detect_secrets.detect_probe
 /// - `regex`: PATTERNS and LINES, as in `scan` but with regexes only. PATTERNS has one
 ///   `PLUGIN<TAB>search|findall<TAB>GROUPS<TAB>i|-<TAB>pattern-as-hex` per line.
 /// - `types`: LINES holds file names. Prints each one's type.
-/// - `log`: LARGEST. Prints a checksum of `log(k / n)` for each n up to LARGEST.
+/// - `log`: LARGEST. Prints the bits of `log(k / n)` for every k up to n, for every n up to LARGEST.
 /// - `new`: LINES holds `NAME<TAB>OPTION<TAB>TYPE<TAB>VALUE`. Prints why the plugin is refused.
 /// - `time`: the same options, KIND, REPEATS and a text file. Prints the speed of `scan`.
 ///
@@ -185,13 +185,12 @@ fn regexes(specs: str, lines: detect_secrets.model.Lines, mut out: std.bytes.Byt
     }
 }
 
-@overflow(wrap)
 fn logs(largest: u64, mut out: std.bytes.Bytes) {
     for n in 1..=largest {
-        let sum: u64 = 0
-        for k in 1..=n { sum = sum * 31 + detect_secrets.detect.c_log(k.to_f64() / n.to_f64()).to_bits() }
-        out.push_u64(sum)
-        out.push_byte('\n')
+        for k in 1..=n {
+            out.push_u64(detect_secrets.detect.c_log(k.to_f64() / n.to_f64()).to_bits())
+            out.push_byte('\n')
+        }
     }
 }
 
