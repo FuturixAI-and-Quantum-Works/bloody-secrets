@@ -252,7 +252,9 @@ the same answer, upstream's function runs unchanged.
 
 - **What counts as the same** is what a program can see: results and their order, exceptions, log messages, and the
   settings afterwards. `tools/api_gate.py` compares random programs. With `--settings`, they mostly change settings,
-  plugins, filters and caches, also while they read the results of a scan.
+  plugins, filters and caches, also while they read the results of a scan. `tools/api_changes.py` tries every pair of
+  20 such changes at each point of a scan, for several seeds of Python's text hashes, as these decide the order of
+  secrets in a line.
 - **Settings are read again for each call,** and compared with what the library was last given. They are compared again
   after each secret that a scan hands out, which takes 3 us.
 - **Upstream's 1,039 tests** give the original's results on the installed wheel: 1,033 pass, and 6 fail as upstream
@@ -279,9 +281,12 @@ Known differences:
   of a function is edited in place. Two edits are not: the defaults of a function's parameters, and a list that one of
   upstream's internal caches holds, such as the patterns of `pragma: allowlist secret`.
 - If a file raises an error in one of upstream's processes, `scan_files` keeps the secrets of the files that were done
-  by then. Which those are is chance, also with the original. When a file name raises it, as one with a null byte
-  does, the processes run only upstream's code, after as much has been loaded as with the original, so that the odds
-  are the same. When custom code raises it, more files are usually done, as each takes less time.
+  by then. Which those are is chance, also with the original. When a file name or upstream's reader of YAML raises it,
+  that is known beforehand, and the processes run only upstream's code, after as much has been loaded as with the
+  original, so that the odds are the same. When custom code raises it, more files are usually done, as each takes less
+  time.
+- After such an error, the original sometimes never returns: Python's `Pool` kills a process that holds a lock. The
+  package stops its processes in another order, so it always returns, with one of the original's results.
 - A mock that is active when upstream would load its transformers doesn't affect them.
 - `scan_files` scans in threads, not processes, so code that counts processes sees none.
 
