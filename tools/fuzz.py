@@ -60,6 +60,8 @@ from refenv import reference_bin
 HOME = CACHE / 'fuzz'
 SAMPLES = ROOT / 'tools/python_samples'
 SEEDS = 24
+# Under load the real program lost output in up to one run of six.
+REAL_TRIES = 10
 TIMEOUT = 25
 NOW = r'\g<1>2026-01-01T00:00:00Z\2'
 SIDES = ('ref', 'port')
@@ -639,6 +641,22 @@ def options(args: list) -> set:
 
 # The loop
 
+def real_program(box: Box, case: dict, at: int, expected: dict) -> tuple:
+    """(whether the original as a real program does what its server did, what it did, what is expected).
+
+    The real program can lose what custom code prints in its workers, so it gets several tries. The port's
+    outcome is never compared here.
+    """
+    for _ in range(REAL_TRIES):
+        outcome, wanted = box.reach(case, at, 0, True), expected
+        if '[scan]\t' in wanted['stderr']:
+            # The real program's worker processes mix their lines.
+            wanted, outcome = ({**o, 'stderr': parity.unordered(o['stderr'], 'lines')} for o in (wanted, outcome))
+        if same(wanted, outcome):
+            return True, outcome, wanted
+    return False, outcome, wanted
+
+
 def one(box: Box, case: dict, seed: str, count: Count, shrunk: collections.Counter, args: argparse.Namespace) -> dict:
     """Plays a case. Returns a report if something is wrong."""
     verdict, at, want, got, seen = box.play(case)
@@ -646,12 +664,7 @@ def one(box: Box, case: dict, seed: str, count: Count, shrunk: collections.Count
     if seen and int(hashlib.sha1(seed.encode()).hexdigest(), 16) % args.check == 0 and verdict == 'same':
         # Does the server really do what the program does?
         runs = [n for n, step in enumerate(case['steps']) if step[0] == 'run']
-        outcome = box.reach(case, runs[-1], 0, True)
-        expected = seen[-1][1]
-        if '[scan]\t' in expected['stderr']:
-            # The real program's worker processes mix their lines.
-            expected, outcome = ({**o, 'stderr': parity.unordered(o['stderr'], 'lines')} for o in (expected, outcome))
-        good = same(expected, outcome)
+        good, outcome, expected = real_program(box, case, runs[-1], seen[-1][1])
         count.by['server']['agrees' if good else 'DIFFERS'] += 1
         if not good:
             return {'seed': seed, 'signature': 'server: ' + signature(expected, outcome), 'case': case, 'want': outcome, 'got': expected}
@@ -673,8 +686,8 @@ def one(box: Box, case: dict, seed: str, count: Count, shrunk: collections.Count
         small = case
         verdict, at, want, got, _ = box.play(small)
     if verdict == 'WRONG':
-        actual = box.reach(small, at, 0, True)
-        if '[scan]\t' not in want['stderr'] and not same(want, actual):
+        good, actual, _ = real_program(box, small, at, want) if '[scan]\t' not in want['stderr'] else (True, None, None)
+        if not good:
             return {'seed': seed, 'signature': 'server: ' + signature(want, actual), 'case': small, 'want': actual, 'got': want}
     return {'seed': seed, 'signature': signature(want, got) if verdict == 'WRONG' else 'only once: ' + kind, 'case': small, 'want': want, 'got': got}
 

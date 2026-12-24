@@ -88,6 +88,9 @@ Each of these was measured, not guessed.
 - **The original sometimes never ends** when a worker process fails, for example on a broken `--exclude-lines`
   with several files: 6 of 615 runs. Python's `Pool.terminate` then waits for a thread that waits for a lock.
   The port ends with status 1.
+- **The original can lose what custom code prints** in a scan of several files. `Pool.terminate` kills the
+  workers at the moment they would write out their buffered output: 0 to 23 of 150 runs on a busy machine lost
+  a line. The port waits for its workers and always prints it. So does `tools/fuzz_server.py`.
 - **`-n` matters.** Without it, upstream sends what it finds to AWS, Slack, Stripe and others to
   check it. The harness points both programs at a closed proxy port.
 
