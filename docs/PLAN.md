@@ -2,27 +2,42 @@
 
 ## Performance
 
-Measured on 24 December 2026 with `tools/bench.py --fresh`, on an idle Xeon 6975P with 8 cores and 16
-threads. The goal was 1000x. **These are figures of the glibc build of v0.1.0**, the default download.
-[Static linking](#static-linking) has it and the static build as they are now, without Python. Both programs scan
-with `-n` and give the same output.
+Measured on 24 December 2026 on an idle Xeon 6975P-C with 8 cores and 16 threads, with Python 3.12.3. **The code
+is b613646, which will be the release after v0.2.0.** The goal was 1000x. Both programs scan with `-n` and give the
+same output. The numbers with an `x` say how many times as fast as Python each build is.
 
-| Scenario | Python | glibc build of v0.1.0 | Speedup |
-|---|---|---|---|
-| Django, one worker | 111.6 s | 50 ms | 2,200x |
-| Django, one worker per CPU | 11.8 s | 10.8 ms | 1,090x |
-| Pre-commit hook, one file | 136 ms | 0.59 ms | 230x |
-| One string | 128 ms | 0.58 ms | 220x |
-| `--version` | 116 ms | 0.49 ms | 240x |
-| The detect-secrets repository | 458 ms | 3.3 ms | 140x |
+| Scenario | Python | glibc, the default | | Static | |
+|---|---|---|---|---|---|
+| Django, one worker | 112.9 s | 48.2 ms | 2,330x | 50.1 ms | 2,250x |
+| Django, one worker per CPU | 11.8 s | 10.1 ms | 1,170x | 11.9 ms | 990x |
+| The detect-secrets repository | 458 ms | 2.99 ms | 150x | 3.79 ms | 120x |
+| Pre-commit hook, one file | 138 ms | 0.59 ms | 230x | 0.33 ms | 410x |
+| One string | 129 ms | 0.58 ms | 220x | 0.34 ms | 380x |
+| `--version` | 115 ms | 0.47 ms | 240x | 0.22 ms | 530x |
+| 160,000 secrets in 3,000 files, one worker | 22.0 s | 232 ms | 95x | 262 ms | 84x |
+| 160,000 secrets in 3,000 files, one worker per CPU | 3.5 s | 73 ms | 48x | 103 ms | 34x |
+
+- **The rows without 160,000 secrets** are from `tools/bench.py --fresh`: medians over three rounds, all in one
+  session. A round has 50 runs of each build and 10 of Python, but only one of Python for Django.
+- **The rows with 160,000 secrets** were timed separately in the same session, glibc and static in turn: 40 times
+  with one worker per CPU and 15 times with one. Python ran 5 and 3 times. The files are made up, with 53 or 54
+  passwords each. Both builds peaked at 70 to 75 MB, Python's largest process at 330 MB.
+- **Factors above 100 are rounded down to tens.** Over the rounds, static on Django with one worker per CPU was
+  994, 1,004 and 996 times as fast: about 1,000, not more. glibc was 1,157 to 1,196 times as fast.
+- **Older versions:** v0.1.0 took 50 ms and 10.8 ms for Django with glibc. v0.2.0 is slower than this with very many
+  secrets, because it builds a JSON tree of all of them before it prints.
 
 Django 5.1 is 6,815 files and 44 MB.
 
 - **Small runs can't reach 1000x.** Starting a program that uses glibc takes about 0.34 ms, which caps that build
   between 300x and 400x. The detect-secrets repository is small too: Python needs only 458 ms for it.
+- **Very many secrets gain least.** One thread collects, sorts and prints them all, so 16 workers are only 3 times
+  as fast as one there. For Django they are almost 5 times as fast.
 - **One worker per CPU stays the default.** Three quarters of the CPUs looked faster on a busy machine. On an
-  idle one, the glibc build took a median of 10.7 ms for Django with 12, 14 and all 16 threads, over 150 runs each.
-- **Measure on an idle machine.** With two CPUs kept busy, the glibc build took 18.6 ms for Django, not 10.8 ms.
+  idle one, the glibc build of v0.1.0 took a median of 10.7 ms for Django with 12, 14 and all 16 threads, over 150
+  runs each.
+- **Measure on an idle machine.** With two CPUs kept busy, the glibc build of v0.1.0 took 18.6 ms for Django, not
+  10.8 ms.
 
 ## Pipeline
 
@@ -122,6 +137,9 @@ one worker per CPU, on a Neoverse N2, with musl's `malloc` replaced by one that 
 | `futex` calls | 1,663 | 518 | 25 | 21 |
 | Page faults | 33,294 | 30,210 | 30,100 | 34,297 |
 
+- **Most of these calls are gone in the release after v0.2.0.** They came from a JSON tree of all secrets, which it
+  no longer builds. With 160,000 secrets and 4 CPUs, static made about 22,400 before and 1,077 after. The two tables
+  above are from before.
 - The replacement also checks less than musl's, so part of its gain may come from that.
 - On the EPYC it closes the gap as well: 264 ms, 202, 197 and 204. On the Xeon about half is left: 180 ms, 160, 158
   and 136. That is probably musl's `memcpy`, 9 to 10% of the profile there. It wasn't tried on its own.
@@ -131,11 +149,33 @@ one worker per CPU, on a Neoverse N2, with musl's `malloc` replaced by one that 
   recorded. It would fit if each `mmap` or `munmap` took about 0.2 ms there, instead of about 0.002 ms. The same
   method gave normal results on five other runners.
 
-### Large machines
+### The release after v0.2.0
 
-"Before" is `main` before the static build was made faster.
+Medians of alternating runs of both builds at b613646, on the idle machine from "Performance". Most CI machines have
+about 4 CPUs, so the first columns are closest to them. These were four cores with one thread each, though, and
+CI machines often have two cores with two threads:
 
-Medians of alternating runs with the same output, on the idle machine from above, with 16 threads:
+| | glibc, 4 CPUs | Static, 4 CPUs | | glibc, 16 threads | Static, 16 threads | |
+|---|---|---|---|---|---|---|
+| Django | 17.4 ms | 18.4 ms | +6% | 9.9 ms | 11.9 ms | +20% |
+| The detect-secrets repository | 3.14 ms | 3.40 ms | +8% | 2.94 ms | 3.70 ms | +26% |
+| 160,000 secrets in 3,000 files | 99 ms | 122 ms | +23% | 73 ms | 103 ms | +42% |
+
+With one worker, static took 4% longer for Django and 13% for the 160,000 secrets.
+
+**More threads: simulated, on the same 16 real ones.** The programs were told that there are 32 or 64 CPUs, and
+started about as many threads. This shows that nothing collapses, not how fast such a machine is:
+
+| Simulated CPUs | Django, glibc | Django, static | 160,000 secrets, glibc | 160,000 secrets, static |
+|---|---|---|---|---|
+| 16 | 9.9 ms | 12.1 ms | 73 ms | 104 ms |
+| 32 | 12.1 ms | 14.5 ms | 76 ms | 109 ms |
+| 64 | 12.0 ms | 14.6 ms | 76 ms | 112 ms |
+
+### How the static build became faster
+
+Measured before v0.2.0 on the same machine. "Before" is `main` before the static build was made faster. Medians of
+alternating runs with the same output, with 16 threads:
 
 | | glibc before | glibc | Static before | Static | Static with C |
 |---|---|---|---|---|---|
@@ -166,11 +206,9 @@ What made it slow, in milliseconds on Django. Each cause was measured by replaci
   be all Blood, and an allocator without musl's hardening is a risk in a tool that reads untrusted files.
 - **Blood 0.0.19 can't replace `malloc` itself.** `@export("malloc")` passes `blood check`, but programs leave
   it out.
-- **Very many findings are the worst case.** On 3,000 files with 160,000 secrets, static took 318 ms and
-  glibc 206 ms with 16 workers, 55% more. With one worker it took about 30% more. The machine was busy then.
 - **Nothing else differs.** Neither build calls `getpwnam`, `getaddrinfo` or `setlocale`, so user lookups, DNS and
   locales behave the same. Both give the right output when newer system calls such as `epoll_pwait2`, `clone3`
-  and `statx` fail, as on an old kernel. No real old kernel was tried, nor a machine with more than 16 threads.
+  and `statx` fail, as on an old kernel. No real old kernel was tried, nor a real machine with more than 16 threads.
 
 ## Custom Python plugins and filters
 

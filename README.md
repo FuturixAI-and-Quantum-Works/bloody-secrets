@@ -2,8 +2,12 @@
 
 A native rewrite of [Yelp/detect-secrets](https://github.com/Yelp/detect-secrets) 1.5.0, written in
 [Blood](https://github.com/anomalyco/blood). It takes the same command lines, reads and writes the same
-baselines, and gives the same output, up to 2,200 times faster (v0.1.0 on Linux). The commands keep their
-names, `detect-secrets` and `detect-secrets-hook`, so it can take the original's place.
+baselines, and gives the same output. The commands keep their names, `detect-secrets` and `detect-secrets-hook`, so
+it can take the original's place.
+
+It is up to 2,300 times faster: that is a scan of Django with one worker in both programs. With one worker per CPU,
+on 16 threads, it is about 1,150 times faster, and for small jobs such as a hook about 150 to 250 times. A scan that
+finds very many secrets gains least, about 50 times. [All the figures](#speed)
 
 > [!WARNING]
 > Without `-n` (`--no-verify`), the program sends the secrets it finds to the services they belong to, such as
@@ -72,28 +76,24 @@ and on hundreds of thousands of random ones. The command line is complete, but a
 
 ## Speed
 
-On an idle machine with 8 cores and 16 threads, without verification. This is the glibc build of v0.1.0 against
-Python:
+Without verification, on Linux. The numbers with an `x` say how many times as fast as Python each build is:
 
-| Scenario | Python | glibc build of v0.1.0 | Speedup |
-|---|---|---|---|
-| Django, one worker | 111.6 s | 50 ms | 2,200x |
-| Django, one worker per CPU | 11.8 s | 10.8 ms | 1,090x |
-| Pre-commit hook, one file | 136 ms | 0.59 ms | 230x |
-| One string | 128 ms | 0.58 ms | 220x |
-| `--version` | 116 ms | 0.49 ms | 240x |
-| The detect-secrets repository | 458 ms | 3.3 ms | 140x |
+| Scenario | Python | glibc, the default | | Static | |
+|---|---|---|---|---|---|
+| Django, one worker | 112.9 s | 48.2 ms | 2,330x | 50.1 ms | 2,250x |
+| Django, one worker per CPU | 11.8 s | 10.1 ms | 1,170x | 11.9 ms | 990x |
+| The detect-secrets repository | 458 ms | 2.99 ms | 150x | 3.79 ms | 120x |
+| Pre-commit hook, one file | 138 ms | 0.59 ms | 230x | 0.33 ms | 410x |
+| One string | 129 ms | 0.58 ms | 220x | 0.34 ms | 380x |
+| `--version` | 115 ms | 0.47 ms | 240x | 0.22 ms | 530x |
+| 160,000 secrets in 3,000 files, one worker | 22.0 s | 232 ms | 95x | 262 ms | 84x |
+| 160,000 secrets in 3,000 files, one worker per CPU | 3.5 s | 73 ms | 48x | 103 ms | 34x |
 
-Both builds have become faster since. They were timed together, but not yet against Python:
-
-| Scenario | glibc build, the default | Static build |
-|---|---|---|
-| Django, one worker | 48.6 ms | 51.3 ms |
-| Django, one worker per CPU | 10.0 ms | 12.2 ms |
-| Pre-commit hook, one file | 0.57 ms | 0.34 ms |
-| One string | 0.57 ms | 0.36 ms |
-| `--version` | 0.45 ms | 0.22 ms |
-| The detect-secrets repository | 3.1 ms | 4.1 ms |
+- **This is the code of b613646, which will be the release after v0.2.0.** v0.2.0 is slower when a scan finds very
+  many secrets.
+- **The machine** was idle and has an Intel Xeon 6975P-C with 8 cores and 16 threads. Python is 3.12.3.
+- **Times are medians**, and the large factors are rounded down. Python scanned Django once in each of three rounds.
+- **The static build** is about 1,000 times as fast as Python on Django with one worker per CPU.
 
 [How this was measured](docs/PLAN.md#performance)
 
