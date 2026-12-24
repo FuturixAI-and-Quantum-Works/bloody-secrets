@@ -64,7 +64,6 @@ SAMPLES = ROOT / 'tools/python_samples'
 SEEDS = 24
 # Under load the real program lost output in up to one run of six.
 REAL_TRIES = 10
-HANG_TRIES = 3
 TIMEOUT = 25
 NOW = r'\g<1>2026-01-01T00:00:00Z\2'
 SIDES = ('ref', 'port')
@@ -214,8 +213,9 @@ class Box:
                     status = -signal.SIGALRM
         out, err = (self.text(side, Path(paths[key]).read_bytes()) for key in ('stdout', 'stderr'))
         crashed = parity.TRACEBACK.decode() in err
-        # The exception, before the lines are sorted.
-        raised = err.strip().split('\n')[-1] if crashed else ''
+        # The exception, or what the port says, before the lines are sorted.
+        raised = parity.exception(err) if crashed else err if side == 'port' and status == 1 else ''
+        about = {'raised': raised, 'worker': parity.failed_in_worker(err), 'names custom code': custom, 'unverified': False}
         if side == 'ref' and name == MAIN and not unverified and crashed_verifying_in_audit(err):
             # The port's audit verifies nothing, so it goes on. See "Allowed differences" in docs/PARITY.md.
             return {**self.execute(side, profile, name, args, stdin, seed, every=every, unverified=True), 'unverified': True}
@@ -230,7 +230,7 @@ class Box:
             # Python runs custom code, and a filter that doesn't exist, in several processes that mix their lines.
             err = parity.unordered(err, 'lines' if not ordered and (calls or custom or INVALID in err) else 'files')
         return {'status': status, 'stdout': out, 'stderr': parity.CRASH if crashed else err, 'files': self.snapshot(side),
-                'calls': calls if ordered else '', 'custom': bool(calls), 'raised': raised, 'unverified': False}
+                'calls': calls if ordered else '', 'custom': bool(calls), **about}
 
     def names_custom_code(self, args: list, root: str) -> bool:
         """Whether an option or a baseline names a filter or plugin that isn't built in. Not all of them record calls."""
@@ -427,12 +427,25 @@ def in_any_order(calls: str) -> str:
     return '\n'.join(out)
 
 
+# What an outcome says about itself.
+NOT_COMPARED = {'custom': False, 'raised': '', 'unverified': False, 'names custom code': False, 'worker': False}
+
+
+def begins(calls: str, others: str) -> bool:
+    """Whether `calls` starts with `others`, apart from the order of a line's secrets."""
+    if calls.startswith(others):
+        return True
+    return in_any_order(calls).startswith(in_any_order(others))
+
+
 def leveled(want: dict, got: dict) -> tuple:
     """Both without what may differ."""
-    want, got = ({**outcome, 'custom': False, 'raised': '', 'unverified': False} for outcome in (want, got))
+    want, got = ({**outcome, **NOT_COMPARED} for outcome in (want, got))
     if want['stderr'] == parity.CRASH and got['stderr']:
         got['stderr'] = parity.CRASH
-        want['calls'] = got['calls'] = ''
+        # The original's worker goes on to other files until it is stopped.
+        if begins(want['calls'], got['calls']):
+            want['calls'] = got['calls']
     if want['calls'] != got['calls']:
         want['calls'], got['calls'] = in_any_order(want['calls']), in_any_order(got['calls'])
     return want, got
@@ -711,24 +724,25 @@ def real_program(box: Box, case: dict, at: int, expected: dict) -> tuple:
     return False, outcome, wanted
 
 
-def hang_excused(box: Box, case: dict, seen: list, got: dict) -> bool:
+def hang_excused(box: Box, case: dict, seen: list, hung: dict, got: dict) -> bool:
     """Whether only the original is to blame for a run it didn't finish, the last one in `seen`.
 
-    After a worker process fails, for example on a broken pattern, `Pool.terminate` can wait forever. When the
-    case is played again, the original must finish, crash with status 1, and agree with the port in every run.
-    What the port did while the original hung must be what it did then, with the message of that exception.
+    See `parity.HANG_TRIES`. When the case is played again, the original must finish, fail in a worker with
+    status 1, and agree with the port in every run. What the port did while the original hung must agree with
+    that: status, stdout, files and the calls of custom code. Its message must name that exception in full.
+    And the original must have made the same calls before it hung, and changed the same files.
     """
-    for _ in range(HANG_TRIES):
+    for _ in range(parity.HANG_TRIES):
         verdict, _, _, _, again = box.play(case)
         if verdict == 'timeout':
             continue
         if verdict != 'same':
             return False
         want = again[len(seen) - 1][1]
-        said = [line for line in got['stderr'].split('\n') if line.startswith('detect-secrets: ')]
         return (
-            want['stderr'] == parity.CRASH and want['status'] == got['status'] == 1 and same(want, got)
-            and len(said) == 1 and re.fullmatch(r"detect-secrets: '.*': " + re.escape(want['raised']), said[0]) is not None
+            want['worker'] and want['stderr'] == parity.CRASH and want['status'] == got['status'] == 1 and same(want, got)
+            and hung['files'] == got['files'] and begins(hung['calls'], got['calls'])
+            and parity.names(got['raised'], want['raised'], got['names custom code'])
         )
     return False
 
@@ -745,7 +759,7 @@ def one(box: Box, case: dict, seed: str, count: Count, shrunk: collections.Count
         if not good:
             return {'seed': seed, 'signature': 'server: ' + signature(expected, outcome), 'case': case, 'want': outcome, 'got': expected}
     if verdict == 'timeout':
-        if hang_excused(box, case, seen, got):
+        if hang_excused(box, case, seen, want, got):
             count.by['verdict']['the original hung'] += 1
             return {}
         # Is it the case that takes this long, or was it chance?

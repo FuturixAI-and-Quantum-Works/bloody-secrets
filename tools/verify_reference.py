@@ -14,6 +14,7 @@ import multiprocessing
 import os
 import sys
 import tempfile
+import traceback
 import types
 import warnings
 
@@ -129,6 +130,13 @@ def whole(job: dict):
     return json.loads(out.getvalue() or '{"results": {}}')['results']
 
 
+def crashed(error: Exception) -> dict:
+    return {
+        'crash': [c.__name__ for c in type(error).__mro__], 'text': str(error)[:300],
+        'traceback': ''.join(traceback.format_exception(error)).encode('utf-8', 'backslashreplace').decode(),
+    }
+
+
 def program(job: dict) -> dict:
     """The real command line, as a process of its own would see it."""
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
@@ -141,7 +149,7 @@ def program(job: dict) -> dict:
         except SystemExit as error:
             status = error.code or 0
         except (Exception, RecursionError) as error:
-            status, crash = 1, {'crash': [c.__name__ for c in type(error).__mro__], 'text': str(error)[:300]}
+            status, crash = 1, crashed(error)
         sys.stdout.flush()
         sys.stderr.flush()
         said = []
@@ -168,7 +176,7 @@ def run(job: dict) -> dict:
     try:
         return {'result': one_line(job) if job['mode'] == 'line' else whole(job)}
     except (Exception, RecursionError) as error:
-        return {'crash': [c.__name__ for c in type(error).__mro__], 'text': str(error)[:300]}
+        return crashed(error)
 
 
 def answer_jobs() -> None:
