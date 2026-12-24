@@ -247,7 +247,10 @@ priv fn Desk.answer_filter(mut d: Desk, link: Link, path: str, secret: str) need
         filename: "", line: bytes, previous_line: bytes[0..0], plugin: "KeywordDetector",
         secret: detect_secrets.model.Span { lo: 0, hi: bytes.len().to_u32() },
     }, mut memory)
-    if memory.stopped() is .Some(why) { return send_stop(link, false, why.to_owned())? }
+    if memory.stopped() is .Some(why) {
+        let text = why.to_owned()
+        return send_stop(link, detect_secrets.engine.names_exception(text), text)?
+    }
     let m = std.bytes.Bytes.new()
     m.push_str("{\"skip\": $skip}")
     link.send(m, "")?

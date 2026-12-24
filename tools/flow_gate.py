@@ -118,6 +118,11 @@ CASES = [
     scan('no-paths-match', '-n', 'nope', 'nope2'),
     scan('limits', '-n', '--base64-limit', '5', '--hex-limit', '2.5', 'a.py'),
     scan('zero-limit', '-n', '--base64-limit', '0', 'a.py'),
+    # One pass over a long line, not one from each place in it.
+    scan('exclude-long-line', '-n', '--exclude-lines', '.*[.]md$', '--exclude-secrets', '.*foo.*', 'long.py',
+         setup=(*START, f"python3 -c \"print('x' * 50000 + ' = \\'{AWS}\\'')\" > long.py")),
+    scan('custom-empty-word-list', '-n', '-p', 'plugin.py', '--word-list', 'words.txt', 'hippo.py',
+         setup=(*START, CUSTOM, 'echo > words.txt')),
     scan('disabled', '-n', '--disable-plugin', 'AWSKeyDetector', '--disable-plugin', 'KeywordDetector'),
     scan('list-plugins', '--list-all-plugins', '--disable-plugin', 'AWSKeyDetector'),
     scan('list-plugins-of-baseline', '--list-all-plugins', *B, setup=(*BASE, OLD)),
