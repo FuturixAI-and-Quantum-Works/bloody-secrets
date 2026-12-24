@@ -3,7 +3,7 @@
 A native rewrite of [Yelp/detect-secrets](https://github.com/Yelp/detect-secrets) 1.5.0, written in
 [Blood](https://github.com/anomalyco/blood). It takes the same command lines, reads and writes the same
 baselines, and gives the same output, up to 2,200 times faster
-(the glibc build of v0.1.0). The commands keep their names, `detect-secrets`
+(v0.1.0 on Linux). The commands keep their names, `detect-secrets`
 and `detect-secrets-hook`, so it can take the original's place.
 
 > [!WARNING]
@@ -25,11 +25,9 @@ sudo install "$name/detect-secrets" "$name/detect-secrets-hook" /usr/local/bin/
 | `aarch64-linux` | Linux on 64-bit ARM, from the Raspberry Pi 4 to AWS Graviton |
 | `aarch64-macos` | Macs with Apple silicon, macOS 15 or newer. There is no version for Intel Macs |
 
-- **The Linux downloads are static** and run on any distribution. v0.1.0 has only x86-64, and there this name is the
-  glibc build, which needs Ubuntu 22.04, Debian 12 or newer. On older systems and Alpine, take
-  `bloody-secrets-x86_64-linux-static.tar.gz` from that release.
-- **Very large repositories:** releases after v0.1.0 also have a glibc build, with `-glibc` added to the name. It
-  scans them faster, but starts more slowly.
+- **Alpine, or a Linux older than Ubuntu 22.04 or Debian 12:** add `-static` to the name. The plain one fails there,
+  with `not found` on Alpine and ``version `GLIBC_...' not found`` on old systems. Static programs run anywhere and
+  start a little faster, so they are also a fine choice for a hook alone. Scans take longer with them.
 - **macOS blocks a program you downloaded with a browser**, because these aren't notarised by Apple. `curl` avoids
   that; otherwise run `xattr -d com.apple.quarantine` on both programs.
 - **`gibberish` and `word_list`:** the `bloody-secrets-extras-...` archives behave like the original with both
@@ -88,14 +86,14 @@ Python:
 
 Both builds have become faster since. They were timed together, but not yet against Python:
 
-| Scenario | Static build, the default | glibc build |
+| Scenario | glibc build, the default | Static build |
 |---|---|---|
-| Django, one worker | 51.3 ms | 48.6 ms |
-| Django, one worker per CPU | 12.2 ms | 10.0 ms |
-| Pre-commit hook, one file | 0.34 ms | 0.57 ms |
-| One string | 0.36 ms | 0.57 ms |
-| `--version` | 0.22 ms | 0.45 ms |
-| The detect-secrets repository | 4.1 ms | 3.1 ms |
+| Django, one worker | 48.6 ms | 51.3 ms |
+| Django, one worker per CPU | 10.0 ms | 12.2 ms |
+| Pre-commit hook, one file | 0.57 ms | 0.34 ms |
+| One string | 0.57 ms | 0.36 ms |
+| `--version` | 0.45 ms | 0.22 ms |
+| The detect-secrets repository | 3.1 ms | 4.1 ms |
 
 [How this was measured](docs/PLAN.md#performance)
 
