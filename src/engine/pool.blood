@@ -262,7 +262,7 @@ pub fn read_file(path: str, regular_only: bool) -> Option<std.bytes.Bytes> needs
 }
 
 /// Room for most source files, so a worker's buffer rarely has to grow.
-priv const FIRST_BUFFER: u64 = 120 << 10
+priv const USUAL_BUFFER: u64 = 120 << 10
 
 /// `read_file` into `data`, which must be empty. False if the file can't be read.
 priv fn read_into(path: str, regular_only: bool, mut data: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
@@ -277,9 +277,13 @@ priv fn read_into(path: str, regular_only: bool, mut data: std.bytes.Bytes) -> b
         let regular = about.kind is .File
         if regular_only && !regular { return false }
         // Room for one more byte than needed, so a file that grew shows.
-        data.reserve(std.num.max(about.len + 1, FIRST_BUFFER))
+        let need = about.len + 1
+        if need > data.cap() {
+            // A hook often has a single small file, so the first one gets no spare room.
+            data.reserve(if data.cap() == 0 { need } else { std.num.max(need, USUAL_BUFFER) })
+        }
         while true {
-            if data.len() == data.cap() { data.reserve(FIRST_BUFFER) }
+            if data.len() == data.cap() { data.reserve(USUAL_BUFFER) }
             // Asking for more than there is room for would move the buffer first.
             let got = std.sys.Fs.read_some_max(fd, mut data, data.cap() - data.len())?
             // One read is enough for a regular file, unless its size is unknown, as in `/proc`.
