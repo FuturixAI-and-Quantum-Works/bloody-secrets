@@ -81,23 +81,17 @@ Each step ends with its cases passing in `tools/parity.py`.
   it needs nothing; a binding that verifies calls `scan_owned` with a layer of its own, or with `Network`.
 - **Verification sends live credentials over TLS**, and Blood's TLS is unaudited. Proposal: use the
   system's `curl` until that changes.
-- **Static linking** would save about 75 us on every start, and only there: a scan of Django did not
-  change. Loading libc is most of what is left of a short run.
+- **Static linking** is a separate download, not the default. `tools/release.sh` builds it against musl, with
+  `--target x86_64-unknown-linux-musl`. It runs on any Linux and starts faster, but is slow on large scans. The
+  reason hasn't been looked into; musl's `malloc` is the first suspect. A faster one would allow a single download.
 
-  | Median of 400 alternating runs | Dynamic | Static glibc |
+  | Median of alternating runs | glibc | Static musl |
   |---|---|---|
-  | An empty program | 336 us, 56 page faults | 254 us, 32 |
-  | `--version` | 436 us, 97 | 356 us, 71 |
-  | `scan --string` | 536 us, 121 | 463 us, 98 |
-
-  - How it was tried: `package.blood` refuses `-static` in `ld_flags`, so `BLOOD_CC` pointed to a script
-    that adds `-static` to clang's link step. That gives a static glibc, which is under the LGPL. It was
-    for measuring only and must not be released.
-  - The way to do it is `blood build --target x86_64-unknown-linux-musl`, which always links statically.
-    musl is under the MIT licence. It needs `musl-dev`, or `BLOOD_MUSL_SYSROOT` set to a folder with
-    musl's `libc.a` and start files. This has not been tried.
-  - Before switching, check that musl's `malloc` and `memcpy` don't slow down large scans, with one
-    worker and with many.
+  | `--version` | 0.49 ms | 0.27 ms |
+  | `scan --string` | 0.60 ms | 0.39 ms |
+  | The detect-secrets repository | 2.9 ms | 6.6 ms |
+  | Django, one worker per CPU | 10.7 ms | 71 ms |
+  | Django, one worker | 50 ms | 75 ms |
 
 ## Custom Python plugins and filters
 
