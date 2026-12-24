@@ -20,7 +20,7 @@ sudo install bloody-secrets-x86_64-linux/detect-secrets bloody-secrets-x86_64-li
 ```
 
 - **Systems older than Ubuntu 22.04 or Debian 12, and Alpine:** take `bloody-secrets-x86_64-linux-static.tar.gz`. It
-  runs anywhere, but takes several times as long on large repositories.
+  runs anywhere and starts faster, but takes slightly longer on large repositories.
 - **`gibberish` and `word_list`:** the `bloody-secrets-extras-...` archives behave like the original with both
   extras installed. As there, that changes the results of ordinary scans too.
 

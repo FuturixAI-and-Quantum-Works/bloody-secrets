@@ -81,17 +81,48 @@ Each step ends with its cases passing in `tools/parity.py`.
   it needs nothing; a binding that verifies calls `scan_owned` with a layer of its own, or with `Network`.
 - **Verification sends live credentials over TLS**, and Blood's TLS is unaudited. Proposal: use the
   system's `curl` until that changes.
-- **Static linking** is a separate download, not the default. `tools/release.sh` builds it against musl, with
-  `--target x86_64-unknown-linux-musl`. It runs on any Linux and starts faster, but is slow on large scans. The
-  reason hasn't been looked into; musl's `malloc` is the first suspect. A faster one would allow a single download.
+- **One Linux download or two?** The static build runs on any Linux and starts twice as fast, but is up to
+  2.2 ms slower on a big scan. See [Static linking](#static-linking).
 
-  | Median of alternating runs | glibc | Static musl |
-  |---|---|---|
-  | `--version` | 0.49 ms | 0.27 ms |
-  | `scan --string` | 0.60 ms | 0.39 ms |
-  | The detect-secrets repository | 2.9 ms | 6.6 ms |
-  | Django, one worker per CPU | 10.7 ms | 71 ms |
-  | Django, one worker | 50 ms | 75 ms |
+## Static linking
+
+`tools/release.sh` builds the static programs against musl, with `--target x86_64-unknown-linux-musl`.
+Medians of alternating runs with the same output, on the idle machine from above:
+
+| | glibc before | glibc | Static before | Static | Static with C |
+|---|---|---|---|---|---|
+| Django, one worker per CPU | 10.9 ms | 10.0 ms | 70.2 ms | 12.2 ms | 10.1 ms |
+| Django, one worker | 50.5 ms | 48.6 ms | 75.5 ms | 51.3 ms | 48.4 ms |
+| The detect-secrets repository | 3.23 ms | 3.13 ms | 6.99 ms | 4.14 ms | 2.99 ms |
+| Pre-commit hook, one file | 0.57 ms | 0.57 ms | 0.34 ms | 0.34 ms | 0.40 ms |
+| `scan --string` | 0.57 ms | 0.57 ms | 0.35 ms | 0.36 ms | 0.40 ms |
+| `--version` | 0.45 ms | 0.45 ms | 0.22 ms | 0.22 ms | 0.26 ms |
+| Peak memory, Django, 16 workers | 13.1 MB | 11.3 MB | 8.8 MB | 9.2 MB | 11.0 MB |
+
+What made it slow, in milliseconds on Django. Each cause was measured by replacing one part of musl:
+
+| Cause | 16 workers | 1 worker | |
+|---|---|---|---|
+| A new buffer for every file, mostly enlarged before reading | 54 | 23 | fixed |
+| `open` makes a second system call in musl | 1.7 | 0.8 | fixed, with `openat` |
+| `malloc`: one lock for all threads, held during `mmap` | 1.7 | 0.8 | reduced |
+| `memcpy` and the like | 0.3 | 1.6 | stays |
+
+- **Allocate little while several workers run.** musl gives freed blocks of a few pages straight back to the
+  system, and every other thread waits. What is left is spread over more than 30 places, none worth 0.2 ms.
+- **Eight threads list directories, at most.** Opening a file changes a table the whole process shares. For trees
+  of any size, 16 were slower than 8, with both libraries.
+- **A worker's buffer starts below 128 KiB.** Above that both libraries call `mmap`, which made glibc slower.
+- **"Static with C" is an experiment that isn't in the repository**: 167 lines with an allocator that keeps memory
+  per thread, `mem*` with SSE2, and `open` without the second call. We decided against it. The program should
+  be all Blood, and an allocator without musl's hardening is a risk in a tool that reads untrusted files.
+- **Blood 0.0.19 can't replace `malloc` itself.** `@export("malloc")` passes `blood check`, but programs leave
+  it out.
+- **Very many findings are the worst case.** On 3,000 files with 160,000 secrets, static took about 50% longer
+  than glibc with 16 workers and 30% longer with one.
+- **Nothing else differs.** Neither build calls `getpwnam`, `getaddrinfo` or `setlocale`, so user lookups, DNS and
+  locales behave the same. Both give the right output when newer system calls such as `epoll_pwait2`, `clone3`
+  and `statx` fail, as on an old kernel. No real old kernel was tried, nor a machine with more than 16 threads.
 
 ## Custom Python plugins and filters
 
