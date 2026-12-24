@@ -1,4 +1,4 @@
-/// `detect-secrets-hook` as `pip install bloody-secrets` puts it next to a Python.
+/// `detect-secrets-hook` as the wheel puts it next to a Python.
 namespace detect_secrets.installed_hook
 
 /// Runs `detect-secrets-hook`.

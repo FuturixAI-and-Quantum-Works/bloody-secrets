@@ -1,4 +1,4 @@
-/// `detect-secrets` as `pip install bloody-secrets` puts it next to a Python: it behaves as if the extras are
+/// `detect-secrets` as the wheel puts it next to a Python: it behaves as if the extras are
 /// there if that Python has their packages, and runs custom plugins with it.
 namespace detect_secrets.installed
 
