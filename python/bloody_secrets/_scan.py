@@ -272,6 +272,9 @@ def read_plugins(plugins) -> tuple:
             for name, value in vars(module).items() if name in PLUGINS and value.__module__ == path
         }
     found = tuple(read_plugin(plugin) for plugin in plugins)
+    names = [entry and entry[0] for entry in found]
+    # The library tells plugins apart by their names. If there are two of a kind, upstream's code runs them.
+    found = tuple(entry if names.count(name) == 1 else None for entry, name in zip(found, names))
     # Keeps the plugins alive, so that no other gets the same id.
     NATIVE.plugins = ids, [dict(state) for state in states], found, tuple(plugins)
     return found

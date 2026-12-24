@@ -63,6 +63,8 @@ class Live:
             self.next = plugins, list(plugins)
         return (
             self.list != self.plugins or [state_of(p) for p in plugins] != self.states
+            # If they were loaded again, upstream still goes through the old ones until this line is done.
+            or plugins is not self.list and [state_of(p) for p in self.list] != self.states
             or self.get_filters() != self.filters
             or self.get_settings() is not self.settings or self.settings.filters != self.options
             or self.words is not None and not self.words[1].are_in(self.words[0]())
