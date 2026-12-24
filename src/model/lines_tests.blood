@@ -41,7 +41,7 @@ test "a whole file finds the line around any place" {
     let text = "a \n\nb\u{a0}\n  c"
     let lines = Lines.new()
     let whole = Lines.new()
-    lines.adopt(text.clone())
+    lines.adopt(text)
     whole.adopt_whole(std.bytes.Bytes.from_vec(std.bytes.of_str(text)))
     assert !whole.is_split()
     for offset in 0..text.len() {
@@ -68,4 +68,21 @@ test "line_at finds every line of a long file" {
         assert lines.start(from) <= offset && offset <= lines.start(from) + lines.line(from).len()
         assert lines.line_at(offset, 0) == from
     }
+}
+
+test "a buffer goes from one file to the next without its text" {
+    let lines = Lines.new()
+    lines.adopt("first\nsecond\n")
+    let buffer = lines.take_buffer()
+    assert buffer.len() == 0 && buffer.cap() >= 13 && lines.len() == 0
+    buffer.push_bytes("x\n")
+    lines.adopt_whole(move buffer)
+    lines.split()
+    assert lines.len() == 1 && std.bytes.eq(lines.line(0), "x")
+    lines.return_buffer(lines.take_buffer())
+    assert lines.len() == 0 && lines.file_text().len() == 0
+    // A huge one is given back to the system.
+    let huge = std.bytes.Bytes.with_capacity(KEPT_BUFFER * 2)
+    lines.adopt_whole(move huge)
+    assert lines.take_buffer().cap() == 0
 }
