@@ -128,9 +128,10 @@ Each of these was measured, not guessed.
 - **The original can lose what custom code prints** in a scan of several files. `Pool.terminate` kills the
   workers at the moment they would write out their buffered output: 0 to 23 of 150 runs on a busy machine lost
   a line. The port waits for its workers and always prints it. So does `tools/fuzz_server.py`.
-- **On a Mac, a worker of the original may run what custom code gave to `atexit`**, or be killed before that, by chance.
-  Python starts workers afresh there. With that way of starting, 137 of 300 runs on Linux did. The port's workers
-  never do. The program itself always does, in both.
+- **On a Mac, the port's workers never run what custom code gave to `atexit`**, and the original's often do, on some
+  machines nearly always; it depends on how fast the pool kills them. Python starts workers afresh there, so they have
+  such functions of their own. The program itself always runs them, in both. This difference is harmless, and
+  `tools/python_gate.py` accepts it.
 - **`-n` matters.** Without it, upstream sends what it finds to AWS, Slack, Stripe and others to
   check it. The harness points both programs at a closed proxy port.
 
@@ -330,7 +331,9 @@ The port reports each of these. It never passes them off as "no secrets", except
   and the port leaves it alone.
 - **Not reported:** Python's `FutureWarning` text for some user patterns.
 - **Not reported:** with several files and a filter that doesn't exist, every worker process of the
-  original logs `Invalid filter` once. The port starts fewer of them, so it logs fewer.
+  original logs `Invalid filter` once. The port starts fewer of them, so it logs fewer. The same goes for whatever the
+  module of a custom filter prints or does when it is loaded: 6 times with the original and 3 with the port for five
+  small files, and equally often with `-c 1` or `-c 2`. On Linux, workers inherit the modules of custom plugins.
 - **Not reported:** in YAML nested 321 to 323 levels deep, Python's recursion limit depends on the
   exact call path, so the port may crash where the original doesn't, or the other way round.
 
