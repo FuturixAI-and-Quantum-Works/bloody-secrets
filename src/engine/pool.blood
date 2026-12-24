@@ -15,8 +15,9 @@ priv const BATCH: u64 = 8
 /// Files scanned before their log is printed, so the log of a huge scan isn't kept in memory.
 priv const LOGGED_AT_ONCE: u64 = 512
 
-/// One more worker is worth starting for this many files.
-priv const FILES_PER_WORKER: u64 = 16
+/// One more worker is worth starting for this many files. With 16, scans of 80 to 850 files took as long or
+/// longer, and more CPU time.
+priv const FILES_PER_WORKER: u64 = 32
 
 /// `SecretsCollection.scan_files` over `cores` workers; 0 means one per CPU.
 pub fn Scanner.scan_files(s: Scanner, files: Vec<str>, root: str, cores: u64) -> detect_secrets.state.Collection
