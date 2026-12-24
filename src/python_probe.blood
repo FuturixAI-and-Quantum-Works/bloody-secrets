@@ -97,5 +97,5 @@ fails { detect_secrets.detect.Error, detect_secrets.filters.Error, detect_secret
     if found.reached { let _ = detect_secrets.state.remove_entry(mut settings.filters, ALLOWLIST) }
     let ns = std.sys.Clock.wall().ns
     let now = std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1_000_000_000 })
-    detect_secrets.state.to_file(detect_secrets.state.format(secrets, python.recorded(settings)?, .Some(now)))
+    detect_secrets.state.saved(secrets, python.recorded(settings)?, .Some(now))
 }

@@ -149,7 +149,7 @@ needs { std.sys.Clock } {
         let ns = std.sys.Clock.wall().ns
         now = .Some(std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1_000_000_000 }))
     }
-    detect_secrets.state.to_file(detect_secrets.state.format(secrets, settings, now))
+    detect_secrets.state.saved(secrets, settings, now)
 }
 
 /// `open(filename, 'w').write(text)`: keeps the file's mode, and writes through a symbolic link.

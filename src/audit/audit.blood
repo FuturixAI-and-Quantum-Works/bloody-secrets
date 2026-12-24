@@ -163,7 +163,7 @@ fn save(filename: str, secrets: detect_secrets.state.Collection, settings: detec
 needs { std.sys.Clock, std.sys.Fs } fails { Stop, std.sys.IoError } {
     let ns = std.sys.Clock.wall().ns
     let now = std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1_000_000_000 })
-    let text = detect_secrets.state.to_file(detect_secrets.state.format(secrets, settings, .Some(now)))
+    let text = detect_secrets.state.saved(secrets, settings, .Some(now))
     let file = std.sys.Fs.open_mode_os(os_path(filename)?, .Truncate, 0o666)?
     defer std.sys.Fs.close_quiet(move file)
     std.sys.Fs.write_all(file, text)?
