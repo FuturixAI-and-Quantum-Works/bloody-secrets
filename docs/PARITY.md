@@ -215,6 +215,9 @@ Each of these was measured, not guessed.
 - Audit never loads custom plugins, so it crashes when it saves a baseline that names one.
 - The original may contact services while it looks for a secret again, and ignores the answer. The
   port never does.
+- **A Mac's terminal can lose the end of the output** when the last program using it ends before everything is read.
+  `/bin/echo` alone lost its line in 12 of 3,000 runs. A gate that uses a terminal has to keep it open, as a shell
+  does. `tools/audit_gate.py` does, and lost none of 3,000.
 
 ## Known gaps
 
