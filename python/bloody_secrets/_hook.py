@@ -218,8 +218,12 @@ FINDERS = {}
 
 def load_late() -> None:
     """Loads `LATE` as if nobody had changed how modules are loaded, or which ones there are."""
-    before = {name: module for name, module in sys.modules.copy().items() if name.startswith('detect_secrets.')}
     package = WATCH.modules['detect_secrets.transformers']
+    if sys.modules.get(package.__name__) is package and all(map(WATCH.is_ours, LATE)):
+        # Nobody has. Another thread may be loading them right now, and Python makes this one wait.
+        package.get_transformers()
+        return
+    before = {name: module for name, module in sys.modules.copy().items() if name.startswith('detect_secrets.')}
     try:
         sys.modules.update(WATCH.modules)
         for name in LATE:

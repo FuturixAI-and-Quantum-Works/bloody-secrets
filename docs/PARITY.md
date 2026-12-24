@@ -283,11 +283,11 @@ Known differences:
 - Replaced functions, methods and constants of `detect_secrets` are noticed, also if a list, a dictionary or the code
   of a function is edited in place. Two edits are not: the defaults of a function's parameters, and a list that one of
   upstream's internal caches holds, such as the patterns of `pragma: allowlist secret`.
-- If a file raises an error in one of upstream's processes, `scan_files` keeps the secrets of the files that were done
-  by then. Which those are is chance, also with the original. When a file name or upstream's reader of YAML raises it,
-  that is known beforehand, and the processes run only upstream's code, after as much has been loaded as with the
-  original, so that the odds are the same. When custom code raises it, more files are usually done, as each takes less
-  time.
+- If a file raises an error in one of upstream's processes, `scan_files` keeps the secrets of the files that were
+  done by then. Which those are is chance, also with the original. When a file name, upstream's reader of YAML, a
+  pattern or an option of a plugin raises it, that is known beforehand, and the processes run only upstream's code,
+  after as much has been loaded as with the original, so that the odds are the same. When custom code raises it, more
+  files are usually done, as each takes less time.
 - After such an error, the original sometimes never returns: Python's `Pool` kills a process that holds a lock. The
   package stops its processes in another order, so it always returns, with one of the original's results.
 - A mock that is active when upstream would load its transformers doesn't affect them.

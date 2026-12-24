@@ -379,7 +379,55 @@ class SettingsProgram(Program):
         for name in self.known:
             lines = self.rng.sample(lines, len(lines))
             case['files'][name] = '\n'.join(part for x in lines for part in (*self.line(name[-3:]), x)) + '\n'
+        # Last, so that the rest of each program is the same as before there were these.
+        if self.maybe(.04):
+            self.lines, self.pad = [], ''
+            self.fail_in_processes()
+            case['program'] += '\n'.join(self.lines) + '\n'
         return case
+
+    def fail_in_processes(self) -> None:
+        """Scans several files with settings that raise an error in the processes that upstream starts."""
+        rng = self.rng
+        plugins = [{'name': 'KeywordDetector'}, {'name': rng.choice(sorted(self.material.plugins))}]
+        if self.maybe(.6):
+            file, name = rng.choice((('simple', 'HippoDetector'), ('lines', 'Lazy'), ('lines', 'Lazy')))
+            plugins.append({'name': name, 'path': f'file://{{samples}}/{file}.py'})
+        files = rng.sample(self.known, rng.choice((2, 3, 4)))
+        most = rng.choice((1, 1, 2))
+        wanted, change = [{'path': FILTERS + 'heuristic.is_sequential_string'}], None
+        kind = rng.randrange(10)
+        if kind < 6:
+            broken = {'pattern': [rng.choice(('(', '[a', 'a{99999999999999999999}', '(' * 3000 + ')' * 3000, 5))]}
+            regex = f"{FILTERS}regex.should_exclude_{rng.choice(('file', 'line', 'secret'))}"
+            wanted.append({'path': regex, **(broken if self.maybe(.9) else {})})
+        elif kind < 8:
+            # Refused only by the processes, as this one has its plugins already.
+            change = "get_settings().plugins.update({'KeywordDetector': {'nothing': 1}})"
+        else:
+            wanted.append({'path': 'file://{samples}/acme_filters.py::value_error'})
+            self.say('with open("raises.py", "w") as file:')
+            self.say("    file.write('x = 1\\npassword = \"myKey7xQz\"\\n')")
+            files.insert(rng.randrange(3), 'raises.py')
+            # Which files are done before a plugin or filter raises an error depends on how long each takes, so with
+            # several processes the odds aren't the original's. See docs/PARITY.md.
+            most = 1
+            plugins = [entry for entry in plugins if entry['name'] != 'Lazy']
+        config = repr({'plugins_used': plugins, 'filters_used': wanted}).replace('{samples}', "' + SAMPLES + '")
+        names = ', '.join(map(repr, files))
+        self.say('try:')
+        self.say(f'    with transient_settings({config}):')
+        self.pad = ' ' * 8
+        if change:
+            self.show('len(get_plugins())')
+            self.show(change)
+        self.say('failing = SecretsCollection()')
+        self.show(f'failing.scan_files({names}, num_processors={most})')
+        self.show('failing')
+        self.pad = ''
+        self.say('except Exception as error:')
+        self.say('    caught = error')
+        self.say('    show(lambda: caught)')
 
     def block(self, depth: int, count: int) -> None:
         if not depth:
