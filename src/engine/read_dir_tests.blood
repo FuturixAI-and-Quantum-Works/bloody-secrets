@@ -1,0 +1,24 @@
+namespace detect_secrets.engine
+
+test "a directory is read whole, sorted, and without what the last one left" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        std.r#test.with_temp_dir("read-dir", |dir: str| -> () {
+            std.sys.Fs.create_dir("$dir/many")?
+            std.sys.Fs.create_dir("$dir/few")?
+            std.sys.Fs.create_dir("$dir/few/b")?
+            std.sys.Fs.write_atomic("$dir/few/a", "")?
+            // More than one `CHUNK` of entries.
+            for i in 1000..2000 { std.sys.Fs.write_atomic("$dir/many/a name long enough to fill the buffer $i", "")? }
+            let all = Entries.new()
+            assert read_dir("$dir/many", mut all) && all.at.len() == 1000
+            assert std.bytes.eq(all.names.view_range(all.at[999].lo, all.at[999].hi), "a name long enough to fill the buffer 1999")
+            assert read_dir("$dir/few", mut all) && all.at.len() == 2
+            assert std.bytes.eq(all.names.view_range(all.at[0].lo, all.at[0].hi), "a") && all.at[0].kind is .File
+            assert std.bytes.eq(all.names.view_range(all.at[1].lo, all.at[1].hi), "b") && all.at[1].kind is .Dir
+            // As on a file system that leaves the kind out.
+            assert kind_of_entry("$dir/few", "a", 0) is .File && kind_of_entry("$dir/few", "b", 0) is .Dir
+            assert !read_dir("$dir/none", mut all) && all.at.is_empty()
+            assert !read_dir("$dir/few/a", mut all)
+        })?
+    }
+}
