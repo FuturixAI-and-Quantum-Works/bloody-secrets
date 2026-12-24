@@ -42,18 +42,13 @@ needs { Checking, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError
     // Several files are scanned by child processes, which always check this, even with `-C`.
     let regular_only = !single || s.has_filter("detect_secrets.filters.common.is_invalid_file")
     let unused = std.sync.Atomic.new<bool>(false)
-    let last = names.len()
-    let file = ""
-    let all = s.each_file(root, names, regular_only, false, unused, cores)?
-    let out: Vec<Finding> = Vec.with_capacity(all.len())
-    for found in move all {
-        if found.file != last {
-            last = found.file
-            file = if single { names[last].clone() } else {
-                detect_secrets.pypath.relpath(cwd, detect_secrets.pypath.join(root, names[last]), root)
-            }
+    let out: Vec<Finding> = []
+    for part in move s.each_file(root, names, regular_only, false, unused, cores)? {
+        let name = names[part.file]
+        let file = if single { name.clone() } else {
+            detect_secrets.pypath.relpath(cwd, detect_secrets.pypath.join(root, name), root)
         }
-        out.push(Finding { file: file.clone(), secret: found.secret })
+        for secret in move part.secrets { out.push(Finding { file: file.clone(), secret }) }
     }
     out
 }
@@ -75,8 +70,8 @@ needs { Checking, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError
     let regular_only = s.has_filter("detect_secrets.filters.common.is_invalid_file")
     let out: Vec<Finding> = []
     let unused = std.sync.Atomic.new<bool>(false)
-    for found in move s.each_file("", names, regular_only, false, unused, cores)? {
-        out.push(Finding { file: names[found.file].clone(), secret: found.secret })
+    for part in move s.each_file("", names, regular_only, false, unused, cores)? {
+        for secret in move part.secrets { out.push(Finding { file: names[part.file].clone(), secret }) }
     }
     out
 }
@@ -96,8 +91,8 @@ needs { Checking, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError
     let regular_only = s.has_filter("detect_secrets.filters.common.is_invalid_file")
     let out: Vec<Finding> = []
     let reached = std.sync.Atomic.new<bool>(false)
-    for found in move s.each_file("", files, regular_only, true, reached, cores)? {
-        out.push(Finding { file: files[found.file].clone(), secret: found.secret })
+    for part in move s.each_file("", files, regular_only, true, reached, cores)? {
+        for secret in move part.secrets { out.push(Finding { file: files[part.file].clone(), secret }) }
     }
     Allowlisted { findings: out, reached: reached.load(.Relaxed) }
 }
@@ -107,50 +102,35 @@ priv fn Scanner.has_filter(s: Scanner, name: str) -> bool {
     false
 }
 
-/// A secret and the index of its file.
-priv struct Located {
-    file: u64,
-    secret: detect_secrets.model.Secret,
-}
-
-/// What else scanning one file gave: a failure or a log. Files with neither are left out.
+/// What scanning one file gave. Files without secrets are left out.
 priv struct FileResult {
     file: u64,
+    secrets: Vec<detect_secrets.model.Secret>,
     error: Option<ScanError>,
     log: str,
     /// `Work.stale` after the file.
     stale: bool,
 }
 
-/// What one worker found, in the order it took the files.
-priv struct Part {
-    files: Vec<FileResult> = [],
-    /// All its secrets in one list. A list for each file would make the workers wait for each other in
-    /// the allocator.
-    secrets: Vec<detect_secrets.model.Secret> = [],
-    /// The index of each secret's file.
-    owners: Vec<u64> = [],
-}
-
-/// Scans every file, joined to `root`, and returns the secrets in the order of `files`, or the failure of
+/// Scans every file, joined to `root`, and returns the results in the order of `files`, or the failure of
 /// the first file that has one. Log lines go to stderr in the same order, up to that failure. With `allowlisted`,
 /// looks only for allowlisted secrets and sets `reached` once a file is text.
 priv fn Scanner.each_file(
     s: Scanner, root: str, files: [str], regular_only: bool, allowlisted: bool, reached: std.sync.Atomic<bool>,
     cores: u64,
-) -> Vec<Located> needs { Checking, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError } {
+) -> Vec<FileResult> needs { Checking, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ScanError } {
     if s.settings.plugins.len() == 0 {
         for _ in 0..files.len() { std.sys.Stdio.eprintln("[scan]\tERROR\tNo plugins to scan with!") }
         return []
     }
     let size = if s.log.is_some() { LOGGED_AT_ONCE } else { files.len() }
-    let all: Vec<Located> = []
+    let all: Vec<FileResult> = []
     // The original loads its filters when it gets to the first file.
     let stale = true
     let from: u64 = 0
     while from < files.len() {
         let to = std.num.min(from + size, files.len())
-        for r in move s.scan_part(root, files, from, to, regular_only, allowlisted, reached, cores, mut all) {
+        for r in move s.scan_part(root, files, from, to, regular_only, allowlisted, reached, cores) {
             if s.log is .Some(log) {
                 let text: str = if stale { log.warnings.clone() } else { "" }
                 text.push(r.log)
@@ -158,16 +138,17 @@ priv fn Scanner.each_file(
                 stale = r.stale
             }
             if r.error is .Some(e) { fail e.clone() }
+            if r.secrets.len() > 0 { all.push(r) }
         }
         from = to
     }
     all
 }
 
-/// Scans `files[from..to]`. Adds their secrets to `all` and returns the other results, both in that order.
+/// Scans `files[from..to]` and returns the results in that order.
 priv fn Scanner.scan_part(
     s: Scanner, root: str, files: [str], from: u64, to: u64, regular_only: bool, allowlisted: bool,
-    reached: std.sync.Atomic<bool>, cores: u64, mut all: Vec<Located>,
+    reached: std.sync.Atomic<bool>, cores: u64,
 ) -> Vec<FileResult> needs { Checking, std.sys.Fs, std.tasks.Tasks } {
     let limit = (to - from) / FILES_PER_WORKER + 1
     // Counting CPUs reads several files, so one worker's worth of work doesn't ask.
@@ -178,31 +159,19 @@ priv fn Scanner.scan_part(
     let parts = std.tasks.run_workers(workers) { _ =>
         s.worker(root, files, to, next, failed, regular_only, allowlisted, reached)
     }
-    let files_done: Vec<FileResult> = []
-    let count: u64 = 0
-    for part in parts { count += part.secrets.len() }
-    let found: Vec<Located> = Vec.with_capacity(count)
+    let all: Vec<FileResult> = []
     for part in move parts {
-        let i: u64 = 0
-        for secret in move part.secrets {
-            found.push(Located { file: part.owners[i], secret })
-            i += 1
-        }
-        for r in move part.files { files_done.push(r) }
+        for r in move part { all.push(r) }
     }
-    // One worker takes each file, and sorting keeps equal items in order.
-    found.sort_by { (a: Located, b: Located) -> Ordering => a.file.cmp(b.file) }
-    all.reserve(count)
-    for f in move found { all.push(f) }
-    files_done.sort_by { (a: FileResult, b: FileResult) -> Ordering => a.file.cmp(b.file) }
-    files_done
+    all.sort_by { (a: FileResult, b: FileResult) -> Ordering => a.file.cmp(b.file) }
+    all
 }
 
 priv fn Scanner.worker(
     s: Scanner, root: str, files: [str], end: u64, next: std.sync.Atomic<u64>, failed: std.sync.Atomic<bool>,
     regular_only: bool, allowlisted: bool, reached: std.sync.Atomic<bool>,
-) -> Part needs { Checking, std.sys.Fs } {
-    let out = Part {}
+) -> Vec<FileResult> needs { Checking, std.sys.Fs } {
+    let out: Vec<FileResult> = []
     let work = Work.new(s)
     // Batches are handed out in order and always finished, so the first failure is always the same.
     while !failed.load(.Relaxed) {
@@ -210,24 +179,24 @@ priv fn Scanner.worker(
         if from >= end { break }
         let to = if from + BATCH < end { from + BATCH } else { end }
         for i in from..to {
+            let secrets: Vec<detect_secrets.model.Secret> = []
             let error: Option<ScanError> = .None
             try {
                 if root.is_empty() {
-                    s.one_file(files[i], regular_only, allowlisted, reached, mut work, mut out.secrets)?
+                    s.one_file(files[i], regular_only, allowlisted, reached, mut work, mut secrets)?
                 } else {
                     let path = detect_secrets.pypath.join(root, files[i])
-                    s.one_file(path, regular_only, allowlisted, reached, mut work, mut out.secrets)?
+                    s.one_file(path, regular_only, allowlisted, reached, mut work, mut secrets)?
                 }
             } catch { e => { error = .Some(e) } }
             if error.is_some() {
                 failed.store(true, .Relaxed)
-                out.files.push(FileResult { file: i, error, log: work.take_log(), stale: false })
-                // What was found before the failure is never shown.
-                out.secrets.truncate(out.owners.len())
+                out.push(FileResult { file: i, secrets: [], error, log: work.take_log(), stale: false })
                 break
             }
-            while out.owners.len() < out.secrets.len() { out.owners.push(i) }
-            if s.log.is_some() { out.files.push(FileResult { file: i, error, log: work.take_log(), stale: work.stale }) }
+            if secrets.len() > 0 || s.log.is_some() {
+                out.push(FileResult { file: i, secrets, error, log: work.take_log(), stale: work.stale })
+            }
         }
     }
     out
