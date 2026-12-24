@@ -12,6 +12,7 @@ import os
 import platform
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from cases import Case
@@ -21,15 +22,21 @@ from parity import execute
 from parity import ENTRIES
 from parity import prepare
 from parity import reference
-from refenv import build
+from refenv import BLOOD
+from refenv import BUILD
 from refenv import CACHE
 from refenv import check_reference
+from refenv import LINKER
 from refenv import MAC
 from refenv import reference_bin
+from refenv import ROOT
 
 PROFILE = 'plain'
-# The value of `DS_TARGET` for each build, as in `tools/release.sh`.
-TARGETS = {'macos': ''} if MAC else {'glibc': '', 'static': f'{platform.machine()}-unknown-linux-musl'}
+# Options and environment of each build, as in `tools/release.sh`.
+BUILDS = {'macos': ([], {})} if MAC else {
+    'glibc': ([], {'BLOOD_NO_RELR': '1'}),
+    'static': (['--target', f'{platform.machine()}-unknown-linux-musl'], {}),
+}
 if platform.machine() == 'aarch64':
     os.environ.setdefault('BLOOD_CPU', 'generic')
 BY_NAME = {case.name: case for case in CASES}
@@ -41,6 +48,23 @@ SCENARIOS = {
     'django': BY_NAME['scan/django'],
     'django, one core': Case('scan/django-one-core', ('-c', '1', 'scan', '-n'), tree='django'),
 }
+
+
+def build_like_release(entry: str, kind: str, name: str) -> Path:
+    """The program that users download.
+
+    Blood keeps what it built before in a store, and code built on top of older commits is laid out differently.
+    A release is built in a new checkout, so this uses an empty store. The number of CPUs makes no difference.
+    """
+    options, extra = BUILDS[kind]
+    out = BUILD / f'bench-{kind}' / name
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as store:
+        subprocess.run(
+            [str(BLOOD), 'build', '--db', store, *options, entry, '-o', str(out)],
+            cwd=ROOT, env={'BLOOD_CC': LINKER, **os.environ, **extra}, check=True, stdout=subprocess.DEVNULL,
+        )
+    return out
 
 
 def measure(case: Case, program: Path, runs: int, warmup: int = 3) -> float:
@@ -70,14 +94,13 @@ def main() -> int:
     check_reference()
     (CACHE / 'home').mkdir(parents=True, exist_ok=True)
     programs = {}
-    for kind, target in TARGETS.items():
-        os.environ['DS_TARGET'] = target
+    for kind in BUILDS:
         for name, entry in ENTRIES[PROFILE].items():
-            programs[kind, name] = build(entry, f'bench-{kind}/{name}')
+            programs[kind, name] = build_like_release(entry, kind, name)
 
     store = CACHE / 'bench.json'
     known = {} if args.fresh or not store.exists() else json.loads(store.read_text())
-    print(f"{'scenario':22}{'python':>12}" + ''.join(f'{kind:>12}{"speedup":>10}' for kind in TARGETS))
+    print(f"{'scenario':22}{'python':>12}" + ''.join(f'{kind:>12}{"speedup":>10}' for kind in BUILDS))
     for title, case in SCENARIOS.items():
         if args.k not in title:
             continue
@@ -89,7 +112,7 @@ def main() -> int:
             store.write_text(json.dumps(known, indent=2))
         python = known[title]
         cells = ''
-        for kind in TARGETS:
+        for kind in BUILDS:
             program = programs[kind, case.program]
             if execute(case, PROFILE, program) in reference(case, PROFILE):
                 blood = measure(case, program, 50)
