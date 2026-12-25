@@ -2,9 +2,12 @@ A native rewrite of Yelp's detect-secrets 1.5.0, for Linux on x86-64 and ARM, an
 
 New in this version:
 
-- **Linux on 64-bit ARM and Macs with Apple silicon.** Every change is now compared with the original on both.
-- **The static programs are up to five times faster on large repositories** than those of v0.1.0. That is with one
-  worker for each of 16 threads; small scans gain less. The plain programs are a little faster too.
+- **A Python package.** `import detect_secrets` works as with the original, with the same modules, functions and
+  results. Large files and repositories gain most: all of Django takes 17 ms instead of 11 s on 16 threads. Single lines
+  and tiny files gain little. [How to install it](https://github.com/FuturixAI-and-Quantum-Works/bloody-secrets#python-package)
+- **It isn't on PyPI yet.** Anything there with the name `bloody-secrets` isn't ours. Install the wheel from this page,
+  and uninstall `detect-secrets` first.
+- **Scans that find very many secrets take about half the time** and less than half the memory.
 
 | Download | Use it for |
 |---|---|
@@ -13,8 +16,8 @@ New in this version:
 | `bloody-secrets-x86_64-linux-static.tar.gz` | Alpine and older systems, on x86-64 |
 | `bloody-secrets-aarch64-linux-static.tar.gz` | The same on 64-bit ARM |
 | `bloody-secrets-aarch64-macos.tar.gz` | Apple silicon with macOS 15 or newer. Not notarised: after a download with a browser, run `xattr -d com.apple.quarantine` on both programs |
+| `bloody-secrets-extras-...` | The same programs, behaving like `pip install detect-secrets[gibberish,word_list]` |
 | `bloody_secrets-...whl` | Python 3.8 or newer: `import detect_secrets` and the commands, for `pip install`. [Which one](https://github.com/FuturixAI-and-Quantum-Works/bloody-secrets#python-package) |
-| `bloody-secrets-extras-...` | The same, behaving like `pip install detect-secrets[gibberish,word_list]` |
 
 **Alpine, or a Linux older than Ubuntu 22.04 or Debian 12, needs `-static`.** The plain programs fail there, with
 `not found` on Alpine and ``version `GLIBC_...' not found`` on old systems. The static ones start a little faster, so

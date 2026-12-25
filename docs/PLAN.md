@@ -3,7 +3,7 @@
 ## Performance
 
 Measured on 24 December 2026 on an idle Xeon 6975P-C with 8 cores and 16 threads, with Python 3.12.3. **The code
-is b613646, which will be the release after v0.2.0.** The goal was 1000x. Both programs scan with `-n` and give the
+is b613646, a commit between v0.2.0 and v0.3.0.** The goal was 1000x. Both programs scan with `-n` and give the
 same output. The numbers with an `x` say how many times as fast as Python each build is.
 
 | Scenario | Python | glibc, the default | | Static | |
@@ -41,25 +41,27 @@ Django 5.1 is 6,815 files and 44 MB.
 
 ### Python package
 
-`tools/bench.py --api`, on the same machine while others used it too. Both packages take turns, and the results are the
-same. Django includes loading the library, but not listing the files.
+`tools/bench.py --api` on the same machine, idle, with the code of v0.3.0. Both packages take
+turns, and the results are the same. Django includes loading the library, but not listing the files.
 
 | Median | Original | Ours | Speedup |
 |---|---|---|---|
-| `import detect_secrets` | 77 ms | 74 ms | 1.0x |
-| First `scan_file` | 11.0 ms | 3.2 ms | 3.5x |
-| `scan_line`, no secret | 211 us | 42 us | 5x |
-| `scan_line`, one secret | 162 us | 36 us | 4.5x |
-| `scan_file`, 3 lines | 316 us | 37 us | 8x |
-| `scan_file`, 2,600 lines | 322 ms | 75 us | 4,300x |
-| The same with a custom plugin | 191 ms | 7.8 ms | 25x |
-| `scan_file`, 5,000 secrets | 712 ms | 10.5 ms | 68x |
-| `scan_files`, Django | 14.1 s | 19 ms | 750x |
-| The same, one worker | 137 s | 54 ms | 2,500x |
+| `import detect_secrets` | 73 ms | 72 ms | 1.0x |
+| First `scan_file` | 10.7 ms | 3.4 ms | 3.1x |
+| `scan_line`, five findings | 209 us | 139 us | 1.5x |
+| `scan_line`, one secret | 168 us | 77 us | 2.2x |
+| `scan_file`, 3 lines | 313 us | 78 us | 4x |
+| `scan_file`, 2,600 lines | 320 ms | 92 us | 3,470x |
+| The same with a custom plugin | 190 ms | 14.3 ms | 13x |
+| `scan_file`, 5,000 secrets | 691 ms | 43 ms | 16x |
+| `scan_files`, Django | 11.1 s | 17.4 ms | 639x |
+| The same, later calls | 11.1 s | 9.8 ms | 1,130x |
+| The same, one worker | 111.5 s | 51 ms | 2,170x |
 
-- **Small calls are Python's cost, not the scanner's.** Of the 40 us, the scan takes about 7. The rest checks that
-  nothing was replaced, reads the settings and makes objects.
-- **Many secrets are, too.** The 5,000 cost 2 us each, mostly to make the objects.
+- **Small calls are Python's cost, not the scanner's.** Most of the time goes into checking that nothing was replaced,
+  reading the settings and making objects.
+- **Many secrets are, too.** The 5,000 cost about 9 us each: an object, and a check whether the program has changed the
+  settings since the last one. Before that check covered everything it does now, small calls and many secrets were faster.
 
 ## Pipeline
 
@@ -155,7 +157,7 @@ one worker per CPU, on a Neoverse N2, with musl's `malloc` replaced by one that 
 | `futex` calls | 1,663 | 518 | 25 | 21 |
 | Page faults | 33,294 | 30,210 | 30,100 | 34,297 |
 
-- **Most of these calls are gone in the release after v0.2.0.** They came from a JSON tree of all secrets, which it
+- **Most of these calls are gone in v0.3.0.** They came from a JSON tree of all secrets, which it
   no longer builds. With 160,000 secrets and 4 CPUs, static made about 22,400 before and 1,077 after. The two tables
   above are from before.
 - The replacement also checks less than musl's, so part of its gain may come from that.
@@ -167,7 +169,7 @@ one worker per CPU, on a Neoverse N2, with musl's `malloc` replaced by one that 
   recorded. It would fit if each `mmap` or `munmap` took about 0.2 ms there, instead of about 0.002 ms. The same
   method gave normal results on five other runners.
 
-### The release after v0.2.0
+### Between v0.2.0 and v0.3.0
 
 Medians of alternating runs of both builds at b613646, on the idle machine from "Performance". Most CI machines have
 about 4 CPUs, so the first columns are closest to them. These were four cores with one thread each, though, and

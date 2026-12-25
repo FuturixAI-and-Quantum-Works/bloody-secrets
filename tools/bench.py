@@ -58,7 +58,7 @@ SCENARIOS = {
 API = {
     'import': ('import', 10, 10),
     'first scan_file': ('first', 10, 10),
-    'scan_line, no secret': ('line', 5, 5),
+    'scan_line, 5 findings': ('line', 5, 5),
     'scan_line, one secret': ('secret', 5, 5),
     'scan_file, 3 lines': ('small', 5, 5),
     'scan_file, 2,600 lines': ('large', 3, 3),

@@ -45,8 +45,7 @@ needs `curl`.
 The wheel has the commands and `import detect_secrets`, with the same modules, functions and results as the original.
 Install the wheel from the [release](https://github.com/FuturixAI-and-Quantum-Works/bloody-secrets/releases):
 
-<!-- The release commit of v0.3.0 removes the first line, and the first upload to PyPI the second. -->
-- **The wheels come with v0.3.0.** Until then, build one as described below.
+<!-- The first upload to PyPI removes this line. -->
 - **The package isn't on PyPI yet.** Anything there with the name `bloody-secrets` isn't ours.
 
 ```sh
@@ -122,7 +121,7 @@ Without verification, on Linux. The numbers with an `x` say how many times as fa
 | 160,000 secrets in 3,000 files, one worker | 22.0 s | 232 ms | 95x | 262 ms | 84x |
 | 160,000 secrets in 3,000 files, one worker per CPU | 3.5 s | 73 ms | 48x | 103 ms | 34x |
 
-- **This is the code of b613646, which will be the release after v0.2.0.** v0.2.0 is slower when a scan finds very
+- **This was measured with b613646, a commit between v0.2.0 and v0.3.0.** v0.2.0 is slower when a scan finds very
   many secrets.
 - **The machine** was idle and has an Intel Xeon 6975P-C with 8 cores and 16 threads. Python is 3.12.3.
 - **Times are medians**, and the large factors are rounded down. Python scanned Django once in each of three rounds.
